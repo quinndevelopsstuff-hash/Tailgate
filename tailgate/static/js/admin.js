@@ -71,6 +71,38 @@
     }));
   }
 
+  function renderReports(state) {
+    const listEl = $("admin-reports");
+    const reports = state.reports || [];
+    if (!reports.length) return empty(listEl, "No reports.");
+    listEl.replaceChildren(...reports.map((r) => {
+      const li = el("li");
+      const body = el("div", "grow");
+      body.append(
+        el("div", "sub", "From " + r.sender_name + " (" + r.sender + ") · sent " + fmtTime(r.message_created_at)),
+        el("div", "text", r.body),
+        el("div", "sub", "Reported by " + r.reporter_name + " · " + fmtTime(r.created_at) + (r.message_alive ? "" : " · message already gone")),
+      );
+      const actions = el("div", "stack");
+      if (r.message_alive) {
+        const del = el("button", "btn danger", "Delete message");
+        del.type = "button";
+        del.addEventListener("click", () => {
+          if (!confirm("Delete this message from the DM for both people?")) return;
+          del.disabled = true;
+          call("admin_report_delete_message", { id: r.id }, "Message deleted");
+        });
+        actions.appendChild(del);
+      }
+      const dismiss = el("button", "btn ghost", "Dismiss");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", () => { dismiss.disabled = true; call("admin_report_dismiss", { id: r.id }, "Report dismissed"); });
+      actions.appendChild(dismiss);
+      li.append(body, actions);
+      return li;
+    }));
+  }
+
   function fmtSize(n) {
     const MB = 1024 * 1024, GB = MB * 1024;
     if (n >= GB) return (n / GB).toFixed(1).replace(/\.0$/, "") + " GB";
@@ -131,6 +163,7 @@
       renderAllowlist(res);
       renderMessages(res);
       renderUploads(res);
+      renderReports(res);
     });
   }
 
@@ -155,6 +188,7 @@
   socket.on("message", refresh);
   socket.on("messages_removed", refresh);
   socket.on("presence", refresh);
+  socket.on("reports_changed", refresh);
   for (const ev of ["file_added", "files_removed", "story_added", "stories_removed"]) socket.on(ev, refresh);
   socket.on("connect_error", (e) => status("Connection problem: " + (e && e.message)));
   socket.on("disconnect", () => status("Disconnected. Reconnecting…"));

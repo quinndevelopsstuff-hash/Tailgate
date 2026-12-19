@@ -17,7 +17,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import REPLY_SNIPPET, Database, now_ms
 from .rules import Rules
-from . import uploads_api
+from . import dms, uploads_api
 
 log = logging.getLogger("tailgate")
 
@@ -105,6 +105,7 @@ def create_app(cfg: Config):
     presence = Presence()
     limiter = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window_seconds)
     react_limiter = RateLimiter(30, 10.0)
+    report_limiter = RateLimiter(20, 3600.0)
     typing_last: dict[str, float] = {}
     rules = Rules(cfg.rules_file, fallback_path=cfg.rules_file.parent / "rules.example.md")
 
@@ -169,11 +170,14 @@ def create_app(cfg: Config):
         return bool(u) and u["rules_version"] >= cfg.rules_version
 
     def presence_payload() -> dict:
-        names = []
+        people = []
         for login in presence.online_logins():
             u = db.get_user(login)
-            names.append(display_name(login, u["display_name"] if u else "", u["nickname"] if u else None))
-        return {"count": len(names), "names": sorted(names, key=str.lower)}
+            people.append({"login": login,
+                           "name": display_name(login, u["display_name"] if u else "", u["nickname"] if u else None)})
+        people.sort(key=lambda p: p["name"].lower())
+        # `people` (with logins) lets the online list start a DM
+        return {"count": len(people), "names": [p["name"] for p in people], "people": people}
 
     def broadcast_presence() -> None:
         socketio.emit("presence", presence_payload())
@@ -275,6 +279,7 @@ def create_app(cfg: Config):
             raise ConnectionRefusedError("not_invited")
         db.touch_user(ident.login, ident.name)
         presence.add(request.sid, ident.login)
+        dm.on_connect(ident.login, request.sid)   # rooms of this user's own conversations
         u = db.get_user(ident.login)
         emit("hello", {
             "me": {
@@ -427,6 +432,7 @@ def create_app(cfg: Config):
             "allowlist": [{"login": lg, "online": lg in online} for lg in allow.logins()],
             "messages": recent_payloads(),
             **up.admin_payload(),
+            **dm.admin_payload(),   # DM reports only; never conversations
         }
 
     @socketio.on("admin_delete")
@@ -451,9 +457,7 @@ def create_app(cfg: Config):
             return {"ok": False, "error": "bad_request"}
         if not allow.remove(login):
             return {"ok": False, "error": "not_found"}
-        for sid in presence.sids_for(login):
-            socketio.emit("removed", {}, to=sid)
-            disconnect(sid=sid, namespace="/")
+        dm.on_user_removed(login)   # disconnects them and tells their DM partners
         return {"ok": True}
 
     @socketio.on("admin_add_user")
@@ -472,6 +476,15 @@ def create_app(cfg: Config):
         current_login=current_login, presence=presence,
     ))
 
+    # ---- direct messages --------------------------------------------------
+
+    dm = dms.install(socketio, cfg, db, allow, SimpleNamespace(
+        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
+        current_login=current_login, require_admin=require_admin, presence=presence,
+        limiter=limiter, react_limiter=react_limiter, report_limiter=report_limiter,
+        clean_body=clean_body, reactions=REACTIONS,
+    ))
+
     # ---- expiry sweeper -------------------------------------------------
 
     def sweeper():
@@ -484,6 +497,7 @@ def create_app(cfg: Config):
                 if ids:
                     log.info("Expired %d message(s)", len(ids))
                     socketio.emit("messages_removed", {"ids": ids, "reason": "expired"})
+                dm.sweep()   # expired DMs (to their own rooms only) and reports
                 up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
                 if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
                     db.vacuum()

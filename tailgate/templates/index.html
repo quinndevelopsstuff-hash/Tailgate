@@ -19,8 +19,8 @@
   </header>
 
   <main class="panes">
+    <div id="status" class="status" hidden></div>
     <section id="pane-chat" class="pane pane-chat" aria-label="Chat">
-      <div id="status" class="status" hidden></div>
       <div id="scroller" class="scroller">
         <p class="intro">Everything here burns out after <span id="lifetime-label">24 hours</span>.</p>
         <ol id="messages" class="messages" aria-live="polite"></ol>
@@ -42,6 +42,53 @@
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </form>
+    </section>
+    <section id="pane-dms" class="pane pane-dms" aria-label="Direct messages" hidden>
+      <div id="dm-home" class="dm-home">
+        <div class="dm-home-head">
+          <h2>Direct messages</h2>
+          <button id="dm-new-btn" class="btn primary" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+            <span>New message</span>
+          </button>
+        </div>
+        <div class="pane-body scroll">
+          <ul id="dm-list" class="dm-list"></ul>
+          <p id="dm-empty" class="empty-state">No conversations yet. Tap <strong>New message</strong> to talk one-on-one. DMs burn out after 24 hours too.</p>
+        </div>
+      </div>
+      <div id="dm-convo" class="dm-convo pane-chat" hidden>
+        <div class="dm-head">
+          <button id="dm-back" class="icon-btn" type="button" aria-label="Back to conversations">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span id="dm-avatar" class="avatar big"></span>
+          <span class="dm-who"><span id="dm-name" class="dm-name"></span><span id="dm-sub" class="dm-sub"></span></span>
+          <button id="dm-more" class="icon-btn" type="button" aria-label="Conversation options">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div id="dm-scroller" class="scroller">
+          <p class="intro">Just the two of you. Burns out after 24 hours. Messages can be reported to the admin.</p>
+          <ol id="dm-messages" class="messages" aria-live="polite"></ol>
+          <div id="dm-seen" class="seen-row dm-seen mine-side" hidden>Seen</div>
+        </div>
+        <div id="dm-typing" class="typing" aria-live="polite"></div>
+        <div id="dm-reply-bar" class="reply-bar" hidden>
+          <div class="reply-bar-text">
+            <span class="reply-bar-label">Replying to <span id="dm-reply-name"></span></span>
+            <span id="dm-reply-snippet" class="reply-bar-snippet"></span>
+          </div>
+          <button id="dm-reply-cancel" class="icon-btn" type="button" aria-label="Cancel reply"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+        </div>
+        <p id="dm-banner" class="dm-banner" hidden></p>
+        <form id="dm-composer" class="composer" autocomplete="off">
+          <textarea id="dm-input" rows="1" placeholder="Message…" aria-label="Direct message" enterkeyhint="send"></textarea>
+          <button id="dm-send" class="send" type="submit" aria-label="Send" disabled>
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </form>
+      </div>
     </section>
     <section id="pane-stories" class="pane pane-stories" aria-label="Stories" hidden>
       <div id="stories-rings" class="stories-rings" role="list"></div>
@@ -77,6 +124,13 @@
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
       <span>Chat</span>
     </button>
+    <button class="tab" data-pane="pane-dms" type="button" id="tab-dms">
+      <span class="tab-icon">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 4h12v8H8l-4 3.2V12H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M17.5 8H21v8h-1v3l-3.5-3H10v-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        <span id="dm-badge" class="badge" hidden></span>
+      </span>
+      <span>DMs</span>
+    </button>
     <button class="tab" data-pane="pane-stories" type="button">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2.5"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
       <span>Stories</span>
@@ -96,6 +150,10 @@
     <input id="nickname" name="nickname" type="text" autocomplete="off" placeholder="{{ me.fallback_name }}">
     <p class="muted small">Leave empty to use your Tailscale name.</p>
     <p id="settings-error" class="error" hidden></p>
+    <div id="blocked-section" class="blocked-section" hidden>
+      <p class="label">Blocked people</p>
+      <ul id="blocked-list" class="blocked-list"></ul>
+    </div>
     <button type="button" class="menu-row" id="rules-btn">
       {% include "_flame.html" %}<span>House rules</span>
       <svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -118,8 +176,28 @@
     <button type="button" id="menu-copy" role="menuitem">
       <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V5a1 1 0 00-1-1H5a1 1 0 00-1 1v10a1 1 0 001 1h3" fill="none" stroke="currentColor" stroke-width="2"/></svg>Copy
     </button>
+    <button type="button" id="menu-report" role="menuitem" class="danger" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 21V4h11l-1.5 4L16 12H5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Report
+    </button>
   </div>
 </div>
+
+<dialog id="dm-new" class="sheet">
+  <h2>New message</h2>
+  <p class="muted small">Pick someone on the guest list.</p>
+  <ul id="dm-contacts" class="contact-list"></ul>
+  <p id="dm-contacts-empty" class="muted small" hidden>Nobody else is on the guest list yet.</p>
+  <div class="sheet-actions"><button type="button" class="btn ghost" id="dm-new-close">Close</button></div>
+</dialog>
+
+<dialog id="dm-options" class="sheet">
+  <h2 id="dm-options-title">Conversation</h2>
+  <p class="muted small">Blocking hides this conversation for you and stops them from sending you DMs. They aren't notified, but they'll see they can't message you. You can unblock them from the menu (the person icon).</p>
+  <div class="sheet-actions">
+    <button type="button" class="btn ghost" id="dm-options-close">Close</button>
+    <button type="button" class="btn danger" id="dm-block-btn">Block</button>
+  </div>
+</dialog>
 
 <div id="welcome" class="welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title"{% if not needs_rules %} hidden{% endif %}>
   <div class="welcome-card">
@@ -161,6 +239,7 @@
 
 <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/dms.js') }}"></script>
 <script src="{{ url_for('static', filename='js/files.js') }}"></script>
 <script src="{{ url_for('static', filename='js/stories.js') }}"></script>
 {% endblock %}

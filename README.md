@@ -1,6 +1,6 @@
 # Tailgate
 
-A private, friends-only group chat that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. As a message ages it slowly loses its color ("cooling embers"), and then it's deleted for real.
+A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. As a message ages it slowly loses its color ("cooling embers"), and then it's deleted for real.
 
 **What it does:**
 - Live group chat with iMessage-style bubbles. Yours are blue.
@@ -8,10 +8,11 @@ A private, friends-only group chat that runs on a Raspberry Pi and is reachable 
 - Replies: swipe right, or use the reply button. If the original has burned out, the quote says "original message expired".
 - "Sam is typing…" indicators.
 - Seen-by avatars under the latest message.
+- **DMs:** private one-on-one conversations with the same bubbles, reactions, replies and typing indicator, plus "Seen". Includes an unread badge, block, and report-to-admin. They burn out after 24 hours too.
 - House rules that everyone agrees to on their first visit.
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
-- An admin page for deleting messages, files and stories, and for managing the guest list.
+- An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
@@ -25,7 +26,7 @@ iPhone ──tailnet──▶ tailscale serve (:10443, HTTPS) ──▶ 127.0.0.
 ```
 
 - Tailgate **always binds to 127.0.0.1**, and you can't change that in config. The only way in is through `tailscale serve`, so nobody on your LAN can connect directly and forge the identity headers.
-- The login header is checked on every page load and on every Socket.IO connection. It's checked again on every chat event, so when you remove someone they're cut off immediately.
+- The login header is checked on every page load and on every Socket.IO connection. It's checked again on every chat event, and a watchdog re-checks everyone who's connected every 3 seconds. So when you remove someone, from the Admin page or by editing `allowlist.txt`, they're cut off immediately.
 - If someone isn't on the allowlist, they see a "not on the guest list" page that shows their exact login, so you can add them.
 - If the identity header doesn't arrive at all, Tailgate shows a page listing the header **names** it did receive (never values). Use it to debug shared-node users. Note that Tailscale sends no user identity for traffic from *tagged* devices.
 
@@ -39,7 +40,7 @@ Every command below is one line. Run them over SSH, in order.
 sudo apt update && sudo apt install -y git python3-venv ffmpeg
 ```
 
-**2. Get the code.** The repo is private, so use your usual GitHub auth (for example `gh auth login`, or a deploy key).
+**2. Get the code.** The repo is public, so no GitHub login is needed.
 
 ```bash
 cd ~ && git clone https://github.com/quinndevelopsstuff-hash/tailgate.git && cd tailgate
@@ -163,6 +164,38 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   sudo systemctl restart tailgate
   ```
 
+### Upgrading from Phase 3 (adding DMs)
+
+The database upgrades itself on startup, and there are no new dependencies. Run these one at a time:
+
+```bash
+cd ~/tailgate && git pull
+```
+
+Add the new DM rule to your rules file. If you never customized `rules.md`, just copy the new example over it:
+
+```bash
+cp rules.example.md rules.md
+```
+
+If you did customize it, append the new rule instead:
+
+```bash
+echo "6. DMs are private between you and the other person, but they're stored on the Admin's server like everything else, and they disappear after 24 hours too. Anyone can report a DM message to the Admin." >> rules.md
+```
+
+Your `config.toml` still says `version = 1` under `[rules]`, so bump it to 2 to make everyone read and agree to the rules again:
+
+```bash
+sed -i 's/^version = 1$/version = 2/' config.toml && grep -n "^version" config.toml
+```
+
+```bash
+sudo systemctl restart tailgate
+```
+
+Everyone sees the welcome card with the new rule once.
+
 ### Upgrading from Phase 2 (adding files and stories)
 
 The database upgrades itself on startup. Run these one at a time. First install ffmpeg and pull the new code and dependencies (Pillow is new):
@@ -205,7 +238,7 @@ The database upgrades itself on startup. Your existing messages are kept, and ne
 cd ~/tailgate && git pull && cp -n rules.example.md rules.md && sudo systemctl restart tailgate
 ```
 
-Everyone, including you, will see the house rules once. Then follow "Upgrading from Phase 2" above.
+Everyone, including you, will see the house rules once. Then follow "Upgrading from Phase 2" and "Upgrading from Phase 3" above.
 
 ### Everyday commands
 
@@ -238,7 +271,7 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `chat.max_message_length` | `2000` | Characters |
 | `chat.rate_limit_count` / `rate_limit_window_seconds` | `10` / `10` | Per-user message rate limit |
 | `chat.history_limit` | `300` | Messages loaded when the page opens |
-| `rules.version` | `1` | Bump to make everyone agree to the rules again |
+| `rules.version` | `2` | Bump to make everyone agree to the rules again |
 | `rules.file` | `rules.md` | The rules text. Falls back to `rules.example.md` if missing |
 | `uploads.dir` | `<data dir>/uploads` | Upload folder. Normally set with `TAILGATE_UPLOAD_DIR` in the systemd unit instead. If set, it must already exist |
 | `uploads.max_file_mb` | `1024` | Biggest single file in the Files tab |
@@ -249,7 +282,7 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `uploads.story_videos_per_day` | `10` | Story videos per person per rolling 24 hours |
 | `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
 
-Files and stories use the same lifetime as messages (`chat.message_lifetime_minutes`).
+Files, stories, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
 
 Environment variables:
 
@@ -263,7 +296,7 @@ Do all of this after setup.
 
 **A. From your phone**
 
-1. Open `https://fivepi.<tailnet>.ts.net:10443`. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / Stories / Files tabs.
+1. Open `https://fivepi.<tailnet>.ts.net:10443`. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / DMs / Stories / Files tabs.
 2. Send a message. It should appear in a blue bubble labeled `23h left`.
 3. Tap the flame to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
@@ -413,6 +446,38 @@ Use two devices, for example your phone plus a laptop, or a friend.
 
 4. Put `message_lifetime_minutes = 1440` back and restart.
 
+**K. DMs**
+
+Use two devices signed in as two different friends (for example your phone and a friend's phone, or your phone and a laptop on another login).
+
+1. **Start a DM.** On device 1 tap the flame, then tap the other person's name. Or open **DMs**, tap **New message** and pick them. The conversation opens with their name and a back button at the top. Send a message.
+2. **Unread.** On device 2 a blue badge with `1` appears on the **DMs** tab. Open DMs: the conversation shows the sender's name, the message preview, `23h left` and a blue dot. Open it, and the badge and dot go away. Device 1 shows **Seen** under the message.
+3. **Extras.** Long-press a message for reactions, Reply and Copy. On the *other* person's messages there's also **Report**, but not on your own. Swipe to reply, and watch for "… is typing…". It all works like the group chat, but only the two of you see it.
+4. **A third person can't see it.** Sign in as a third friend (or ask one). Their DMs tab is empty, there's no badge, and nothing from the DM shows up in the group chat.
+5. **A third person can't get in by forging requests either.** On the Pi, temporarily add a fake login to the guest list (`mallory@example.com`) on the Admin page. Then list the conversation ids:
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; [print(r[0], r[1], '<->', r[2]) for r in sqlite3.connect('data/tailgate.db').execute('select id, user_a, user_b from dm_conversations')]"
+   ```
+
+   Then, pretending to be Mallory, ask for a conversation's history over Socket.IO with curl. Replace `PASTE_ID` with an id from the list (this is all one line):
+
+   ```bash
+   CONV=PASTE_ID; L=mallory@example.com; U="http://127.0.0.1:8710/socket.io/?EIO=4&transport=polling"; SID=$(curl -s -H "Tailscale-User-Login: $L" "$U" | sed 's/.*"sid":"\([^"]*\)".*/\1/'); U="$U&sid=$SID"; curl -s -H "Tailscale-User-Login: $L" -d 40 "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" -d "421[\"dm_history\",{\"conv\":\"$CONV\"}]" "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" "$U"; echo
+   ```
+
+   The answer must be `431[{"ok":false,"error":"not_found"}]`. Change `dm_history` to `dm_send`, and `{\"conv\":\"$CONV\"}` to `{\"conv\":\"$CONV\",\"body\":\"hi\"}`, to check sending too: same answer. As a control, put one of the two participants' logins in `L=`. Then you get `"ok":true` and the messages. Remove Mallory from the guest list afterwards.
+6. **Expiry.** With `message_lifetime_minutes = 2` (see C), send a DM with a reaction and a reply. Within about 2 minutes it vanishes from both devices and the conversation drops off both lists. Check that the database is empty:
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/tailgate.db'); print([c.execute(f'select count(*) from {t}').fetchone()[0] for t in ('dm_conversations','dm_messages','dm_reactions','dm_reads','dm_reports')])"
+   ```
+
+   That should print `[0, 0, 0, 0, 0]`. Put the lifetime back afterwards.
+7. **Block and unblock.** On device 2 open the conversation, tap **⋯**, then **Block**. The conversation disappears from device 2's list. On device 1, sending now fails with "You can't message …", and the message box is replaced by a note. On device 2, open the menu (person icon). **Blocked people** lists device 1's person. Tap **Unblock**, and the conversation comes back and messages flow again.
+8. **Report.** On device 2 long-press one of device 1's messages and tap **Report**, then confirm. On the Admin page, **Reported DMs** shows that one message, who sent it, when, and who reported it. Nothing else from the conversation appears. **Delete message** removes it from both devices. **Dismiss** just clears the report. Reports disappear after 24 hours on their own.
+9. **Removing a user cuts off their DMs.** On the Admin page, remove device 2's person (or delete their line from `allowlist.txt`). Device 2 is disconnected within a few seconds. On device 1 the conversation shows "user removed" and can still be read until it burns out, but the message box is gone. Add them back afterwards if you like.
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -431,6 +496,12 @@ Use two devices, for example your phone plus a laptop, or a friend.
 - **Stories have their metadata stripped.** Photos are decoded by Pillow with its decompression-bomb limit kept on, and anything it refuses is rejected. They're rotated upright, then re-saved as a new JPEG with no EXIF, GPS, XMP or comments. Only the color profile is kept. Videos are checked with `ffprobe` (metadata only) and stream-copied with `ffmpeg -map_metadata -1 -c copy`, so there's no re-encode. Container, stream and chapter metadata are dropped. Both tools only read local MP4/MOV/WebM files (`-protocol_whitelist file`, `-format_whitelist`), so a disguised playlist can't make them fetch URLs or read other files. The original upload is deleted as soon as it's processed. HEIC photos are refused with a hint to use "Most Compatible".
 - **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
 - View counts and the list of viewers are only ever sent to the story's poster.
+- **DMs are checked on every request.** Every DM event (history, send, react, reply, typing, seen, report) loads the conversation and checks that the current login, re-checked against the allowlist, is one of its two people. Ids from the browser are never trusted on their own. A conversation you're not in gets the same `not_found` as one that doesn't exist, so ids can't be probed. Message, reaction, reply and read lookups are all scoped to that one conversation, so an id from another conversation does nothing.
+- **DM ids aren't guessable.** Conversation ids are random 144-bit tokens, and message ids are random too. The internal sequence number is never sent to browsers, so ids don't even reveal how many DMs exist.
+- **DMs are never broadcast.** Each conversation has its own Socket.IO room, which a socket joins only after the participant check. DM events go only to that room, or to the acting user's own sockets. DMs live in separate database tables, so the group chat's events and admin tools (`message`, `messages_removed`, `reactions`, `seen`, `typing`, admin delete) can't see or touch them, even with a guessed id. Every existing broadcast was audited: none carries DM content or metadata.
+- **Removal is immediate.** Before anything goes to a DM room, both people are re-checked against the allowlist, and a removed person's sockets are disconnected first. The 3-second watchdog does the same for everyone connected.
+- **The admin can't read DMs.** The admin page only shows messages someone reported: a copy of that one message (text, sender, time, reporter), with no conversation id, so it can't be used to browse a conversation. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
+- DM sends share the group chat's per-person rate limit, so DMs can't be used to get around it.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies to four. You'll see a "development server" notice in the log.
 
@@ -445,11 +516,12 @@ tailgate/
   rules.py         house rules: tiny, safe Markdown → plain-text blocks
   identity.py      Tailscale header parsing (incl. RFC 2047 names)
   db.py            SQLite schema + queries
+  dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
   uploads_api.py   upload/download routes and Socket.IO events for files and stories
   media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
-  templates/       index (chat, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (app.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg is the source), vendored socket.io
+  templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
+  static/          css, js (app.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg is the source), vendored socket.io
 rules.example.md   default house rules (copy to rules.md)
 tailgate.service   systemd unit template
 ```

@@ -26,6 +26,28 @@ Data model (tables that exist now marked *, later ones sketched):
       Timestamps only, for "max 10 videos per rolling 24h" (so deleting a
       story early doesn't give the slot back). Pruned after 24h.
 
+Direct messages live in their OWN tables, never in `messages`, so no
+group-chat query, broadcast or admin action can ever see or touch them:
+
+  * dm_conversations(id TEXT PK, user_a, user_b, created_at, expires_at)
+      id is a random 144-bit token (not guessable, not sequential).
+      user_a < user_b, one row per pair. expires_at moves forward to the
+      newest message's expiry; an expired row with no messages is deleted.
+  * dm_messages(seq INTEGER PK, id TEXT UNIQUE, conversation_id -> CASCADE,
+                author_login, body, reply_to, created_at, expires_at)
+      seq orders messages internally and is never sent to clients; clients
+      only see the random `id`, so ids don't leak how many DMs exist.
+  * dm_reactions(message_seq -> dm_messages ON DELETE CASCADE, login, emoji)
+  * dm_reads(conversation_id -> CASCADE, login, read_seq)
+      Per-user "read up to" pointer: drives unread dots and "Seen".
+  * dm_blocks(blocker, blocked, created_at)
+      A safety setting, not content: kept until unblocked.
+  * dm_reports(id, reporter, message_id, sender_login, body,
+               message_created_at, created_at, expires_at)
+      A copy of ONE reported message for the admin. Expires 24h after the
+      report. No conversation id is stored, so reports can't be used to
+      browse a conversation.
+
 Every expiring row either carries its own `expires_at` or cascades from a
 row that does, so the sweeper stays "DELETE ... WHERE expires_at <= now".
 Times are integer Unix milliseconds.
@@ -37,12 +59,13 @@ periodically to rebuild the file.
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -131,6 +154,66 @@ CREATE TABLE IF NOT EXISTS upload_events (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_upload_events ON upload_events(login, kind, created_at);
+
+CREATE TABLE IF NOT EXISTS dm_conversations (
+    id         TEXT    PRIMARY KEY,
+    user_a     TEXT    NOT NULL,
+    user_b     TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    UNIQUE (user_a, user_b),
+    CHECK (user_a < user_b)
+);
+CREATE INDEX IF NOT EXISTS idx_dm_conv_b ON dm_conversations(user_b);
+
+CREATE TABLE IF NOT EXISTS dm_messages (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              TEXT    NOT NULL UNIQUE,
+    conversation_id TEXT    NOT NULL REFERENCES dm_conversations(id) ON DELETE CASCADE,
+    author_login    TEXT    NOT NULL,
+    body            TEXT    NOT NULL,
+    reply_to        TEXT,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dm_messages_conv ON dm_messages(conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_dm_messages_expires ON dm_messages(expires_at);
+
+CREATE TABLE IF NOT EXISTS dm_reactions (
+    message_seq INTEGER NOT NULL REFERENCES dm_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    emoji       TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, emoji)
+);
+
+CREATE TABLE IF NOT EXISTS dm_reads (
+    conversation_id TEXT    NOT NULL REFERENCES dm_conversations(id) ON DELETE CASCADE,
+    login           TEXT    NOT NULL,
+    read_seq        INTEGER NOT NULL,
+    read_at         INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, login)
+);
+
+CREATE TABLE IF NOT EXISTS dm_blocks (
+    blocker    TEXT    NOT NULL,
+    blocked    TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker, blocked)
+);
+
+CREATE TABLE IF NOT EXISTS dm_reports (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    reporter           TEXT    NOT NULL,
+    message_id         TEXT    NOT NULL,
+    sender_login       TEXT    NOT NULL,
+    body               TEXT    NOT NULL,
+    message_created_at INTEGER NOT NULL,
+    created_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL,
+    UNIQUE (reporter, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dm_reports_expires ON dm_reports(expires_at);
 """
 
 REPLY_SNIPPET = 140
@@ -468,6 +551,289 @@ class Database:
             self.dirty = True
             self.checkpoint()
         return ids
+
+    # ---- direct messages ---------------------------------------------------
+    # Nothing here checks WHO is asking: every caller in dms.py first proves
+    # the login is a participant (dm_get_conversation + membership check).
+    # Every message lookup is also scoped to its conversation, so a message
+    # id from one conversation is useless in another.
+
+    _DM_SELECT = (
+        "SELECT m.seq, m.id, m.conversation_id, m.author_login, m.body, m.reply_to, m.created_at, m.expires_at, "
+        "u.display_name, u.nickname, "
+        f"o.id AS r_id, substr(o.body, 1, {REPLY_SNIPPET + 1}) AS r_body, o.author_login AS r_author, "
+        "o.expires_at AS r_expires, ou.display_name AS r_display_name, ou.nickname AS r_nickname "
+        "FROM dm_messages m "
+        "LEFT JOIN users u ON u.login = m.author_login "
+        "LEFT JOIN dm_messages o ON o.id = m.reply_to AND o.conversation_id = m.conversation_id "
+        "LEFT JOIN users ou ON ou.login = o.author_login "
+    )
+
+    def dm_get_conversation(self, conv_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM dm_conversations WHERE id = ?", (conv_id,)).fetchone()
+
+    def dm_conversation_between(self, a: str, b: str) -> sqlite3.Row | None:
+        a, b = sorted((a, b))
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM dm_conversations WHERE user_a = ? AND user_b = ?", (a, b)).fetchone()
+
+    def dm_open_conversation(self, a: str, b: str, lifetime_s: int) -> sqlite3.Row:
+        """Get or create the one conversation between two logins."""
+        a, b = sorted((a, b))
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute("SELECT * FROM dm_conversations WHERE user_a = ? AND user_b = ?", (a, b)).fetchone()
+            if row is not None:
+                return row
+            conv_id = secrets.token_urlsafe(18)
+            conn.execute(
+                "INSERT INTO dm_conversations (id, user_a, user_b, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (conv_id, a, b, t, t + lifetime_s * 1000),
+            )
+            return conn.execute("SELECT * FROM dm_conversations WHERE id = ?", (conv_id,)).fetchone()
+
+    def dm_conversations_of(self, login: str) -> list[sqlite3.Row]:
+        """All conversations a login is in (for joining Socket.IO rooms)."""
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT * FROM dm_conversations WHERE user_a = ? OR user_b = ?", (login, login)
+            ).fetchall()
+
+    def dm_list(self, login: str) -> list[sqlite3.Row]:
+        """Conversations with at least one live message, newest first, with
+        the last message and whether `login` has unread messages."""
+        t = now_ms()
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT c.id, CASE WHEN c.user_a = ? THEN c.user_b ELSE c.user_a END AS other, "
+                "m.id AS last_id, substr(m.body, 1, 121) AS last_body, m.author_login AS last_author, "
+                "m.created_at AS last_created, m.expires_at AS last_expires, "
+                "EXISTS (SELECT 1 FROM dm_messages x WHERE x.conversation_id = c.id AND x.expires_at > ? "
+                "        AND x.author_login != ? AND x.seq > COALESCE((SELECT r.read_seq FROM dm_reads r "
+                "        WHERE r.conversation_id = c.id AND r.login = ?), 0)) AS unread "
+                "FROM dm_conversations c "
+                "JOIN dm_messages m ON m.seq = (SELECT MAX(y.seq) FROM dm_messages y "
+                "                               WHERE y.conversation_id = c.id AND y.expires_at > ?) "
+                "WHERE c.user_a = ? OR c.user_b = ? "
+                "ORDER BY m.seq DESC",
+                (login, t, login, login, t, login, login),
+            ).fetchall()
+
+    def dm_add_message(self, conv_id: str, author: str, body: str, lifetime_s: int,
+                       reply_to: str | None = None) -> sqlite3.Row | None:
+        """Insert a DM. Returns None if reply_to isn't a live message in the
+        SAME conversation. The author's read pointer moves to the new message."""
+        t = now_ms()
+        expires = t + lifetime_s * 1000
+        with self.tx() as conn:
+            if reply_to is not None and conn.execute(
+                "SELECT 1 FROM dm_messages WHERE id = ? AND conversation_id = ? AND expires_at > ?",
+                (reply_to, conv_id, t),
+            ).fetchone() is None:
+                return None
+            cur = conn.execute(
+                "INSERT INTO dm_messages (id, conversation_id, author_login, body, reply_to, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (secrets.token_urlsafe(9), conv_id, author, body, reply_to, t, expires),
+            )
+            seq = cur.lastrowid
+            conn.execute("UPDATE dm_conversations SET expires_at = MAX(expires_at, ?) WHERE id = ?", (expires, conv_id))
+            self._dm_mark_read(conn, conv_id, author, seq, t)
+            return conn.execute(self._DM_SELECT + "WHERE m.seq = ?", (seq,)).fetchone()
+
+    def dm_history(self, conv_id: str, limit: int) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                self._DM_SELECT + "WHERE m.conversation_id = ? AND m.expires_at > ? ORDER BY m.seq DESC LIMIT ?",
+                (conv_id, now_ms(), limit),
+            ).fetchall()
+        return list(reversed(rows))
+
+    def dm_reactions_for(self, conv_id: str) -> dict[str, dict[str, list[str]]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT m.id AS message_id, r.login, r.emoji FROM dm_reactions r "
+                "JOIN dm_messages m ON m.seq = r.message_seq "
+                "WHERE m.conversation_id = ? AND m.expires_at > ? ORDER BY r.created_at",
+                (conv_id, now_ms()),
+            ).fetchall()
+        return _group_reactions(rows)
+
+    def dm_get_message(self, conv_id: str, msg_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute(
+                self._DM_SELECT + "WHERE m.id = ? AND m.conversation_id = ? AND m.expires_at > ?",
+                (msg_id, conv_id, now_ms()),
+            ).fetchone()
+
+    def dm_toggle_reaction(self, conv_id: str, msg_id: str, login: str, emoji: str) -> dict[str, list[str]] | None:
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT seq FROM dm_messages WHERE id = ? AND conversation_id = ? AND expires_at > ?",
+                (msg_id, conv_id, t),
+            ).fetchone()
+            if row is None:
+                return None
+            seq = row[0]
+            cur = conn.execute(
+                "DELETE FROM dm_reactions WHERE message_seq = ? AND login = ? AND emoji = ?", (seq, login, emoji)
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO dm_reactions (message_seq, login, emoji, created_at) VALUES (?, ?, ?, ?)",
+                    (seq, login, emoji, t),
+                )
+            rows = conn.execute(
+                "SELECT ? AS message_id, login, emoji FROM dm_reactions WHERE message_seq = ? ORDER BY created_at",
+                (msg_id, seq),
+            ).fetchall()
+        return _group_reactions(rows).get(msg_id, {})
+
+    @staticmethod
+    def _dm_mark_read(conn, conv_id: str, login: str, seq: int, t: int) -> int:
+        cur = conn.execute(
+            "INSERT INTO dm_reads (conversation_id, login, read_seq, read_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(conversation_id, login) DO UPDATE SET read_seq = excluded.read_seq, read_at = excluded.read_at "
+            "WHERE excluded.read_seq > dm_reads.read_seq",
+            (conv_id, login, seq, t),
+        )
+        return cur.rowcount
+
+    def dm_set_read(self, conv_id: str, login: str, msg_id: str) -> bool:
+        """Move `login`'s read pointer forward to msg_id (a live message in
+        this conversation). Returns True if it moved."""
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT seq FROM dm_messages WHERE id = ? AND conversation_id = ? AND expires_at > ?",
+                (msg_id, conv_id, t),
+            ).fetchone()
+            if row is None:
+                return False
+            return self._dm_mark_read(conn, conv_id, login, row[0], t) > 0
+
+    def dm_seen_upto(self, conv_id: str, reader: str) -> str | None:
+        """Public id of the newest live message `reader` has read."""
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT m.id FROM dm_messages m WHERE m.conversation_id = ? AND m.expires_at > ? AND m.seq <= "
+                "COALESCE((SELECT read_seq FROM dm_reads WHERE conversation_id = ? AND login = ?), 0) "
+                "ORDER BY m.seq DESC LIMIT 1",
+                (conv_id, now_ms(), conv_id, reader),
+            ).fetchone()
+        return row[0] if row else None
+
+    def dm_message_conversation(self, msg_id: str) -> str | None:
+        with self.tx() as conn:
+            row = conn.execute("SELECT conversation_id FROM dm_messages WHERE id = ?", (msg_id,)).fetchone()
+        return row[0] if row else None
+
+    def dm_delete_message(self, msg_id: str) -> str | None:
+        """Delete one DM (admin acting on a report). Returns its conversation."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT conversation_id FROM dm_messages WHERE id = ?", (msg_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM dm_messages WHERE id = ?", (msg_id,))
+        self.dirty = True
+        self.checkpoint()
+        return row[0]
+
+    # blocks
+
+    def dm_block(self, blocker: str, blocked: str) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO dm_blocks (blocker, blocked, created_at) VALUES (?, ?, ?)",
+                (blocker, blocked, now_ms()),
+            )
+
+    def dm_unblock(self, blocker: str, blocked: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute(
+                "DELETE FROM dm_blocks WHERE blocker = ? AND blocked = ?", (blocker, blocked)
+            ).rowcount > 0
+
+    def dm_block_state(self, me: str, other: str) -> tuple[bool, bool]:
+        """(I blocked them, they blocked me)."""
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT blocker FROM dm_blocks WHERE (blocker = ? AND blocked = ?) OR (blocker = ? AND blocked = ?)",
+                (me, other, other, me),
+            ).fetchall()
+        blockers = {r[0] for r in rows}
+        return me in blockers, other in blockers
+
+    def dm_blocked_by(self, login: str) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT b.blocked AS login, u.display_name, u.nickname FROM dm_blocks b "
+                "LEFT JOIN users u ON u.login = b.blocked WHERE b.blocker = ? ORDER BY b.created_at",
+                (login,),
+            ).fetchall()
+
+    # reports
+
+    def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int) -> bool:
+        t = now_ms()
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO dm_reports (reporter, message_id, sender_login, body, message_created_at, "
+                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, t + lifetime_s * 1000),
+            )
+            return cur.rowcount > 0
+
+    def dm_reports(self) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT r.*, su.display_name AS s_display_name, su.nickname AS s_nickname, "
+                "ru.display_name AS r_display_name, ru.nickname AS r_nickname, "
+                "EXISTS (SELECT 1 FROM dm_messages m WHERE m.id = r.message_id AND m.expires_at > ?) AS alive "
+                "FROM dm_reports r LEFT JOIN users su ON su.login = r.sender_login "
+                "LEFT JOIN users ru ON ru.login = r.reporter WHERE r.expires_at > ? ORDER BY r.id DESC",
+                (now_ms(), now_ms()),
+            ).fetchall()
+
+    def dm_get_report(self, report_id: int) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM dm_reports WHERE id = ?", (report_id,)).fetchone()
+
+    def dm_delete_report(self, report_id: int) -> bool:
+        with self.tx() as conn:
+            deleted = conn.execute("DELETE FROM dm_reports WHERE id = ?", (report_id,)).rowcount > 0
+        if deleted:
+            self.dirty = True
+            self.checkpoint()
+        return deleted
+
+    def dm_delete_expired(self) -> tuple[dict[str, list[str]], list[str], int]:
+        """Real deletes of expired DMs, then of expired conversations that have
+        no messages left (their reads cascade), then of expired reports.
+        Returns ({conversation: [message ids]}, [conversation ids], report count)."""
+        t = now_ms()
+        with self.tx() as conn:
+            gone: dict[str, list[str]] = {}
+            for r in conn.execute("SELECT conversation_id, id FROM dm_messages WHERE expires_at <= ?", (t,)):
+                gone.setdefault(r[0], []).append(r[1])
+            if gone:
+                conn.execute("DELETE FROM dm_messages WHERE expires_at <= ?", (t,))
+            convs = [r[0] for r in conn.execute(
+                "SELECT id FROM dm_conversations c WHERE expires_at <= ? "
+                "AND NOT EXISTS (SELECT 1 FROM dm_messages m WHERE m.conversation_id = c.id)", (t,))]
+            if convs:
+                conn.execute(
+                    "DELETE FROM dm_conversations WHERE expires_at <= ? "
+                    "AND NOT EXISTS (SELECT 1 FROM dm_messages m WHERE m.conversation_id = dm_conversations.id)",
+                    (t,),
+                )
+            reports = conn.execute("DELETE FROM dm_reports WHERE expires_at <= ?", (t,)).rowcount
+        if gone or convs or reports:
+            self.dirty = True
+            self.checkpoint()
+        return gone, convs, reports
 
     # ---- maintenance -----------------------------------------------------
 

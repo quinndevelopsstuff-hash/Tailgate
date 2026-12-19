@@ -35,7 +35,7 @@ history_limit = 300
 # House rules shown on each person's first visit. Edit the text in rules.md
 # (copy it from rules.example.md); changes show up without a restart.
 # Bump this number to make everyone read and agree again (then restart).
-version = 1
+version = 2
 file = "rules.md"
 
 [uploads]

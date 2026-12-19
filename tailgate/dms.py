@@ -1,0 +1,463 @@
+"""Direct messages: one-on-one conversations between two allowlisted users.
+
+Authorization model (the important part):
+
+* Every DM event goes through `participant()`, which loads the conversation
+  by its random id and checks that the CURRENT socket's login (re-checked
+  against the allowlist on every event) is one of its two users. Ids from
+  the client are never trusted on their own. A wrong or foreign id gets
+  the same "not_found" as a nonexistent one, so ids can't be probed.
+* Every message, reaction, read pointer and reply lookup is scoped to that
+  conversation in SQL, so a message id from one conversation is useless in
+  another.
+* DM events are only ever emitted to the conversation's Socket.IO room
+  ("dm:<id>") or to the acting user's own sockets. Nothing here broadcasts.
+  A socket joins a room only after the participant check (on connect, for
+  the user's own conversations, or after `participant()` passes).
+* DMs live in separate tables (see db.py), so group-chat handlers such as
+  `react`, `seen` and `admin_delete`, and the group expiry broadcast, can't
+  reach them even with a guessed id.
+* Before anything is emitted to a room, both participants are re-checked
+  against the allowlist and a removed user's sockets are disconnected first.
+  A watchdog does the same every few seconds, so editing allowlist.txt by
+  hand cuts someone off immediately too.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+
+from flask import request
+
+from .allowlist import normalize
+from .db import REPLY_SNIPPET
+
+log = logging.getLogger("tailgate")
+
+CONV_ID = re.compile(r"^[A-Za-z0-9_-]{24}$")
+MSG_ID = re.compile(r"^[A-Za-z0-9_-]{12}$")
+LOGIN_RE = re.compile(r"^[^\s#]{1,254}$")
+PREVIEW_CHARS = 120
+TYPING_MIN_INTERVAL = 1.0
+WATCHDOG_EVERY_S = 3
+
+
+def room_of(conv_id: str) -> str:
+    return "dm:" + conv_id
+
+
+def install(socketio, cfg, db, allow, h):
+    """h: display_name, rules_ok, is_admin, current_login, require_admin,
+    presence, limiter (shared with group chat), react_limiter, report_limiter,
+    clean_body, reactions."""
+    server = socketio.server
+    typing_last: dict[tuple[str, str], float] = {}
+    typing_lock = threading.Lock()
+
+    # ---- helpers ----------------------------------------------------------
+
+    def name_of(login: str) -> str:
+        u = db.get_user(login)
+        return h.display_name(login, u["display_name"] if u else None, u["nickname"] if u else None)
+
+    def other_of(conv, login: str) -> str:
+        return conv["user_b"] if conv["user_a"] == login else conv["user_a"]
+
+    def kick(login: str) -> None:
+        """Disconnect every socket of a login that is no longer allowed."""
+        for sid in h.presence.sids_for(login):
+            try:
+                socketio.emit("removed", {}, to=sid)
+                server.disconnect(sid, namespace="/")
+            except Exception:
+                log.exception("Couldn't disconnect a removed user's socket")
+
+    def emit_conv(conv, event: str, payload: dict, skip_sid=None) -> None:
+        """The ONLY way DM data leaves the server: to the conversation room.
+        Removed participants are cut off first, and a participant who blocked
+        the other never receives anything from this conversation."""
+        skip = [skip_sid] if skip_sid else []
+        for p in (conv["user_a"], conv["user_b"]):
+            if not allow.is_allowed(p):
+                kick(p)
+        blocked_a, blocked_b = db.dm_block_state(conv["user_a"], conv["user_b"])
+        if blocked_a:
+            skip += h.presence.sids_for(conv["user_a"])
+        if blocked_b:
+            skip += h.presence.sids_for(conv["user_b"])
+        socketio.emit(event, payload, to=room_of(conv["id"]), skip_sid=skip or None)
+
+    def join(login: str, conv_id: str, sids=None) -> None:
+        for sid in (sids if sids is not None else h.presence.sids_for(login)):
+            server.enter_room(sid, room_of(conv_id), namespace="/")
+
+    def leave(login: str, conv_id: str) -> None:
+        for sid in h.presence.sids_for(login):
+            server.leave_room(sid, room_of(conv_id), namespace="/")
+
+    def participant(data, *, write: bool = False):
+        """Returns (login, conv, other, error). The single gate for every DM
+        event: valid socket login, conversation exists, login is in it, the
+        login hasn't blocked the other (the conversation is hidden for them),
+        and for writes: no block either way and the other is still allowed."""
+        login = h.current_login()
+        if not login:
+            return None, None, None, "not_invited"
+        conv_id = data.get("conv") if isinstance(data, dict) else None
+        if not isinstance(conv_id, str) or not CONV_ID.fullmatch(conv_id):
+            return login, None, None, "not_found"
+        conv = db.dm_get_conversation(conv_id)
+        if conv is None or login not in (conv["user_a"], conv["user_b"]):
+            return login, None, None, "not_found"   # same answer as "doesn't exist"
+        other = other_of(conv, login)
+        i_blocked, they_blocked = db.dm_block_state(login, other)
+        if i_blocked:
+            return login, None, None, "blocked"
+        if write:
+            if not allow.is_allowed(other):
+                return login, None, None, "user_removed"
+            if they_blocked:
+                return login, None, None, "cant_message"
+            if not h.rules_ok(login):
+                return login, None, None, "rules"
+        return login, conv, other, None
+
+    def msg_id_arg(data, key="id") -> str | None:
+        v = data.get(key) if isinstance(data, dict) else None
+        return v if isinstance(v, str) and MSG_ID.fullmatch(v) else None
+
+    def reply_payload(row) -> dict | None:
+        if row["reply_to"] is None:
+            return None
+        if row["r_id"] is None or row["r_expires"] <= int(time.time() * 1000):
+            return {"id": row["reply_to"], "expired": True}
+        body = row["r_body"]
+        if len(body) > REPLY_SNIPPET:
+            body = body[:REPLY_SNIPPET].rstrip() + "\u2026"
+        return {"id": row["r_id"], "expired": False, "author": row["r_author"],
+                "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
+
+    def msg_payload(row, reactions=None) -> dict:
+        return {
+            "id": row["id"], "conv": row["conversation_id"], "author": row["author_login"],
+            "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
+            "kind": "text", "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
+            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": reactions or {},
+        }
+
+    def conv_header(conv, login: str) -> dict:
+        other = other_of(conv, login)
+        _, they_blocked = db.dm_block_state(login, other)
+        removed = not allow.is_allowed(other)
+        return {"id": conv["id"], "other": other, "other_name": name_of(other), "removed": removed,
+                "can_send": not removed and not they_blocked}
+
+    # ---- connect / removal ---------------------------------------------------
+
+    def on_connect(login: str, sid: str) -> None:
+        """Join this socket to the rooms of the login's own conversations
+        (found by login, so the participant check is the query itself),
+        except ones the login has hidden by blocking the other person."""
+        for conv in db.dm_conversations_of(login):
+            i_blocked, _ = db.dm_block_state(login, other_of(conv, login))
+            if not i_blocked:
+                server.enter_room(sid, room_of(conv["id"]), namespace="/")
+
+    def on_user_removed(login: str) -> None:
+        """Cut a removed user off and tell their DM partners."""
+        sids = h.presence.sids_for(login)
+        kick(login)
+        for conv in db.dm_conversations_of(login):
+            socketio.emit("dm_user_removed", {"conv": conv["id"], "login": login},
+                          to=room_of(conv["id"]), skip_sid=sids or None)
+
+    def watchdog() -> None:
+        while True:
+            socketio.sleep(WATCHDOG_EVERY_S)
+            try:
+                for login in h.presence.online_logins():
+                    if not allow.is_allowed(login):
+                        log.info("Disconnecting a user who is no longer on the allowlist")
+                        on_user_removed(login)
+            except Exception:
+                log.exception("DM watchdog error")
+
+    # ---- events ---------------------------------------------------------------
+
+    @socketio.on("dm_list")
+    def on_dm_list(*_args):
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        blocked = {r["login"] for r in db.dm_blocked_by(login)}
+        out = []
+        for r in db.dm_list(login):
+            if r["other"] in blocked:
+                continue   # hidden for the blocker
+            body = r["last_body"]
+            if len(body) > PREVIEW_CHARS:
+                body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
+            out.append({
+                "id": r["id"], "other": r["other"], "other_name": name_of(r["other"]),
+                "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
+                "last": {"id": r["last_id"], "author": r["last_author"], "body": body,
+                         "created_at": r["last_created"], "expires_at": r["last_expires"]},
+            })
+        return {"ok": True, "conversations": out}
+
+    @socketio.on("dm_contacts")
+    def on_dm_contacts(*_args):
+        """People you can start a DM with: allowlisted, not you, not blocked by you."""
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        blocked = {r["login"] for r in db.dm_blocked_by(login)}
+        logins = set(allow.logins())
+        if cfg.admin_login:
+            logins.add(cfg.admin_login)
+        online = set(h.presence.online_logins())
+        users = [{"login": lg, "name": name_of(lg), "online": lg in online}
+                 for lg in logins if lg != login and lg not in blocked]
+        users.sort(key=lambda u: u["name"].lower())
+        return {"ok": True, "users": users}
+
+    @socketio.on("dm_open")
+    def on_dm_open(data):
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        target = data.get("login") if isinstance(data, dict) else None
+        if not isinstance(target, str):
+            return {"ok": False, "error": "bad_request"}
+        target = normalize(target)
+        if target == login:
+            return {"ok": False, "error": "self"}
+        if not LOGIN_RE.fullmatch(target) or not allow.is_allowed(target):
+            return {"ok": False, "error": "not_allowed"}
+        i_blocked, _ = db.dm_block_state(login, target)
+        if i_blocked:
+            return {"ok": False, "error": "you_blocked"}
+        conv = db.dm_open_conversation(login, target, cfg.message_lifetime_seconds)
+        # both are participants: put their sockets in the room (not a blocker's)
+        join(login, conv["id"])
+        if not db.dm_block_state(target, login)[0]:
+            join(target, conv["id"])
+        return {"ok": True, "conversation": conv_header(conv, login)}
+
+    @socketio.on("dm_history")
+    def on_dm_history(data):
+        login, conv, other, err = participant(data)
+        if err:
+            return {"ok": False, "error": err}
+        join(login, conv["id"], sids=[request.sid])   # after the participant check
+        rx = db.dm_reactions_for(conv["id"])
+        return {
+            "ok": True, "conversation": conv_header(conv, login),
+            "messages": [msg_payload(r, rx.get(r["id"])) for r in db.dm_history(conv["id"], cfg.history_limit)],
+            "seen_upto": db.dm_seen_upto(conv["id"], other),
+        }
+
+    @socketio.on("dm_send")
+    def on_dm_send(data):
+        login, conv, _other, err = participant(data, write=True)
+        if err:
+            return {"ok": False, "error": err}
+        body = data.get("body")
+        if not isinstance(body, str):
+            return {"ok": False, "error": "bad_request"}
+        body = h.clean_body(body)
+        if not body:
+            return {"ok": False, "error": "empty"}
+        if len(body) > cfg.max_message_length:
+            return {"ok": False, "error": "too_long"}
+        reply_to = None
+        if data.get("reply_to") is not None:
+            reply_to = msg_id_arg(data, "reply_to")
+            if reply_to is None:
+                return {"ok": False, "error": "bad_request"}
+        if not h.limiter.allow(login):   # the SAME budget as group chat
+            return {"ok": False, "error": "rate_limited"}
+        row = db.dm_add_message(conv["id"], login, body, cfg.message_lifetime_seconds, reply_to=reply_to)
+        if row is None:
+            return {"ok": False, "error": "reply_gone"}
+        with typing_lock:
+            typing_last.pop((login, conv["id"]), None)
+        emit_conv(conv, "dm_message", msg_payload(row))
+        return {"ok": True, "id": row["id"]}
+
+    @socketio.on("dm_react")
+    def on_dm_react(data):
+        login, conv, _other, err = participant(data, write=True)
+        if err:
+            return {"ok": False, "error": err}
+        msg_id = msg_id_arg(data)
+        if msg_id is None or data.get("emoji") not in h.reactions:
+            return {"ok": False, "error": "bad_request"}
+        if not h.react_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        reactions = db.dm_toggle_reaction(conv["id"], msg_id, login, data["emoji"])
+        if reactions is None:
+            return {"ok": False, "error": "not_found"}
+        emit_conv(conv, "dm_reactions", {"conv": conv["id"], "id": msg_id, "reactions": reactions})
+        return {"ok": True}
+
+    @socketio.on("dm_typing")
+    def on_dm_typing(data):
+        login, conv, _other, err = participant(data, write=True)
+        if err:
+            return
+        key = (login, conv["id"])
+        t = time.monotonic()
+        with typing_lock:
+            if t - typing_last.get(key, 0.0) < TYPING_MIN_INTERVAL:
+                return
+            typing_last[key] = t
+        emit_conv(conv, "dm_typing", {"conv": conv["id"], "login": login, "name": name_of(login)},
+                  skip_sid=request.sid)
+
+    @socketio.on("dm_seen")
+    def on_dm_seen(data):
+        login, conv, _other, err = participant(data)
+        if err:
+            return {"ok": False}
+        msg_id = msg_id_arg(data)
+        if msg_id is None:
+            return {"ok": False}
+        if db.dm_set_read(conv["id"], login, msg_id):
+            emit_conv(conv, "dm_seen", {"conv": conv["id"], "login": login, "id": msg_id})
+        return {"ok": True}
+
+    @socketio.on("dm_report")
+    def on_dm_report(data):
+        login, conv, _other, err = participant(data)
+        if err:
+            return {"ok": False, "error": err}
+        msg_id = msg_id_arg(data)
+        msg = db.dm_get_message(conv["id"], msg_id) if msg_id else None
+        if msg is None:
+            return {"ok": False, "error": "not_found"}
+        if msg["author_login"] == login:
+            return {"ok": False, "error": "own_message"}
+        if not h.report_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds) and cfg.admin_login:
+            # a content-free nudge so an open admin page refreshes
+            for sid in h.presence.sids_for(cfg.admin_login):
+                socketio.emit("reports_changed", {}, to=sid)
+        log.info("A DM message was reported to the admin")
+        return {"ok": True}
+
+    @socketio.on("dm_block")
+    def on_dm_block(data):
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        target = data.get("login") if isinstance(data, dict) else None
+        if not isinstance(target, str) or not LOGIN_RE.fullmatch(normalize(target)):
+            return {"ok": False, "error": "bad_request"}
+        target = normalize(target)
+        if target == login:
+            return {"ok": False, "error": "self"}
+        db.dm_block(login, target)
+        conv = db.dm_conversation_between(login, target)
+        if conv is not None:
+            leave(login, conv["id"])   # the blocker stops receiving anything from it
+            for sid in h.presence.sids_for(login):
+                socketio.emit("dm_hidden", {"conv": conv["id"]}, to=sid)
+        return {"ok": True}
+
+    @socketio.on("dm_unblock")
+    def on_dm_unblock(data):
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        target = data.get("login") if isinstance(data, dict) else None
+        if not isinstance(target, str):
+            return {"ok": False, "error": "bad_request"}
+        target = normalize(target)
+        if not db.dm_unblock(login, target):
+            return {"ok": False, "error": "not_found"}
+        conv = db.dm_conversation_between(login, target)
+        if conv is not None:
+            join(login, conv["id"])
+        return {"ok": True}
+
+    @socketio.on("dm_blocks")
+    def on_dm_blocks(*_args):
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        return {"ok": True, "users": [
+            {"login": r["login"], "name": h.display_name(r["login"], r["display_name"], r["nickname"])}
+            for r in db.dm_blocked_by(login)
+        ]}
+
+    # ---- admin: reports only, never conversations ------------------------------
+
+    def admin_payload() -> dict:
+        return {"reports": [{
+            "id": r["id"],
+            "sender": r["sender_login"], "sender_name": h.display_name(r["sender_login"], r["s_display_name"], r["s_nickname"]),
+            "reporter_name": h.display_name(r["reporter"], r["r_display_name"], r["r_nickname"]),
+            "body": r["body"], "message_created_at": r["message_created_at"],
+            "created_at": r["created_at"], "expires_at": r["expires_at"], "message_alive": bool(r["alive"]),
+        } for r in db.dm_reports()]}
+
+    def report_id_arg(data) -> int | None:
+        v = data.get("id") if isinstance(data, dict) else None
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    @socketio.on("admin_report_dismiss")
+    def on_admin_report_dismiss(data):
+        if not h.require_admin():
+            return {"ok": False, "error": "forbidden"}
+        rid = report_id_arg(data)
+        if rid is None or not db.dm_delete_report(rid):
+            return {"ok": False, "error": "not_found"}
+        return {"ok": True}
+
+    @socketio.on("admin_report_delete_message")
+    def on_admin_report_delete_message(data):
+        """Delete the ONE reported message from its conversation. The admin
+        never learns which conversation that is."""
+        if not h.require_admin():
+            return {"ok": False, "error": "forbidden"}
+        rid = report_id_arg(data)
+        report = db.dm_get_report(rid) if rid is not None else None
+        if report is None:
+            return {"ok": False, "error": "not_found"}
+        conv_id = db.dm_delete_message(report["message_id"])
+        db.dm_delete_report(rid)
+        if conv_id:
+            conv = db.dm_get_conversation(conv_id)
+            if conv is not None:
+                emit_conv(conv, "dm_removed", {"conv": conv_id, "ids": [report["message_id"]], "reason": "deleted"})
+        return {"ok": True}
+
+    # ---- expiry ---------------------------------------------------------------
+
+    def sweep() -> None:
+        gone, convs, reports = db.dm_delete_expired()
+        for conv_id, ids in gone.items():
+            socketio.emit("dm_removed", {"conv": conv_id, "ids": ids, "reason": "expired"}, to=room_of(conv_id))
+        for conv_id in convs:
+            socketio.emit("dm_conv_removed", {"conv": conv_id}, to=room_of(conv_id))
+            server.close_room(room_of(conv_id), namespace="/")
+        if gone:
+            log.info("Expired %d direct message(s)", sum(len(v) for v in gone.values()))
+        if reports:
+            log.info("Expired %d report(s)", reports)
+        with typing_lock:
+            cutoff = time.monotonic() - 60
+            for k in [k for k, v in typing_last.items() if v < cutoff]:
+                del typing_last[k]
+
+    socketio.start_background_task(watchdog)
+
+    return type("DMs", (), {
+        "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
+        "sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
+    })()
