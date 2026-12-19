@@ -16,6 +16,7 @@ A message is (kind, body, data):
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 from datetime import datetime
@@ -120,6 +121,8 @@ def fuse_seconds(value, lifetime_s: int) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Invalid("bad_request")
+    if isinstance(value, float) and not math.isfinite(value):   # NaN / ±Infinity: int() would crash
         raise Invalid("bad_request")
     return int(max(FUSE_MIN_S, min(int(value), lifetime_s)))
 

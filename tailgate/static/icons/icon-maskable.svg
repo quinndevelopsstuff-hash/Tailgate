@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
-  <title>Tailgate</title>
+  <title>Orbit</title>
   <!-- maskable: full-bleed background, art scaled to 80% so it stays inside the 40% safe-zone circle -->
   <rect width="180" height="180" fill="#1C1C1E"/>
   <g transform="translate(90 90) scale(0.8) translate(-90 -90)">

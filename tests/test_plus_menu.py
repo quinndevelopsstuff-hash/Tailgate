@@ -214,6 +214,20 @@ class PlusMenuTest(unittest.TestCase):
         finally:
             extras.FUSE_MIN_S = old
 
+    def test_non_finite_numbers_rejected(self):
+        # NaN and ±Infinity are valid in Socket.IO's JSON; int() on them used to crash the handler
+        alice, bob = self.client(ALICE), self.client(BOB)
+        conv = self.open_dm(alice, "bob")
+        bad = {"ok": False, "error": "bad_request"}
+        for value in (float("inf"), float("-inf"), float("nan")):
+            self.assertEqual(alice.emit("send", {"body": "x", "fuse": value}, callback=True), bad)
+            self.assertEqual(alice.emit("dm_send", {"conv": conv, "body": "x", "fuse": value}, callback=True), bad)
+        self.assertEqual(self.events(alice, "message"), [])        # nothing was stored or sent
+        self.assertEqual(self.events(bob, "dm_message"), [])
+        admin = self.client(self.cfg.admin_login)
+        for value in (float("inf"), float("nan")):
+            self.assertEqual(admin.emit("admin_delete", {"id": value}, callback=True), bad)
+
     def test_group_attachments(self):
         alice = self.client(ALICE)
         r = self.attach(ALICE, png_with_gps(), name="holiday.jpeg")

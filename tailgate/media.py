@@ -16,6 +16,7 @@ can't make them read other files or reach the network.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import warnings
@@ -181,7 +182,9 @@ def probe_video(path: Path) -> VideoInfo:
     durations = []
     for v in [fmt.get("duration"), video.get("duration"), audio.get("duration") if audio else None]:
         try:
-            durations.append(float(v))
+            d = float(v)
+            if math.isfinite(d):   # a "nan"/"inf" duration would slip past the length check
+                durations.append(d)
         except (TypeError, ValueError):
             pass
     if not durations:
@@ -262,7 +265,7 @@ def probe_audio(path: Path) -> AudioInfo:
     for v in (fmt.get("duration"), audio.get("duration")):
         try:
             d = float(v)
-            if d > 0:
+            if math.isfinite(d) and d > 0:
                 durations.append(d)
         except (TypeError, ValueError):
             pass

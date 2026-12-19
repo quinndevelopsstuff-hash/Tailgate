@@ -669,7 +669,7 @@ def create_app(cfg: Config):
             return {"ok": False, "error": "forbidden"}
         try:
             msg_id = int(data.get("id"))
-        except (AttributeError, TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError, OverflowError):   # OverflowError: Infinity
             return {"ok": False, "error": "bad_request"}
         if not db.delete_message(msg_id):
             return {"ok": False, "error": "not_found"}
