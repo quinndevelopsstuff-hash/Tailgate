@@ -258,27 +258,65 @@ chmod 600 config.toml && sed -i -e "s|^turn_host = .*|turn_host = \"$(tailscale 
 sudo sh -c 'sed -e "s/__TAILSCALE_IP__/$(tailscale ip -4)/g" -e "s/__TURN_SECRET__/$(cat /etc/turnserver-secret)/" deploy/coturn.conf > /etc/turnserver.conf' && sudo chown root:turnserver /etc/turnserver.conf && sudo chmod 0640 /etc/turnserver.conf
 ```
 
-**5. Enable and start coturn, then restart Orbit.** If Tailscale isn't up yet at boot, coturn keeps retrying and binds once the Tailscale IP appears.
+**5. Start coturn after Tailscale.** This systemd drop-in (`deploy/coturn-override.conf`) makes coturn start after `tailscaled` and restart 5 seconds after a failure, so a boot where Tailscale is slow doesn't leave calls broken:
+
+```bash
+sudo mkdir -p /etc/systemd/system/coturn.service.d && sudo cp deploy/coturn-override.conf /etc/systemd/system/coturn.service.d/override.conf && sudo systemctl daemon-reload
+```
+
+**6. Firewall the relay to its own ports.** coturn's `allowed-peer-ip` (fivepi's own Tailscale IP, where the other caller's relay address is) works by address, not port, so on its own the relay could reach **any** UDP port on that IP, for example another service on the Pi. `deploy/orbit-turn.nft` is a small nftables table that lets packets from the `turnserver` user to that IP through only on the relay ports `49160-49200` and drops everything else. Nothing else on the Pi is affected. Install nftables (if it isn't already) and the table with your Tailscale IP filled in:
+
+```bash
+sudo apt install -y nftables
+```
+
+```bash
+sudo mkdir -p /etc/nftables.d && sudo sh -c 'sed "s/__TAILSCALE_IP__/$(tailscale ip -4)/g" deploy/orbit-turn.nft > /etc/nftables.d/orbit-turn.nft'
+```
+
+Load it now. This only touches its own `orbit_turn` table, so it's safe to run again (for example after a Tailscale IP change and the command above):
+
+```bash
+sudo nft -f /etc/nftables.d/orbit-turn.nft
+```
+
+Load it at every boot: include it from `/etc/nftables.conf` and enable `nftables.service`, which runs that file early at boot, before Docker and Tailscale add their own rules:
+
+```bash
+grep -q 'orbit-turn.nft' /etc/nftables.conf || echo 'include "/etc/nftables.d/orbit-turn.nft"' | sudo tee -a /etc/nftables.conf > /dev/null
+```
+
+```bash
+sudo nft -c -f /etc/nftables.conf && sudo systemctl enable nftables
+```
+
+The first part (`nft -c`) only checks the file, without applying it. **Don't `restart`, `reload` or `stop` nftables.service on this Pi:** Debian's `/etc/nftables.conf` starts with `flush ruleset` (and stopping the service flushes too), which would wipe the rules Docker (Jellyfin, Nextcloud) and Tailscale add after boot until they're restarted. Use the `nft -f` command above instead. Check the table is loaded; it should show the accept rule for `udp dport 49160-49200` and a `drop` rule with a counter:
+
+```bash
+sudo nft list table inet orbit_turn
+```
+
+**7. Enable and start coturn, then restart Orbit.**
 
 ```bash
 sudo systemctl enable coturn && sudo systemctl restart coturn && sudo systemctl restart tailgate
 ```
 
-**6. Check it.** This makes two test clients relay packets to each other through coturn. It should print `Total lost packets 0 (0.000000%)`:
+**8. Check it.** This makes two test clients relay packets to each other through coturn. It should print `Total lost packets 0 (0.000000%)`. (The test runs on the Pi itself, so it connects from `127.0.0.1`: the firewall above drops coturn's packets to a client on fivepi's own Tailscale IP, which a phone never is.)
 
 ```bash
-turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-test -y -n 3 -m 1 -c "$(tailscale ip -4)" 2>&1 | grep "Total lost"
+turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-test -L 127.0.0.1 -y -n 3 -m 1 -c "$(tailscale ip -4)" 2>&1 | grep "Total lost"
 ```
 
 And this checks coturn refuses to relay anywhere else (here, the Pi's own SSH port). It should print `error 403 (Forbidden IP)`:
 
 ```bash
-turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-test -e 127.0.0.1 -r 22 -n 1 -m 1 "$(tailscale ip -4)" 2>&1 | grep -m1 "Forbidden"
+turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-ssrf -L 127.0.0.1 -e 127.0.0.1 -r 22 -n 1 -m 1 "$(tailscale ip -4)" 2>&1 | grep -m1 "Forbidden"
 ```
 
 If the first test prints nothing, look at `sudo journalctl -u coturn -n 30`. coturn logs to syslog; it never logs passwords, and the usernames in its log are random per call, so they don't say who called.
 
-**7. Let friends reach it.** In the Tailscale admin console's access controls, add the coturn ports to the existing rule that shares fivepi's IP with your friends, so its `ip` list reads:
+**9. Let friends reach it.** In the Tailscale admin console's access controls, add the coturn ports to the existing rule that shares fivepi's IP with your friends, so its `ip` list reads:
 
 ```json
 "ip": ["tcp:10443", "udp:3478", "tcp:3478", "udp:49160-49200"]
@@ -335,7 +373,7 @@ Phase 10 adds 1:1 voice calls in DMs. No new Python dependencies; calls need cot
 cd ~/tailgate && git pull && sudo systemctl restart tailgate
 ```
 
-Then follow "Voice calls (coturn)" above, including the Tailscale grant for your friends. Also in this update: when someone is removed from the guest list, the group invites they **sent** are deleted too, not just the ones sent to them. And group notifications ("New message in a group", "New group invite") now show their real text on iPhone; before, the service worker didn't know them and showed a generic "New activity".
+Then follow "Voice calls (coturn)" above, including the Tailscale grant for your friends. If you already set up coturn from an earlier version of these steps, just do steps 5 and 6 (the boot-order drop-in and the relay firewall), then `sudo systemctl restart coturn`. Also in this update: when someone is removed from the guest list, the group invites they **sent** are deleted too, not just the ones sent to them. And group notifications ("New message in a group", "New group invite") now show their real text on iPhone; before, the service worker didn't know them and showed a generic "New activity".
 
 ### Upgrading to the Orbit name
 
@@ -965,7 +1003,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **VAPID keys** are generated once into `data/vapid_private.pem` (`0600`) and reused across restarts. Each push's token has a configurable `sub` contact and expires 6 hours ahead.
 - The service worker is served from `/sw.js` (scope `/`, `Cache-Control: no-cache`) and only handles pushes and notification taps. The CSP gains `worker-src 'self'` and nothing else.
 - **Calls: the server is the referee.** `call_start` runs the DM participant check (the other person still on the guest list, no block either way), allows one call per person ("busy") and at most 5 call starts a minute per person. Every other call event names a random call id and is refused with `not_found` unless the sender is one of that call's two people. Call events are only ever sent to the two participants' own sockets, never to a room or everyone. Once a call is answered, SDP and ICE are relayed only between the caller's socket and the **one** callee device that answered (the callee's other devices stop ringing). Signals are shape-checked and capped at 16 KB. The caller always makes the offers. A dropped socket can rejoin its call within 15 seconds only with a per-call token that was given to that device alone. A block or a removal ends a call immediately.
-- **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
+- **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). On top of that, an nftables table (`deploy/orbit-turn.nft`, loaded at boot) lets coturn's own packets reach that IP only on the relay ports 49160-49200, because `allowed-peer-ip` is by address and would otherwise let the relay reach any UDP port on the Pi. It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
 - **No fixed TURN password.** coturn uses `use-auth-secret`: Orbit mints credentials as username `<unix expiry>:<random id>` and password `base64(HMAC-SHA1(secret, username))`, valid for 1 hour. They're sent only in socket events to the two participants of an answered call (never in the page HTML or the hello payload), and the random id means coturn's log doesn't say who called. The secret lives in `/etc/turnserver-secret`, `/etc/turnserver.conf` (both `root:turnserver 0640`) and `config.toml` (`0600`), never in the repo. `turn_host` must be a Tailscale address (`100.64.0.0/10`) or Orbit refuses to start.
 - **Calls use the microphone only after a tap** on Call or Accept, and every way a call ends stops the microphone and closes the connection. Remote audio plays through a plain `<audio>` element. The page's CSP and `Permissions-Policy` are unchanged (WebRTC isn't governed by `connect-src`, and `microphone=(self)` was already there for voice messages).
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
@@ -997,6 +1035,8 @@ rules.example.md   default house rules (copy to rules.md)
 tests/             unit tests: push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
+deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure
+deploy/orbit-turn.nft        nftables table: coturn may reach fivepi's Tailscale IP only on its relay ports
 ```
 
 ## Icons

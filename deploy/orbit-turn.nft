@@ -1,0 +1,24 @@
+# Orbit: keep coturn's relay on its own ports (see the README, "Voice calls").
+#
+# coturn's allowed-peer-ip lets the relay talk to fivepi's own Tailscale IP,
+# but by address only: without this table a TURN client could relay to ANY
+# UDP port there (other services on the Pi). This allows packets from the
+# turnserver user to that IP only when they go to coturn's relay ports
+# (49160-49200, the other caller's relay address) and drops everything else.
+# Other traffic, and coturn's replies to phones, are untouched.
+#
+# __TAILSCALE_IP__ is filled in at install (tailscale ip -4). The file only
+# ever touches its own table, so loading it again is safe and leaves Docker's
+# and Tailscale's rules alone: it declares the table, deletes it, then
+# recreates it, all in one transaction.
+
+table inet orbit_turn
+delete table inet orbit_turn
+
+table inet orbit_turn {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid "turnserver" ip daddr __TAILSCALE_IP__ udp dport 49160-49200 accept
+		meta skuid "turnserver" ip daddr __TAILSCALE_IP__ counter drop
+	}
+}
