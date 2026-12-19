@@ -49,7 +49,7 @@
   }
 
   // ---------- list ----------
-  const canDelete = (f) => !!T.state.me && (f.owner === T.state.me.login || T.state.me.is_admin);
+  const canDelete = (f) => !!T.state.me && (f.owner === T.state.me.uid || T.state.me.is_admin);
 
   function buildRow(f) {
     const li = el("li", "file-row");
@@ -73,7 +73,7 @@
     const meta = el("div", "file-meta");
     meta.appendChild(el("span", "", fmtSize(f.size)));
     meta.appendChild(el("span", "sep", "·"));
-    meta.appendChild(el("span", "", T.state.me && f.owner === T.state.me.login ? "You" : f.owner_name));
+    meta.appendChild(el("span", "", T.state.me && f.owner === T.state.me.uid ? "You" : f.owner_name));
     meta.appendChild(el("span", "sep", "·"));
     const label = el("span", "file-left");
     meta.appendChild(label);
@@ -302,10 +302,10 @@
   socket.on("hello", load);
   socket.on("file_added", (f) => {
     addFile(f);
-    if (T.state.me && f.owner === T.state.me.login) refreshLimits();
+    if (T.state.me && f.owner === T.state.me.uid) refreshLimits();
   });
   socket.on("files_removed", (d) => {
-    const mine = d.ids.some((id) => { const e = files.get(id); return e && T.state.me && e.data.owner === T.state.me.login; });
+    const mine = d.ids.some((id) => { const e = files.get(id); return e && T.state.me && e.data.owner === T.state.me.uid; });
     dropFiles(d.ids);
     if (mine) refreshLimits();
   });

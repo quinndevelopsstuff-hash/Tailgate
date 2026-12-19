@@ -200,6 +200,21 @@
       <p class="label">Blocked people</p>
       <ul id="blocked-list" class="blocked-list"></ul>
     </div>
+    <div id="push-section" class="push-section" hidden>
+      <p class="label">Notifications</p>
+      <p class="muted small">Notifications never show what was said or who said it, just "New DM", "New message in the chat" or "New story".</p>
+      <button type="button" class="btn primary wide" id="push-enable">Enable notifications</button>
+      <div id="push-on" hidden>
+        <label class="toggle-row"><span>Direct messages to me</span><input type="checkbox" id="push-dm"></label>
+        <label class="toggle-row"><span>Group chat messages</span><input type="checkbox" id="push-chat"></label>
+        <label class="toggle-row"><span>New stories</span><input type="checkbox" id="push-story"></label>
+        <div class="push-actions">
+          <button type="button" class="btn ghost" id="push-test">Send test notification</button>
+          <button type="button" class="btn ghost" id="push-off">Turn off notifications</button>
+        </div>
+      </div>
+      <p id="push-msg" class="muted small" role="status" hidden></p>
+    </div>
     <button type="button" class="menu-row" id="rules-btn">
       {% include "_flame.html" %}<span>House rules</span>
       <svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -293,5 +308,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }}"></script>
 {% endblock %}

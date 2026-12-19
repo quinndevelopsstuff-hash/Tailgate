@@ -30,8 +30,8 @@
     lifetime: 24 * HOUR,
     maxLength: 2000,
     reactionSet: [],
-    users: new Map(),     // login -> display name
-    seen: new Map(),      // group chat: login -> last seen message id
+    users: new Map(),     // opaque user id -> display name (logins never reach the browser)
+    seen: new Map(),      // group chat: user id -> last seen message id
     menuFor: null,        // entry the action menu is open for (entry.view is its chat view)
     rulesOk: true,
     rulesVersion: 0,
@@ -40,7 +40,7 @@
   };
 
   const now = () => Date.now() + state.offset;
-  const nameOf = (login) => state.users.get(login) || login.split("@")[0];
+  const nameOf = (uid) => state.users.get(uid) || "Someone";
   const coarse = window.matchMedia("(pointer: coarse)").matches;
 
   const ERRORS = {
@@ -92,9 +92,9 @@
     const chars = words.length > 1 ? [Array.from(words[0])[0], Array.from(words[1])[0]] : Array.from(words[0] || "?").slice(0, 2);
     return chars.join("").toUpperCase();
   }
-  function colorFor(login) {
+  function colorFor(uid) {
     let h = 0;
-    for (let i = 0; i < login.length; i++) h = (h * 31 + login.charCodeAt(i)) | 0;
+    for (let i = 0; i < uid.length; i++) h = (h * 31 + uid.charCodeAt(i)) | 0;
     return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length];
   }
 
@@ -160,7 +160,7 @@
     function buildMessage(m) {
       const li = el("li", "msg");
       li.dataset.id = key(m.id);
-      if (state.me && m.author === state.me.login) li.classList.add("mine");
+      if (state.me && m.author === state.me.uid) li.classList.add("mine");
       const author = el("div", "author", m.name);
       const quote = el("button", "quote");
       quote.type = "button";
@@ -212,13 +212,13 @@
       const order = state.reactionSet.concat(Object.keys(rx).filter((k) => !state.reactionSet.includes(k)));
       const chips = [];
       for (const emoji of order) {
-        const logins = rx[emoji];
-        if (!logins || !logins.length) continue;
+        const uids = rx[emoji];
+        if (!uids || !uids.length) continue;
         const chip = el("button", "chip");
         chip.type = "button";
-        if (state.me && logins.includes(state.me.login)) chip.classList.add("mine");
-        chip.append(el("span", "", emoji), el("span", "n", String(logins.length)));
-        const who = logins.map(nameOf).join(", ");
+        if (state.me && uids.includes(state.me.uid)) chip.classList.add("mine");
+        chip.append(el("span", "", emoji), el("span", "n", String(uids.length)));
+        const who = uids.map(nameOf).join(", ");
         chip.title = who;
         chip.setAttribute("aria-label", emoji + " from " + who);
         chip.addEventListener("click", () => v.react(e.data.id, emoji));
@@ -311,10 +311,10 @@
       v.keepBottom(() => renderReactions(e));
     };
 
-    v.renameUser = (login, name) => {
+    v.renameUser = (uid, name) => {
       for (const e of v.msgs.values()) {
-        if (e.data.author === login) { e.data.name = name; e.author.textContent = name; }
-        if (e.data.reply && !e.data.reply.expired && e.data.reply.author === login) { e.data.reply.name = name; renderQuote(e); }
+        if (e.data.author === uid) { e.data.name = name; e.author.textContent = name; }
+        if (e.data.reply && !e.data.reply.expired && e.data.reply.author === uid) { e.data.reply.name = name; renderQuote(e); }
       }
       v.renderSeen();
     };
@@ -373,21 +373,21 @@
       });
       setTimeout(() => { if (v.nearBottom()) v.scrollToBottom(); }, 200);  // after the height transition
     }
-    v.setTyper = (login, name) => {
-      if (state.me && login === state.me.login) return;
-      const prev = v.typers.get(login);
+    v.setTyper = (uid, name) => {
+      if (state.me && uid === state.me.uid) return;
+      const prev = v.typers.get(uid);
       if (prev) clearTimeout(prev.timer);
-      v.typers.set(login, { name, timer: setTimeout(() => v.clearTyper(login), TYPING_CLEAR_AFTER) });
+      v.typers.set(uid, { name, timer: setTimeout(() => v.clearTyper(uid), TYPING_CLEAR_AFTER) });
       renderTyping();
     };
-    v.clearTyper = (login) => {
-      const t = v.typers.get(login);
+    v.clearTyper = (uid) => {
+      const t = v.typers.get(uid);
       if (!t) return;
       clearTimeout(t.timer);
-      v.typers.delete(login);
+      v.typers.delete(uid);
       renderTyping();
     };
-    v.clearTypers = () => { for (const login of [...v.typers.keys()]) v.clearTyper(login); };
+    v.clearTypers = () => { for (const uid of [...v.typers.keys()]) v.clearTyper(uid); };
 
     // seen receipts
     v.renderSeen = () => {
@@ -397,7 +397,7 @@
       if (o.seenMode === "dm") {
         // "Seen" under my last message once the other person has read it
         let show = false;
-        if (last.data.author === state.me.login && v.seenUpto != null) {
+        if (last.data.author === state.me.uid && v.seenUpto != null) {
           const ids = [...o.messages.children].map((li) => li.dataset.id);
           show = ids.indexOf(key(v.seenUpto)) >= ids.indexOf(key(last.data.id));
         }
@@ -405,16 +405,16 @@
         return;
       }
       const viewers = [];
-      for (const [login, id] of state.seen) {
-        if (id >= last.data.id && login !== state.me.login && login !== last.data.author) viewers.push(login);
+      for (const [uid, id] of state.seen) {
+        if (id >= last.data.id && uid !== state.me.uid && uid !== last.data.author) viewers.push(uid);
       }
       if (!viewers.length) { row.hidden = true; return; }
       viewers.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
       const MAX = 6;
-      const nodes = viewers.slice(0, MAX).map((login) => {
-        const a = el("span", "avatar", initials(nameOf(login)));
-        a.style.backgroundColor = colorFor(login);
-        a.title = nameOf(login);
+      const nodes = viewers.slice(0, MAX).map((uid) => {
+        const a = el("span", "avatar", initials(nameOf(uid)));
+        a.style.backgroundColor = colorFor(uid);
+        a.title = nameOf(uid);
         return a;
       });
       if (viewers.length > MAX) nodes.push(el("span", "avatar more", "+" + (viewers.length - MAX)));
@@ -432,7 +432,7 @@
       const last = v.lastEntry();
       if (!last || !onScreen(last)) return;
       if (o.seenMode === "dm") {
-        if (last.data.author === state.me.login || v.lastSeenSent === key(last.data.id)) return;
+        if (last.data.author === state.me.uid || v.lastSeenSent === key(last.data.id)) return;
       } else if (last.data.id <= (v.lastSeenSent || 0)) {
         return;
       }
@@ -578,12 +578,12 @@
     state.menuFor = entry;
     const mine = (entry.data.reactions || {});
     for (const b of els.menuEmojis.children) {
-      const logins = mine[b.dataset.emoji] || [];
-      b.classList.toggle("active", !!state.me && logins.includes(state.me.login));
+      const uids = mine[b.dataset.emoji] || [];
+      b.classList.toggle("active", !!state.me && uids.includes(state.me.uid));
     }
     const o = entry.view.o;
     // Report: only in DMs, only for the other person's messages
-    els.menuReport.hidden = !(o.backend.report && state.me && entry.data.author !== state.me.login);
+    els.menuReport.hidden = !(o.backend.report && state.me && entry.data.author !== state.me.uid);
     entry.li.classList.add("focused");
     o.messages.classList.add("has-focus");
     els.menuBackdrop.hidden = false;
@@ -645,11 +645,11 @@
   // ---------- presence ----------
   function renderPresence(p) {
     els.onlineCount.textContent = String(p.count);
-    const people = p.people || p.names.map((n) => ({ login: null, name: n }));
+    const people = p.people || p.names.map((n) => ({ uid: null, name: n }));
     els.onlineList.replaceChildren(...people.map((person) => {
       const li = el("li");
-      const isMe = state.me && person.login === state.me.login;
-      if (person.login && !isMe && window.Tailgate.openDM) {
+      const isMe = state.me && person.uid === state.me.uid;
+      if (person.uid && !isMe && window.Tailgate.openDM) {
         // tap a name to start a DM
         const b = el("button", "person", person.name);
         b.type = "button";
@@ -657,7 +657,7 @@
         b.addEventListener("click", () => {
           els.onlinePop.hidden = true;
           els.onlineBtn.setAttribute("aria-expanded", "false");
-          window.Tailgate.openDM(person.login);
+          window.Tailgate.openDM(person.uid);
         });
         li.appendChild(b);
       } else {
@@ -748,7 +748,7 @@
     state.blocked = false;
     state.users = new Map(Object.entries(h.users));
     state.seen = new Map(Object.entries(h.seen));
-    group.lastSeenSent = h.seen[h.me.login] || 0;
+    group.lastSeenSent = h.seen[h.me.uid] || 0;
     for (const v of views) v.o.input.maxLength = h.max_length;
     els.nickname.maxLength = h.max_nickname;
     els.lifetimeLabel.textContent = lifetimeText(h.lifetime_ms);
@@ -765,20 +765,20 @@
 
   socket.on("message", (m) => {
     group.clearTyper(m.author);
-    group.add(m, { forceScroll: state.me && m.author === state.me.login });
+    group.add(m, { forceScroll: state.me && m.author === state.me.uid });
   });
   socket.on("messages_removed", (p) => group.remove(p.ids, true));
   socket.on("reactions", (p) => group.setReactions(p.id, p.reactions));
-  socket.on("typing", (t) => group.setTyper(t.login, t.name));
+  socket.on("typing", (t) => group.setTyper(t.uid, t.name));
   socket.on("seen", (s) => {
-    if ((state.seen.get(s.login) || 0) >= s.message_id) return;
-    state.seen.set(s.login, s.message_id);
+    if ((state.seen.get(s.uid) || 0) >= s.message_id) return;
+    state.seen.set(s.uid, s.message_id);
     group.renderSeen();
   });
   socket.on("presence", renderPresence);
   socket.on("user_updated", (u) => {
-    state.users.set(u.login, u.name);
-    for (const v of views) v.renameUser(u.login, u.name);
+    state.users.set(u.uid, u.name);
+    for (const v of views) v.renameUser(u.uid, u.name);
     document.dispatchEvent(new CustomEvent("tailgate:user", { detail: u }));
   });
   socket.on("removed", () => {

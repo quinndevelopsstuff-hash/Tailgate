@@ -574,7 +574,6 @@ body.viewing { overflow: hidden; }
 .contact .avatar.big { width: 36px; height: 36px; font-size: .8rem; flex: 0 0 auto; }
 .contact-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .contact-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.contact-login { font-size: .76rem; color: var(--ash); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .contact-online { font-size: .72rem; color: var(--glow); }
 
 .blocked-section { margin-top: 14px; }
@@ -639,3 +638,13 @@ ol.install-steps, .install-steps ol { list-style: none; padding: 0; margin: 0; }
 .brand { cursor: pointer; -webkit-user-select: none; user-select: none; }
 .install { touch-action: manipulation; }
 .install-flame { display: flex; justify-content: center; }
+
+/* ---------- notifications (menu sheet) ---------- */
+.push-section { margin-top: 14px; }
+.push-section .label { margin: 0 0 4px; font-size: .85rem; color: var(--ash); }
+.push-section .muted.small { margin: 0 0 10px; }
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 1rem; }
+.toggle-row:first-child { border-top: 0; }
+.toggle-row input { width: 22px; height: 22px; accent-color: var(--mine); }
+.push-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+#push-msg { margin-top: 10px; }

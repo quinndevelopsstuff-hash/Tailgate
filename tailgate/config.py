@@ -54,6 +54,10 @@ class Config:
     require_standalone: bool = True
     admin_browser_ok: bool = True
 
+    # Web push: the VAPID JWT "sub" claim (mailto: or https:). Apple rejects
+    # pushes whose JWT lacks a valid one.
+    push_subject: str = "mailto:admin@example.invalid"
+
     # Uploads (files tab + stories). upload_dir_explicit means it came from
     # TAILGATE_UPLOAD_DIR or config: then it must already exist (so an
     # unmounted HDD never silently fills the SD card).
@@ -93,6 +97,7 @@ def load_config() -> Config:
     rules = raw.get("rules", {})
     uploads = raw.get("uploads", {})
     app_sec = raw.get("app", {})
+    push_sec = raw.get("push", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -122,6 +127,10 @@ def load_config() -> Config:
 
     c.require_standalone = bool(app_sec.get("require_standalone", c.require_standalone))
     c.admin_browser_ok = bool(app_sec.get("admin_browser_ok", c.admin_browser_ok))
+
+    c.push_subject = str(push_sec.get("subject", c.push_subject)).strip()
+    if not (c.push_subject.startswith("mailto:") and "@" in c.push_subject) and not c.push_subject.startswith("https://"):
+        raise SystemExit("[tailgate] [push] subject must be a mailto: address or an https:// URL")
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
 

@@ -21,7 +21,7 @@
 
   const convs = new Map();   // conversation id -> { data, li, label, preview, dot, sub }
   let current = null;        // header of the open conversation: { id, other, other_name, removed, can_send }
-  const me = () => (state.me ? state.me.login : null);
+  const me = () => (state.me ? state.me.uid : null);
 
   const isOpen = (convId) => !!current && current.id === convId;
   const openAndVisible = (convId) => isOpen(convId) && !ui.pane.hidden && ui.welcome.hidden && !document.hidden;
@@ -52,6 +52,7 @@
     for (const c of convs.values()) if (c.data.unread) n++;
     ui.badge.hidden = n === 0;
     ui.badge.textContent = n > 9 ? "9+" : String(n);
+    if (T.setAppBadge) T.setAppBadge(n);
     $("tab-dms").setAttribute("aria-label", n ? "DMs, " + n + " unread" : "DMs");
   }
 
@@ -193,14 +194,14 @@
   }
 
   // Start (or reopen) a DM with someone: from the picker or the online list.
-  function openDM(login) {
+  function openDM(uid) {
     if (!T.rulesOk()) { T.showRules(); return; }
     T.showPane("pane-dms");
-    socket.timeout(8000).emit("dm_open", { login }, (err, res) => {
+    socket.timeout(8000).emit("dm_open", { uid }, (err, res) => {
       if (err) { T.showStatus("Couldn't start that conversation. Check your connection.", 3000); return; }
       if (!res.ok) {
         const msg = {
-          you_blocked: "You've blocked " + T.nameOf(login) + ". Unblock them in the menu first.",
+          you_blocked: "You've blocked " + T.nameOf(uid) + ". Unblock them in the menu first.",
           not_allowed: "That person isn't on the guest list.",
           self: "That's you!",
         }[res.error] || "Couldn't start that conversation.";
@@ -227,12 +228,12 @@
         const b = el("button", "contact");
         b.type = "button";
         const av = el("span", "avatar big", T.initials(u.name));
-        av.style.setProperty("background", T.colorFor(u.login));
+        av.style.setProperty("background", T.colorFor(u.uid));
         const txt = el("span", "contact-text");
-        txt.append(el("span", "contact-name", u.name), el("span", "contact-login", u.login));
+        txt.append(el("span", "contact-name", u.name));
         b.append(av, txt);
         if (u.online) b.appendChild(el("span", "contact-online", "online"));
-        b.addEventListener("click", () => { ui.newDialog.close(); openDM(u.login); });
+        b.addEventListener("click", () => { ui.newDialog.close(); openDM(u.uid); });
         li.appendChild(b);
         ui.contacts.appendChild(li);
       }
@@ -251,7 +252,7 @@
   ui.blockBtn.addEventListener("click", () => {
     if (!current) return;
     const h = current;
-    socket.timeout(8000).emit("dm_block", { login: h.other }, (err, res) => {
+    socket.timeout(8000).emit("dm_block", { uid: h.other }, (err, res) => {
       ui.options.close();
       if (err || !res.ok) { T.showStatus("Couldn't block. Try again.", 3000); return; }
       hideConversation(h.id);
@@ -277,7 +278,7 @@
         b.type = "button";
         b.addEventListener("click", () => {
           b.disabled = true;
-          socket.emit("dm_unblock", { login: u.login }, (r) => {
+          socket.emit("dm_unblock", { uid: u.uid }, (r) => {
             if (r && r.ok) {
               li.remove();
               ui.blockedSection.hidden = ui.blockedList.children.length === 0;
@@ -338,9 +339,9 @@
     refreshList();
   });
   socket.on("dm_reactions", (p) => { if (isOpen(p.conv)) view.setReactions(p.id, p.reactions); });
-  socket.on("dm_typing", (t) => { if (isOpen(t.conv)) view.setTyper(t.login, t.name); });
+  socket.on("dm_typing", (t) => { if (isOpen(t.conv)) view.setTyper(t.uid, t.name); });
   socket.on("dm_seen", (s) => {
-    if (s.login === me()) { setUnread(s.conv, false); return; }   // read on another of my devices
+    if (s.uid === me()) { setUnread(s.conv, false); return; }   // read on another of my devices
     if (isOpen(s.conv)) { view.seenUpto = s.id; view.renderSeen(); }
   });
   socket.on("dm_user_removed", (p) => {
@@ -358,8 +359,8 @@
 
   document.addEventListener("tailgate:user", (ev) => {
     const u = ev.detail;
-    for (const c of convs.values()) if (c.data.other === u.login) { c.data.other_name = u.name; fillRow(c); }
-    if (current && current.other === u.login) setHeader(Object.assign({}, current, { other_name: u.name }));
+    for (const c of convs.values()) if (c.data.other === u.uid) { c.data.other_name = u.name; fillRow(c); }
+    if (current && current.other === u.uid) setHeader(Object.assign({}, current, { other_name: u.name }));
   });
 
   document.addEventListener("tailgate:tick", (ev) => {

@@ -1,0 +1,167 @@
+"""Zero-content notifications: a push payload must never carry user content.
+
+Run from the repo root:  .venv/bin/python -m unittest discover -s tests -v
+
+Sends a DM, a group message and a story with distinctive text, a distinctive
+nickname and a distinctive filename, captures every push payload the server
+builds, and checks that none of that (and no login, user id or conversation
+id) appears in it. No network: the actual sender is replaced by a capture.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tailgate.config import Config
+from tailgate.app import create_app
+from tailgate import push as pushmod
+
+ORIGIN = "https://tailgate.test"
+SENDER = "sender.person@example.com"
+RECIPIENT = "recipient.person@example.com"
+TEXT_DM = "zebra-marmalade-DM-90417"
+TEXT_CHAT = "quartz-pelican-CHAT-55120"
+NICKNAME = "Captain Wobblesworth"
+FILENAME = "secret-plans-77342.png"
+ENDPOINT = "https://web.push.apple.com/QH-test-endpoint-not-real"
+
+
+def tiny_png() -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (255, 120, 60)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+class PushPrivacyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "allowlist.txt").write_text(f"{SENDER}\n{RECIPIENT}\n")
+        (self.tmp / "rules.md").write_text("# Rules\n1. Be nice.\n")
+        cfg = Config()
+        cfg.public_origins = [ORIGIN]
+        cfg.admin_login = "admin@example.com"
+        cfg.allowlist_file = self.tmp / "allowlist.txt"
+        cfg.rules_file = self.tmp / "rules.md"
+        cfg.data_dir = self.tmp / "data"
+        cfg.upload_dir = self.tmp / "data" / "uploads"
+        self.cfg = cfg
+        self.app, self.sio = create_app(cfg)
+        self.captured: list[tuple[str, str, str]] = []
+        # find the Push instance through the module-level hook used by tests
+        self.push = pushmod.LAST_INSTANCE
+        self.push.send_func = lambda sub, payload, kind: self.captured.append((sub["endpoint"], payload, kind))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def client(self, login):
+        c = self.sio.test_client(self.app, headers={"Tailscale-User-Login": login, "Origin": ORIGIN})
+        self.assertTrue(c.is_connected())
+        self.assertTrue(c.emit("agree_rules", {"version": self.cfg.rules_version}, callback=True)["ok"])
+        return c
+
+    def wait_for(self, n, timeout=5.0):
+        end = time.time() + timeout
+        while len(self.captured) < n and time.time() < end:
+            time.sleep(0.05)
+
+    def test_payloads_carry_no_user_content(self):
+        sender = self.client(SENDER)
+        recipient = self.client(RECIPIENT)
+        # the recipient's phone: subscribed, wants every type, app in the background
+        r = recipient.emit("push_subscribe", {"endpoint": ENDPOINT, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
+        self.assertTrue(r["ok"] and r["subscribed"])
+        self.assertTrue(recipient.emit("push_prefs", {"chat": True, "story": True}, callback=True)["ok"])
+        recipient.emit("visibility", {"visible": False})
+
+        self.assertTrue(sender.emit("set_nickname", {"nickname": NICKNAME}, callback=True)["ok"])
+        uid = recipient.emit("dm_contacts", callback=True)["users"]
+        target = next(u["uid"] for u in uid if u["name"] == NICKNAME)
+        sender_users = sender.emit("dm_contacts", callback=True)["users"]
+        conv = sender.emit("dm_open", {"uid": next(u["uid"] for u in sender_users if u["name"] == "recipient.person")}, callback=True)
+        self.assertTrue(conv["ok"])
+        conv_id = conv["conversation"]["id"]
+        self.assertTrue(sender.emit("dm_send", {"conv": conv_id, "body": TEXT_DM}, callback=True)["ok"])
+        self.assertTrue(sender.emit("send", {"body": TEXT_CHAT}, callback=True)["ok"])
+
+        http = self.app.test_client()
+        hdrs = {"Tailscale-User-Login": SENDER, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": FILENAME}
+        resp = http.post("/api/files", data=b"file body " + FILENAME.encode(), headers=hdrs)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        resp = http.post("/api/stories", data=tiny_png(), headers={**hdrs, "Content-Type": "image/png"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+
+        self.wait_for(3)
+        kinds = sorted(k for _, _, k in self.captured)
+        self.assertEqual(kinds, ["chat", "dm", "story"])
+
+        forbidden = [TEXT_DM, TEXT_CHAT, NICKNAME, FILENAME, "secret-plans", SENDER, RECIPIENT,
+                     "sender.person", "recipient.person", "example.com", conv_id, target,
+                     ENDPOINT, "Sam", "Wobble"]
+        allowed_keys = {"title", "body", "tag", "url", "expires_at"}
+        for endpoint, payload, kind in self.captured:
+            self.assertEqual(endpoint, ENDPOINT)
+            for bad in forbidden:
+                self.assertNotIn(bad, payload, f"{kind} push leaked {bad!r}")
+            data = json.loads(payload)
+            self.assertEqual(set(data), allowed_keys)
+            fixed = pushmod.PAYLOADS[kind]
+            for k in ("title", "body", "tag", "url"):
+                self.assertEqual(data[k], fixed[k])
+            self.assertIn(data["url"], ("/#dms", "/#chat", "/#stories"))
+            self.assertIsInstance(data["expires_at"], int)
+
+    def test_sender_blocked_and_visible_get_nothing(self):
+        sender = self.client(SENDER)
+        recipient = self.client(RECIPIENT)
+        recipient.emit("push_subscribe", {"endpoint": ENDPOINT, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
+        recipient.emit("push_prefs", {"chat": True}, callback=True)
+        # recipient has the app open and visible: no push
+        sender.emit("send", {"body": "hello"}, callback=True)
+        time.sleep(0.4)
+        self.assertEqual(self.captured, [])
+        # in the background, but they blocked the sender: still no push
+        recipient.emit("visibility", {"visible": False})
+        sender_uid = next(u["uid"] for u in recipient.emit("dm_contacts", callback=True)["users"] if u["name"] == "sender.person")
+        self.assertTrue(recipient.emit("dm_block", {"uid": sender_uid}, callback=True)["ok"])
+        sender.emit("send", {"body": "hello again"}, callback=True)
+        time.sleep(0.4)
+        self.assertEqual(self.captured, [])
+        # unblocked: one push; a burst right after collapses into it
+        self.assertTrue(recipient.emit("dm_unblock", {"uid": sender_uid}, callback=True)["ok"])
+        for i in range(3):
+            sender.emit("send", {"body": f"burst {i}"}, callback=True)
+        self.wait_for(1)
+        time.sleep(0.4)
+        self.assertEqual([k for _, _, k in self.captured], ["chat"])
+
+    def test_gone_subscription_is_deleted(self):
+        recipient = self.client(RECIPIENT)
+        recipient.emit("push_subscribe", {"endpoint": ENDPOINT, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
+
+        class Gone(Exception):
+            response = type("R", (), {"status_code": 410})()
+
+        def send(sub, payload, kind):
+            raise Gone()
+        self.push.send_func = send
+        self.push.deliver(RECIPIENT, "test")
+        self.assertEqual(self.push.db.push_subscriptions_for(RECIPIENT), [])
+
+    def test_bad_endpoint_refused(self):
+        recipient = self.client(RECIPIENT)
+        for ep in ("http://web.push.apple.com/x", "https://169.254.169.254/latest", "https://evil.example/push",
+                   "https://web.push.apple.com.evil.example/x"):
+            r = recipient.emit("push_subscribe", {"endpoint": ep, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
+            self.assertFalse(r["ok"], ep)
+
+
+if __name__ == "__main__":
+    unittest.main()

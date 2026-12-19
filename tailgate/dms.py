@@ -32,14 +32,12 @@ import time
 
 from flask import request
 
-from .allowlist import normalize
 from .db import REPLY_SNIPPET
 
 log = logging.getLogger("tailgate")
 
 CONV_ID = re.compile(r"^[A-Za-z0-9_-]{24}$")
 MSG_ID = re.compile(r"^[A-Za-z0-9_-]{12}$")
-LOGIN_RE = re.compile(r"^[^\s#]{1,254}$")
 PREVIEW_CHARS = 120
 TYPING_MIN_INTERVAL = 1.0
 WATCHDOG_EVERY_S = 3
@@ -52,7 +50,8 @@ def room_of(conv_id: str) -> str:
 def install(socketio, cfg, db, allow, h):
     """h: display_name, rules_ok, is_admin, current_login, require_admin,
     presence, limiter (shared with group chat), react_limiter, report_limiter,
-    clean_body, reactions."""
+    clean_body, reactions, uid, rx_uids, login_for_uid, notify.
+    Logins never go to browsers: users are identified by h.uid(login)."""
     server = socketio.server
     typing_last: dict[tuple[str, str], float] = {}
     typing_lock = threading.Lock()
@@ -137,22 +136,22 @@ def install(socketio, cfg, db, allow, h):
         body = row["r_body"]
         if len(body) > REPLY_SNIPPET:
             body = body[:REPLY_SNIPPET].rstrip() + "\u2026"
-        return {"id": row["r_id"], "expired": False, "author": row["r_author"],
+        return {"id": row["r_id"], "expired": False, "author": h.uid(row["r_author"]),
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
     def msg_payload(row, reactions=None) -> dict:
         return {
-            "id": row["id"], "conv": row["conversation_id"], "author": row["author_login"],
+            "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
             "kind": "text", "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
-            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": reactions or {},
+            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": h.rx_uids(reactions),
         }
 
     def conv_header(conv, login: str) -> dict:
         other = other_of(conv, login)
         _, they_blocked = db.dm_block_state(login, other)
         removed = not allow.is_allowed(other)
-        return {"id": conv["id"], "other": other, "other_name": name_of(other), "removed": removed,
+        return {"id": conv["id"], "other": h.uid(other), "other_name": name_of(other), "removed": removed,
                 "can_send": not removed and not they_blocked}
 
     # ---- connect / removal ---------------------------------------------------
@@ -170,8 +169,9 @@ def install(socketio, cfg, db, allow, h):
         """Cut a removed user off and tell their DM partners."""
         sids = h.presence.sids_for(login)
         kick(login)
+        h.forget_push(login)
         for conv in db.dm_conversations_of(login):
-            socketio.emit("dm_user_removed", {"conv": conv["id"], "login": login},
+            socketio.emit("dm_user_removed", {"conv": conv["id"], "uid": h.uid(login)},
                           to=room_of(conv["id"]), skip_sid=sids or None)
 
     def watchdog() -> None:
@@ -201,9 +201,9 @@ def install(socketio, cfg, db, allow, h):
             if len(body) > PREVIEW_CHARS:
                 body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
             out.append({
-                "id": r["id"], "other": r["other"], "other_name": name_of(r["other"]),
+                "id": r["id"], "other": h.uid(r["other"]), "other_name": name_of(r["other"]),
                 "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
-                "last": {"id": r["last_id"], "author": r["last_author"], "body": body,
+                "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body,
                          "created_at": r["last_created"], "expires_at": r["last_expires"]},
             })
         return {"ok": True, "conversations": out}
@@ -219,7 +219,7 @@ def install(socketio, cfg, db, allow, h):
         if cfg.admin_login:
             logins.add(cfg.admin_login)
         online = set(h.presence.online_logins())
-        users = [{"login": lg, "name": name_of(lg), "online": lg in online}
+        users = [{"uid": h.uid(lg), "name": name_of(lg), "online": lg in online}
                  for lg in logins if lg != login and lg not in blocked]
         users.sort(key=lambda u: u["name"].lower())
         return {"ok": True, "users": users}
@@ -229,13 +229,13 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
-        target = data.get("login") if isinstance(data, dict) else None
-        if not isinstance(target, str):
+        raw = data.get("uid") if isinstance(data, dict) else None
+        if not isinstance(raw, str):
             return {"ok": False, "error": "bad_request"}
-        target = normalize(target)
+        target = h.login_for_uid(raw)   # only resolves to someone allowed in
         if target == login:
             return {"ok": False, "error": "self"}
-        if not LOGIN_RE.fullmatch(target) or not allow.is_allowed(target):
+        if target is None or not allow.is_allowed(target):
             return {"ok": False, "error": "not_allowed"}
         i_blocked, _ = db.dm_block_state(login, target)
         if i_blocked:
@@ -286,6 +286,7 @@ def install(socketio, cfg, db, allow, h):
         with typing_lock:
             typing_last.pop((login, conv["id"]), None)
         emit_conv(conv, "dm_message", msg_payload(row))
+        h.notify_dm(login, _other)   # queued; blocks, removal, visibility checked server-side
         return {"ok": True, "id": row["id"]}
 
     @socketio.on("dm_react")
@@ -301,7 +302,7 @@ def install(socketio, cfg, db, allow, h):
         reactions = db.dm_toggle_reaction(conv["id"], msg_id, login, data["emoji"])
         if reactions is None:
             return {"ok": False, "error": "not_found"}
-        emit_conv(conv, "dm_reactions", {"conv": conv["id"], "id": msg_id, "reactions": reactions})
+        emit_conv(conv, "dm_reactions", {"conv": conv["id"], "id": msg_id, "reactions": h.rx_uids(reactions)})
         return {"ok": True}
 
     @socketio.on("dm_typing")
@@ -315,7 +316,7 @@ def install(socketio, cfg, db, allow, h):
             if t - typing_last.get(key, 0.0) < TYPING_MIN_INTERVAL:
                 return
             typing_last[key] = t
-        emit_conv(conv, "dm_typing", {"conv": conv["id"], "login": login, "name": name_of(login)},
+        emit_conv(conv, "dm_typing", {"conv": conv["id"], "uid": h.uid(login), "name": name_of(login)},
                   skip_sid=request.sid)
 
     @socketio.on("dm_seen")
@@ -327,7 +328,7 @@ def install(socketio, cfg, db, allow, h):
         if msg_id is None:
             return {"ok": False}
         if db.dm_set_read(conv["id"], login, msg_id):
-            emit_conv(conv, "dm_seen", {"conv": conv["id"], "login": login, "id": msg_id})
+            emit_conv(conv, "dm_seen", {"conv": conv["id"], "uid": h.uid(login), "id": msg_id})
         return {"ok": True}
 
     @socketio.on("dm_report")
@@ -355,10 +356,10 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
-        target = data.get("login") if isinstance(data, dict) else None
-        if not isinstance(target, str) or not LOGIN_RE.fullmatch(normalize(target)):
+        raw = data.get("uid") if isinstance(data, dict) else None
+        target = h.login_for_uid(raw)
+        if target is None:
             return {"ok": False, "error": "bad_request"}
-        target = normalize(target)
         if target == login:
             return {"ok": False, "error": "self"}
         db.dm_block(login, target)
@@ -374,11 +375,10 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
-        target = data.get("login") if isinstance(data, dict) else None
-        if not isinstance(target, str):
-            return {"ok": False, "error": "bad_request"}
-        target = normalize(target)
-        if not db.dm_unblock(login, target):
+        raw = data.get("uid") if isinstance(data, dict) else None
+        # resolve among the people this user has blocked (even if since removed)
+        target = h.ids.login_for(raw, [r["login"] for r in db.dm_blocked_by(login)])
+        if target is None or not db.dm_unblock(login, target):
             return {"ok": False, "error": "not_found"}
         conv = db.dm_conversation_between(login, target)
         if conv is not None:
@@ -391,8 +391,8 @@ def install(socketio, cfg, db, allow, h):
         if not login:
             return {"ok": False, "error": "not_invited"}
         return {"ok": True, "users": [
-            {"login": r["login"], "name": h.display_name(r["login"], r["display_name"], r["nickname"])}
-            for r in db.dm_blocked_by(login)
+            {"uid": h.uid(r["login"]), "name": h.display_name(r["login"], r["display_name"], r["nickname"])}
+            for r in db.dm_blocked_by(login) if allow.is_allowed(r["login"])   # never send removed users
         ]}
 
     # ---- admin: reports only, never conversations ------------------------------
@@ -455,6 +455,7 @@ def install(socketio, cfg, db, allow, h):
             for k in [k for k, v in typing_last.items() if v < cutoff]:
                 del typing_last[k]
 
+    db.dm_clamp_reports(cfg.message_lifetime_seconds)   # reports never outlive their message
     socketio.start_background_task(watchdog)
 
     return type("DMs", (), {

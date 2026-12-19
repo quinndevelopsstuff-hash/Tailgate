@@ -13,6 +13,7 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
+- **Notifications:** optional web push for new DMs (on by default once enabled), group messages and stories (off by default). Notifications never contain what was said, who said it, file names or anything else: just "New DM", "New message in the chat" or "New story".
 - **Home Screen app only:** friends add Tailgate to their Home Screen and open it from there. In a normal browser tab they get an "Install Tailgate" page with steps for their phone or computer, and no chat loads.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
@@ -47,7 +48,7 @@ sudo apt update && sudo apt install -y git python3-venv ffmpeg
 cd ~ && git clone https://github.com/quinndevelopsstuff-hash/tailgate.git && cd tailgate
 ```
 
-**3. Create a virtualenv and install the dependencies** (Flask, Flask-SocketIO, simple-websocket, and Pillow for stripping photo metadata).
+**3. Create a virtualenv and install the dependencies** (Flask, Flask-SocketIO, simple-websocket, Pillow for stripping photo metadata, and pywebpush for notifications).
 
 ```bash
 python3 -m venv .venv
@@ -155,6 +156,37 @@ If a gap ever shows up at the top or bottom of the app on an iPhone, tap the **T
 
 The install page is a convenience, not a lock. Who gets in is still decided only by Tailscale and the guest list.
 
+### Notifications (iPhone)
+
+Notifications need iOS 16.4 or newer and the Home Screen app **added from Safari**. A shortcut from another browser can't get them. To turn them on:
+
+1. Open Tailgate from the Home Screen.
+2. Tap the person icon, then **Enable notifications**, then **Allow** when iOS asks.
+3. Choose what to be notified about: **Direct messages to me** (on), **Group chat messages** (off) and **New stories** (off).
+4. Tap **Send test notification** and close Tailgate. It arrives in about 5 seconds.
+
+Each phone or computer is turned on separately. **Turn off notifications** turns it off for that device only. If iOS never asked, or you tapped Don't Allow, turn it on in the iPhone Settings app under **Notifications**, then **Tailgate**.
+
+Notifications are deliberately empty: just "New DM", "New message in the chat" or "New story". Nothing about who wrote what. You don't get one while Tailgate is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Tailgate on the right tab, and the app then loads the real messages over Tailscale as usual.
+
+**The Pi must be able to reach Apple's push service.** Notifications go from the Pi to Apple (or Google/Mozilla for other phones), not over Tailscale. Your Pi uses its own Unbound DNS with a blocklist, so check the name resolves:
+
+```bash
+getent hosts web.push.apple.com
+```
+
+It should print an IP address. If it prints nothing, allow `web.push.apple.com` (and `fcm.googleapis.com` for Android) in your Unbound blocklist config, then check again. To check the Pi can actually connect (any HTTP status, like 405, means it got through):
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://web.push.apple.com/
+```
+
+Push problems show up in the log as `tailgate.push` lines, for example `Push rejected (403, reason: BadJwtToken)`:
+
+```bash
+journalctl -u tailgate | grep tailgate.push | tail -20
+```
+
 ### Inviting friends
 
 1. Share the `fivepi` node with them from the Tailscale admin console. Your ACL already limits them to port 10443.
@@ -183,6 +215,28 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading from Phase 5 (notifications)
+
+This adds one dependency (pywebpush) and a database upgrade that runs on startup. Run these one at a time:
+
+```bash
+cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt
+```
+
+```bash
+sudo systemctl restart tailgate
+```
+
+On first start Tailgate creates `data/vapid_private.pem` (the key pair push services use to recognize your server) and `data/user_id.key` (for the anonymous user ids). Both are `0600`, gitignored, and reused forever, so don't delete them: losing the VAPID key turns off everyone's notifications until they enable them again. They're in the data folder, so back them up with it.
+
+Optionally set a contact for the push services in `config.toml`. It goes into every push request, so Apple and Google can reach you if something misbehaves:
+
+```bash
+printf '\n[push]\nsubject = "mailto:you@example.com"\n' >> config.toml && sudo systemctl restart tailgate
+```
+
+Then check the Pi can reach Apple (see "Notifications (iPhone)") and tell friends to tap **Enable notifications** in the menu.
 
 ### Upgrading from Phase 4 (Home Screen app only)
 
@@ -321,6 +375,7 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
 | `app.require_standalone` | `true` | Only run as the installed Home Screen app. A browser tab shows the install page. A UX nudge, not a security control |
 | `app.admin_browser_ok` | `true` | Let the admin login use a normal browser tab anyway (testing, the admin page) |
+| `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
 Files, stories, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
 
@@ -531,6 +586,30 @@ Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed 
 7. **Pinch-zoom still works.** Pinch out on the chat: it zooms. Pinch back in.
 8. **Admin in Safari.** As the admin, open the link in a normal Safari tab: the app loads (with `admin_browser_ok = true`). Open the person icon, then **Admin**: the admin page works and scrolls. The admin page also works when opened from inside the Home Screen app.
 
+**M. Notifications**
+
+Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a friend (call them device 2), and a second device for sending (device 1).
+
+1. **Test notification with the app closed.** On device 2 tap the person icon, then **Enable notifications**, then **Allow**. Tap **Send test notification**, then swipe Tailgate away to close it. Within about 5 seconds "Tailgate: Test notification" appears.
+2. **A DM arrives with Tailscale off and says nothing.** On device 2, close Tailgate and turn **Tailscale off**. From device 1, send device 2 a DM. Device 2 gets a notification that says only **Tailgate**, **New DM**: no name, no text. (It comes through Apple, so it doesn't need Tailscale. Tapping it opens Tailgate, which needs Tailscale back on to load the message.) Turn Tailscale back on.
+3. **Nothing while the app is open.** Keep Tailgate open on screen on device 2 and send it a DM from device 1: no notification. Lock the phone or switch apps and send another: it arrives.
+4. **Group and story toggles.** With **Group chat messages** off, a group message from device 1 gives device 2 no notification. Turn it on, close the app, and send another: "New message in the chat". Do the same with **New stories** and a story: "New story". Send 5 group messages quickly: one notification, not five.
+5. **Blocking.** If device 2 blocks device 1's person, nothing device 1 sends notifies device 2. Unblock afterwards.
+6. **The badge.** With an unread DM, the Tailgate icon shows a badge with the number of unread conversations. Read it, and the badge goes away.
+7. **Removing a user stops their pushes.** On the Admin page, remove device 2's person. The log shows `Deleted 1 push subscription(s) of a removed user`, and nothing more is sent to that phone. This counts the subscriptions left for them (should print 0; put their login in place of the example):
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select count(*) from push_subscriptions where login=?', ('friend@example.com',)).fetchone()[0])"
+   ```
+
+   Add them back afterwards; they'll need to tap **Enable notifications** again.
+8. **A dead subscription gets deleted.** Enable notifications on a phone, then delete the Tailgate icon from its Home Screen (that kills its subscription), and send that person a DM. Apple answers 410, and the log shows `Push subscription gone (410); deleted it`. The count above drops by one.
+9. **Automated check.** The repo has a unit test that sends a DM, a group message, a file and a story with distinctive text, a nickname and a filename, captures every push payload, and checks that none of them (and no login or conversation id) appear in it. It also checks blocks, visibility, bursts, 410 handling and refused endpoints. No network needed:
+
+   ```bash
+   .venv/bin/python -m unittest discover -s tests -v
+   ```
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -557,7 +636,13 @@ Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed 
 - DM sends share the group chat's per-person rate limit, so DMs can't be used to get around it.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
 - **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
-- The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies to four. You'll see a "development server" notice in the log.
+- **Logins never reach other people's browsers.** Everywhere a user shows up (presence, the hello `users` map, messages, replies, reactions, seen-by, typing, DM lists and contacts, block lists, files, stories) the browser gets an opaque user id plus the display name. The id is an HMAC of the login with a secret key in `data/user_id.key`, so it's stable but can't be turned back into an email address, not even by guessing. Ids sent by a browser (to start a DM, block or unblock) only resolve to people on the guest list. Removed users aren't sent to clients. Only the admin page shows logins.
+- **DM reports expire with the message.** A report's copy of a message is deleted no later than the reported message itself would have been.
+- **Notifications carry no content.** The server builds every push payload from fixed constants: the title "Tailgate", one of a few fixed bodies, a fixed tag, a fixed URL (`/#dms`, `/#chat` or `/#stories`, no ids) and an expiry time. No text, names, nicknames, logins, file names, story details, conversation ids or counts. The service worker also whitelists those strings, and every push it gets shows a notification (Safari revokes subscriptions that get silent pushes). So all "should this person be notified?" decisions happen on the server: never the sender, never across a block, never a removed user (their subscriptions are deleted), and not while all of the person's open Tailgate windows are visible.
+- **Push subscriptions can only point at real push services** (`web.push.apple.com`, `fcm.googleapis.com`, Mozilla, Windows) over HTTPS, so a subscription can't make the Pi call an internal or arbitrary URL. Endpoints and keys stay server-side and are never logged; on a 403 only the push service's reason code is logged. Sending runs on a background worker with a 5-second timeout, so a slow push service never holds up chat.
+- **VAPID keys** are generated once into `data/vapid_private.pem` (`0600`) and reused across restarts. Each push's token has a configurable `sub` contact and expires 6 hours ahead.
+- The service worker is served from `/sw.js` (scope `/`, `Cache-Control: no-cache`) and only handles pushes and notification taps. The CSP gains `worker-src 'self'` and nothing else.
+- The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
 
 ## Project layout
 
@@ -571,13 +656,16 @@ tailgate/
   identity.py      Tailscale header parsing (incl. RFC 2047 names)
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
+  push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
+  keys.py          secret files in the data dir (0600, created once) and the opaque user ids
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
   uploads_api.py   upload/download routes and Socket.IO events for files and stories
   media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
   templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
+tests/             unit test: push payloads never contain user content
 tailgate.service   systemd unit template
 ```
 

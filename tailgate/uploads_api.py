@@ -49,13 +49,13 @@ def install(app, socketio, cfg, db, h):
     def file_payload(r) -> dict:
         return {
             "id": r["id"], "name": r["original_name"], "size": r["size_bytes"],
-            "owner": r["owner_login"], "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
+            "owner": h.uid(r["owner_login"]), "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
             "preview": bool(r["preview_mime"]), "created_at": r["created_at"], "expires_at": r["expires_at"],
         }
 
     def story_payload(r, me: str | None = None, seen: set | None = None) -> dict:
         p = {
-            "id": r["id"], "owner": r["owner_login"],
+            "id": r["id"], "owner": h.uid(r["owner_login"]),
             "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
             "kind": r["kind"], "duration_ms": r["duration_ms"],
             "created_at": r["created_at"], "expires_at": r["expires_at"],
@@ -220,6 +220,7 @@ def install(app, socketio, cfg, db, h):
         except UploadError as e:
             return error_response(e)
         socketio.emit("story_added", story_payload(row))
+        h.notify_story(login)   # zero-content push; prefs/blocks/visibility checked server-side
         return jsonify({"ok": True, "story": story_payload(row, login), "limits": limits(login)})
 
     # ---- serving --------------------------------------------------------

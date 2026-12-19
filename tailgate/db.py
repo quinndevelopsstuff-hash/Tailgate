@@ -65,7 +65,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -214,6 +214,24 @@ CREATE TABLE IF NOT EXISTS dm_reports (
     UNIQUE (reporter, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dm_reports_expires ON dm_reports(expires_at);
+
+-- Web push: one row per device (endpoint). Endpoint and keys are secrets.
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    login      TEXT    NOT NULL,
+    endpoint   TEXT    NOT NULL UNIQUE,
+    p256dh     TEXT    NOT NULL,
+    auth       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_login ON push_subscriptions(login);
+
+CREATE TABLE IF NOT EXISTS push_prefs (
+    login TEXT PRIMARY KEY,
+    dm    INTEGER NOT NULL DEFAULT 1,
+    chat  INTEGER NOT NULL DEFAULT 0,
+    story INTEGER NOT NULL DEFAULT 0
+);
 """
 
 REPLY_SNIPPET = 140
@@ -778,13 +796,26 @@ class Database:
 
     def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int) -> bool:
         t = now_ms()
+        # The copy never outlives the reported message itself.
+        expires = min(t + lifetime_s * 1000, msg["expires_at"])
         with self.tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO dm_reports (reporter, message_id, sender_login, body, message_created_at, "
                 "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, t + lifetime_s * 1000),
+                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, expires),
             )
             return cur.rowcount > 0
+
+    def dm_clamp_reports(self, lifetime_s: int) -> None:
+        """One-off fix for reports filed before Phase 6: cap each at its
+        message's expiry (or created_at + lifetime if the message is gone)."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE dm_reports SET expires_at = MIN(expires_at, COALESCE("
+                "(SELECT m.expires_at FROM dm_messages m WHERE m.id = dm_reports.message_id), "
+                "message_created_at + ?))",
+                (lifetime_s * 1000,),
+            )
 
     def dm_reports(self) -> list[sqlite3.Row]:
         with self.tx() as conn:
@@ -855,6 +886,78 @@ class Database:
         finally:
             conn.close()
 
+
+    # ---- web push ----
+
+    PUSH_TYPES = ("dm", "chat", "story")
+
+    def push_add(self, login: str, endpoint: str, p256dh: str, auth: str) -> None:
+        """Save a device's subscription. An endpoint belongs to exactly one
+        login: re-subscribing a device (even as someone else) replaces it."""
+        with self.tx() as conn:
+            conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+            conn.execute(
+                "INSERT INTO push_subscriptions (login, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)",
+                (login, endpoint, p256dh, auth, now_ms()),
+            )
+
+    def push_subscriptions_for(self, login: str) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE login = ?", (login,)
+            ).fetchall()
+
+    def push_has(self, login: str, endpoint: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT 1 FROM push_subscriptions WHERE login = ? AND endpoint = ?", (login, endpoint)
+            ).fetchone() is not None
+
+    def push_delete_id(self, sub_id: int) -> bool:
+        with self.tx() as conn:
+            n = conn.execute("DELETE FROM push_subscriptions WHERE id = ?", (sub_id,)).rowcount
+        if n:
+            self.dirty = True
+        return n > 0
+
+    def push_delete_device(self, login: str, endpoint: str) -> bool:
+        with self.tx() as conn:
+            n = conn.execute(
+                "DELETE FROM push_subscriptions WHERE login = ? AND endpoint = ?", (login, endpoint)
+            ).rowcount
+        if n:
+            self.dirty = True
+        return n > 0
+
+    def push_delete_login(self, login: str) -> int:
+        with self.tx() as conn:
+            n = conn.execute("DELETE FROM push_subscriptions WHERE login = ?", (login,)).rowcount
+            conn.execute("DELETE FROM push_prefs WHERE login = ?", (login,))
+        if n:
+            self.dirty = True
+        return n
+
+    def push_logins(self) -> list[str]:
+        with self.tx() as conn:
+            return [r[0] for r in conn.execute("SELECT DISTINCT login FROM push_subscriptions")]
+
+    def push_prefs(self, login: str) -> dict[str, bool]:
+        with self.tx() as conn:
+            r = conn.execute("SELECT dm, chat, story FROM push_prefs WHERE login = ?", (login,)).fetchone()
+        if r is None:
+            return {"dm": True, "chat": False, "story": False}   # defaults
+        return {"dm": bool(r["dm"]), "chat": bool(r["chat"]), "story": bool(r["story"])}
+
+    def push_set_prefs(self, login: str, prefs: dict[str, bool]) -> dict[str, bool]:
+        cur = self.push_prefs(login)
+        cur.update({k: bool(v) for k, v in prefs.items() if k in self.PUSH_TYPES})
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO push_prefs (login, dm, chat, story) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(login) DO UPDATE SET dm = excluded.dm, chat = excluded.chat, story = excluded.story",
+                (login, int(cur["dm"]), int(cur["chat"]), int(cur["story"])),
+            )
+        return cur
 
 def _group_reactions(rows) -> dict[int, dict[str, list[str]]]:
     out: dict[int, dict[str, list[str]]] = {}

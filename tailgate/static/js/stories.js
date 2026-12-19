@@ -21,7 +21,7 @@
 
   const stories = new Map();   // id -> story payload (+ seen, views)
   let limits = null;
-  const me = () => (T.state.me ? T.state.me.login : null);
+  const me = () => (T.state.me ? T.state.me.uid : null);
 
   // ---------- grouping + rings ----------
   function groups() {

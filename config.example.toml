@@ -62,3 +62,9 @@ min_free_disk_mb = 2048
 require_standalone = true
 # Let the admin login use a normal browser tab anyway (testing, /admin).
 admin_browser_ok = true
+
+[push]
+# Contact for push services (Apple, Google, Mozilla), sent in each push's
+# VAPID token. A mailto: address or an https: URL. Apple rejects pushes
+# whose token has no valid one.
+subject = "mailto:admin@example.invalid"

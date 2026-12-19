@@ -17,7 +17,8 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import REPLY_SNIPPET, Database, now_ms
 from .rules import Rules
-from . import dms, uploads_api
+from . import dms, push as pushmod, uploads_api
+from .keys import UserIds
 
 log = logging.getLogger("tailgate")
 
@@ -106,8 +107,12 @@ def create_app(cfg: Config):
     limiter = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window_seconds)
     react_limiter = RateLimiter(30, 10.0)
     report_limiter = RateLimiter(20, 3600.0)
+    push_limiter = RateLimiter(10, 60.0)
     typing_last: dict[str, float] = {}
     rules = Rules(cfg.rules_file, fallback_path=cfg.rules_file.parent / "rules.example.md")
+    ids = UserIds(cfg.data_dir)
+    uid = ids.uid   # logins never leave the server (except to the admin page)
+    push = pushmod.Push(cfg, db, allow, presence)
 
     if not cfg.admin_login:
         log.warning("No admin_login configured; the admin page is disabled.")
@@ -142,7 +147,7 @@ def create_app(cfg: Config):
         return {
             "id": row["r_id"],
             "expired": False,
-            "author": row["r_author"],
+            "author": uid(row["r_author"]),
             "name": display_name(row["r_author"], row["r_display_name"], row["r_nickname"]),
             "body": body,
         }
@@ -150,7 +155,7 @@ def create_app(cfg: Config):
     def msg_payload(row, reactions: dict | None = None) -> dict:
         return {
             "id": row["id"],
-            "author": row["author_login"],
+            "author": uid(row["author_login"]),
             "name": display_name(row["author_login"], row["display_name"], row["nickname"]),
             "kind": row["kind"],
             "body": row["body"],
@@ -158,8 +163,22 @@ def create_app(cfg: Config):
             "expires_at": row["expires_at"],
             "reply_to": row["reply_to"],
             "reply": reply_payload(row),
-            "reactions": reactions or {},
+            "reactions": rx_uids(reactions),
         }
+
+    def rx_uids(reactions: dict | None) -> dict:
+        """{emoji: [login, ...]} -> {emoji: [uid, ...]}"""
+        return {e: [uid(lg) for lg in logins] for e, logins in (reactions or {}).items()}
+
+    def known_logins() -> set[str]:
+        """Everyone currently allowed in. Removed users are never sent to clients."""
+        out = set(allow.logins())
+        if cfg.admin_login:
+            out.add(cfg.admin_login)
+        return out
+
+    def login_for_uid(value) -> str | None:
+        return ids.login_for(value, known_logins())
 
     def recent_payloads() -> list[dict]:
         rx = db.reactions_for_room()
@@ -173,10 +192,12 @@ def create_app(cfg: Config):
         people = []
         for login in presence.online_logins():
             u = db.get_user(login)
-            people.append({"login": login,
+            if not allow.is_allowed(login):
+                continue
+            people.append({"uid": uid(login),
                            "name": display_name(login, u["display_name"] if u else "", u["nickname"] if u else None)})
         people.sort(key=lambda p: p["name"].lower())
-        # `people` (with logins) lets the online list start a DM
+        # `people` (opaque uid + name) lets the online list start a DM
         return {"count": len(people), "names": [p["name"] for p in people], "people": people}
 
     def broadcast_presence() -> None:
@@ -189,7 +210,7 @@ def create_app(cfg: Config):
 
     @app.before_request
     def gate():
-        if request.path.startswith("/static/") or request.path in ("/healthz", "/favicon.ico"):
+        if request.path.startswith("/static/") or request.path in ("/healthz", "/favicon.ico", "/sw.js"):
             return None
         if request.path.startswith("/socket.io"):
             return None  # checked in the Socket.IO connect handler
@@ -222,6 +243,7 @@ def create_app(cfg: Config):
             "media-src 'self'; "
             "font-src 'self'; "
             "manifest-src 'self'; "
+            "worker-src 'self'; "
             f"connect-src {' '.join(connect_src)}; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         ))
@@ -230,7 +252,7 @@ def create_app(cfg: Config):
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
         resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-        if not request.path.startswith("/static/"):
+        if not request.path.startswith("/static/") and request.path != "/sw.js":
             resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -248,6 +270,16 @@ def create_app(cfg: Config):
         if not is_admin(g.ident.login):
             abort(403)
         return render_template("admin.html", me=g.ident)
+
+    @app.get("/sw.js")
+    def service_worker():
+        # Served from the root so its scope can be "/". Contains no user data,
+        # like the rest of /static/, so it skips the identity gate.
+        resp = app.send_static_file("js/sw.js")
+        resp.headers["Content-Type"] = "application/javascript; charset=utf-8"
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Service-Worker-Allowed"] = "/"
+        return resp
 
     @app.get("/healthz")
     def healthz():
@@ -281,11 +313,13 @@ def create_app(cfg: Config):
             raise ConnectionRefusedError("not_invited")
         db.touch_user(ident.login, ident.name)
         presence.add(request.sid, ident.login)
+        push.socket_connected(request.sid)
         dm.on_connect(ident.login, request.sid)   # rooms of this user's own conversations
         u = db.get_user(ident.login)
+        allowed = known_logins()
         emit("hello", {
             "me": {
-                "login": ident.login,
+                "uid": uid(ident.login),
                 "name": display_name(ident.login, u["display_name"], u["nickname"]),
                 "tailscale_name": ident.fallback_name,
                 "nickname": u["nickname"] or "",
@@ -294,8 +328,9 @@ def create_app(cfg: Config):
             },
             "rules_version": cfg.rules_version,
             "reactions": REACTIONS,
-            "users": {r["login"]: display_name(r["login"], r["display_name"], r["nickname"]) for r in db.all_users()},
-            "seen": db.all_seen(),
+            "users": {uid(r["login"]): display_name(r["login"], r["display_name"], r["nickname"])
+                      for r in db.all_users() if r["login"] in allowed},
+            "seen": {uid(lg): mid for lg, mid in db.all_seen().items() if lg in allowed},
             "server_now": now_ms(),
             "lifetime_ms": cfg.message_lifetime_seconds * 1000,
             "max_length": cfg.max_message_length,
@@ -310,6 +345,7 @@ def create_app(cfg: Config):
     @socketio.on("disconnect")
     def on_disconnect(*_args):
         presence.remove(request.sid)
+        push.socket_gone(request.sid)
         broadcast_presence()
 
     @socketio.on("send")
@@ -337,9 +373,10 @@ def create_app(cfg: Config):
         if row is None:
             return {"ok": False, "error": "reply_gone"}
         socketio.emit("message", msg_payload(row))
+        push.notify_all("chat", login)   # queued; prefs, blocks, visibility checked server-side
         typing_last.pop(login, None)
         if db.set_seen(login, row["id"]):  # you've obviously seen your own message
-            socketio.emit("seen", {"login": login, "message_id": row["id"]})
+            socketio.emit("seen", {"uid": uid(login), "message_id": row["id"]})
         return {"ok": True, "id": row["id"]}
 
     @socketio.on("react")
@@ -359,7 +396,7 @@ def create_app(cfg: Config):
         reactions = db.toggle_reaction(msg_id, login, data["emoji"])
         if reactions is None:
             return {"ok": False, "error": "not_found"}
-        socketio.emit("reactions", {"id": msg_id, "reactions": reactions})
+        socketio.emit("reactions", {"id": msg_id, "reactions": rx_uids(reactions)})
         return {"ok": True}
 
     @socketio.on("typing")
@@ -374,7 +411,7 @@ def create_app(cfg: Config):
         u = db.get_user(login)
         socketio.emit(
             "typing",
-            {"login": login, "name": display_name(login, u["display_name"], u["nickname"])},
+            {"uid": uid(login), "name": display_name(login, u["display_name"], u["nickname"])},
             skip_sid=request.sid,
         )
 
@@ -387,7 +424,7 @@ def create_app(cfg: Config):
         if isinstance(msg_id, bool) or not isinstance(msg_id, int):
             return {"ok": False}
         if db.set_seen(login, msg_id):
-            socketio.emit("seen", {"login": login, "message_id": msg_id})
+            socketio.emit("seen", {"uid": uid(login), "message_id": msg_id})
         return {"ok": True}
 
     @socketio.on("agree_rules")
@@ -413,9 +450,76 @@ def create_app(cfg: Config):
         db.set_nickname(login, nick)
         u = db.get_user(login)
         name = display_name(login, u["display_name"], u["nickname"])
-        socketio.emit("user_updated", {"login": login, "name": name})
+        socketio.emit("user_updated", {"uid": uid(login), "name": name})
         broadcast_presence()
         return {"ok": True, "name": name, "nickname": nick or ""}
+
+    # ---- web push ----
+
+    def push_state(login: str, endpoint=None) -> dict:
+        return {"ok": True, "public_key": push.public_key, "prefs": db.push_prefs(login),
+                "subscribed": isinstance(endpoint, str) and db.push_has(login, endpoint)}
+
+    @socketio.on("push_state")
+    def on_push_state(data=None):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        return push_state(login, data.get("endpoint") if isinstance(data, dict) else None)
+
+    @socketio.on("push_subscribe")
+    def on_push_subscribe(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not isinstance(data, dict) or not isinstance(data.get("keys"), dict):
+            return {"ok": False, "error": "bad_request"}
+        endpoint, keys = data.get("endpoint"), data["keys"]
+        if not pushmod.valid_endpoint(endpoint):
+            return {"ok": False, "error": "bad_endpoint"}
+        if not pushmod.valid_key(keys.get("p256dh"), 200) or not pushmod.valid_key(keys.get("auth"), 64):
+            return {"ok": False, "error": "bad_request"}
+        if not push_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        db.push_add(login, endpoint, keys["p256dh"], keys["auth"])
+        return push_state(login, endpoint)
+
+    @socketio.on("push_unsubscribe")
+    def on_push_unsubscribe(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        endpoint = data.get("endpoint") if isinstance(data, dict) else None
+        if isinstance(endpoint, str):
+            db.push_delete_device(login, endpoint)
+        return push_state(login)
+
+    @socketio.on("push_prefs")
+    def on_push_prefs(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "bad_request"}
+        prefs = {k: v for k, v in data.items() if k in ("dm", "chat", "story") and isinstance(v, bool)}
+        return {"ok": True, "prefs": db.push_set_prefs(login, prefs)}
+
+    @socketio.on("push_test")
+    def on_push_test(*_args):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not db.push_subscriptions_for(login):
+            return {"ok": False, "error": "not_subscribed"}
+        if not push.send_test(login):
+            return {"ok": False, "error": "rate_limited"}
+        return {"ok": True, "delay": pushmod.TEST_DELAY_SECONDS}
+
+    @socketio.on("visibility")
+    def on_visibility(data):
+        if not current_login():
+            return
+        push.set_visible(request.sid, isinstance(data, dict) and data.get("visible") is True)
 
     # ---- admin events ----
 
@@ -460,6 +564,7 @@ def create_app(cfg: Config):
         if not allow.remove(login):
             return {"ok": False, "error": "not_found"}
         dm.on_user_removed(login)   # disconnects them and tells their DM partners
+        push.forget_user(login)     # and their devices get no more pushes
         return {"ok": True}
 
     @socketio.on("admin_add_user")
@@ -475,7 +580,8 @@ def create_app(cfg: Config):
 
     up = uploads_api.install(app, socketio, cfg, db, SimpleNamespace(
         display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
-        current_login=current_login, presence=presence,
+        current_login=current_login, presence=presence, uid=uid,
+        notify_story=lambda login: push.notify_all("story", login),
     ))
 
     # ---- direct messages --------------------------------------------------
@@ -485,6 +591,9 @@ def create_app(cfg: Config):
         current_login=current_login, require_admin=require_admin, presence=presence,
         limiter=limiter, react_limiter=react_limiter, report_limiter=report_limiter,
         clean_body=clean_body, reactions=REACTIONS,
+        uid=uid, rx_uids=rx_uids, login_for_uid=login_for_uid, ids=ids,
+        notify_dm=lambda actor, other: push.notify("dm", actor, [other]),
+        forget_push=push.forget_user,
     ))
 
     # ---- expiry sweeper -------------------------------------------------
@@ -501,6 +610,7 @@ def create_app(cfg: Config):
                     socketio.emit("messages_removed", {"ids": ids, "reason": "expired"})
                 dm.sweep()   # expired DMs (to their own rooms only) and reports
                 up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
+                push.sweep()  # subscriptions of people no longer on the allowlist
                 if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
                     db.vacuum()
                     last_vacuum = time.monotonic()
@@ -511,5 +621,6 @@ def create_app(cfg: Config):
 
     db.vacuum()  # start each run from a compact file
     socketio.start_background_task(sweeper)
+    push.start(socketio)
 
     return app, socketio
