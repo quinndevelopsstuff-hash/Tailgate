@@ -52,7 +52,6 @@ class Config:
 
     # Home Screen app gate (client-side UX only, see static/js/gate.js).
     require_standalone: bool = True
-    admin_browser_ok: bool = True
 
     # Web push: the VAPID JWT "sub" claim (mailto: or https:). Apple rejects
     # pushes whose JWT lacks a valid one.
@@ -126,7 +125,6 @@ def load_config() -> Config:
     c.rules_file = _resolve(str(rules.get("file", "rules.md")))
 
     c.require_standalone = bool(app_sec.get("require_standalone", c.require_standalone))
-    c.admin_browser_ok = bool(app_sec.get("admin_browser_ok", c.admin_browser_ok))
 
     c.push_subject = str(push_sec.get("subject", c.push_subject)).strip()
     if not (c.push_subject.startswith("mailto:") and "@" in c.push_subject) and not c.push_subject.startswith("https://"):

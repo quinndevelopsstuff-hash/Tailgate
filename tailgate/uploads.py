@@ -60,7 +60,8 @@ def fmt_gb(n: int) -> str:
 
 
 class Storage:
-    SUBDIRS = ("files", "stories", "tmp")
+    SUBDIRS = ("files", "stories", "chat", "tmp")
+    STORED = ("files", "stories", "chat")   # subdirs that hold finished uploads
 
     def __init__(self, root: Path, explicit: bool, min_free: int):
         self.root = root
@@ -93,7 +94,7 @@ class Storage:
     # ---- paths ---------------------------------------------------------
 
     def path(self, sub: str, name: str) -> Path:
-        if sub not in ("files", "stories") or not _NAME.match(name):
+        if sub not in self.STORED or not _NAME.match(name):
             raise ValueError("bad storage name")
         return self.root / sub / name
 
@@ -222,7 +223,7 @@ class Storage:
         now = time.time()
         with self._lock:
             pending, tmp_in_use = set(self._pending), set(self._tmp_in_use)
-        for sub in ("files", "stories"):
+        for sub in self.STORED:
             names = known.get(sub, set())
             with os.scandir(self.root / sub) as it:
                 for entry in it:

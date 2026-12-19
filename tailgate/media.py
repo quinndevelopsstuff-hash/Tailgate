@@ -59,6 +59,30 @@ def preview_mime(path: Path) -> str | None:
     return sniff_image(_head(path))
 
 
+def image_size(path: Path) -> tuple[int, int] | None:
+    """Width/height of an image we produced ourselves (header read only)."""
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return None
+
+
+def detect_attachment_kind(path: Path) -> str:
+    """'photo', 'video' or 'file' for a chat attachment, by magic bytes only.
+    Anything that isn't a photo or video we can clean is just a file."""
+    head = _head(path)
+    if sniff_image(head):
+        return "photo"
+    if head[4:8] == b"ftyp" and head[8:12] not in (b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1",
+                                                    b"msf1", b"avif"):
+        return "video"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "video"
+    return "file"
+
+
 def detect_story_kind(path: Path) -> str:
     head = _head(path)
     if sniff_image(head):
@@ -98,7 +122,7 @@ def process_photo(src: Path, dst: Path) -> None:
                 out = ImageOps.exif_transpose(im)   # apply rotation before the EXIF goes away
                 if out.mode in ("RGBA", "LA", "PA") or (out.mode == "P" and "transparency" in out.info):
                     rgba = out.convert("RGBA")
-                    bg = Image.new("RGB", rgba.size, (0x1C, 0x17, 0x14))
+                    bg = Image.new("RGB", rgba.size, (0x1C, 0x1C, 0x1E))
                     bg.paste(rgba, mask=rgba.getchannel("A"))
                     out = bg
                 else:
@@ -171,7 +195,7 @@ def check_duration(info: VideoInfo, max_seconds: float) -> None:
                           f"Videos can be at most {max_seconds:g} seconds. This one is {info.duration:.1f} seconds.")
 
 
-def strip_video(src: Path, dst: Path, info: VideoInfo) -> str:
+def strip_video(src: Path, dst: Path, info: VideoInfo, timeout: int = 180) -> str:
     """Stream-copy the first video (+ first audio) stream into a fresh
     container with all metadata, chapters and data/subtitle tracks dropped.
     Returns the output MIME type."""
@@ -193,7 +217,7 @@ def strip_video(src: Path, dst: Path, info: VideoInfo) -> str:
         mime = "video/webm"
     cmd.append(f"file:{dst}")
     try:
-        r = _run(cmd, timeout=180)
+        r = _run(cmd, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise UploadError(422, "bad_video", "That video took too long to process.") from None
     if r.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:

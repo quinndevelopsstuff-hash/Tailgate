@@ -17,7 +17,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import REPLY_SNIPPET, Database, now_ms
 from .rules import Rules
-from . import dms, push as pushmod, uploads_api
+from . import dms, extras, push as pushmod, uploads_api
 from .keys import UserIds
 
 log = logging.getLogger("tailgate")
@@ -152,8 +152,10 @@ def create_app(cfg: Config):
             "body": body,
         }
 
-    def msg_payload(row, reactions: dict | None = None) -> dict:
+    def msg_payload(row, reactions: dict | None = None, votes: dict | None = None) -> dict:
         return {
+            "data": extras.loads(row["data"]),   # server-built (extras.py / uploads_api.py)
+            "votes": rx_uids(votes),
             "id": row["id"],
             "author": uid(row["author_login"]),
             "name": display_name(row["author_login"], row["display_name"], row["nickname"]),
@@ -182,7 +184,8 @@ def create_app(cfg: Config):
 
     def recent_payloads() -> list[dict]:
         rx = db.reactions_for_room()
-        return [msg_payload(r, rx.get(r["id"])) for r in db.recent_messages(cfg.history_limit)]
+        votes = db.votes_for_room()
+        return [msg_payload(r, rx.get(r["id"]), votes.get(r["id"])) for r in db.recent_messages(cfg.history_limit)]
 
     def rules_ok(login: str) -> bool:
         u = db.get_user(login)
@@ -262,8 +265,7 @@ def create_app(cfg: Config):
         needs_rules = not u or u["rules_version"] < cfg.rules_version
         return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login),
                                rules=rules.blocks(), needs_rules=needs_rules,
-                               require_standalone=cfg.require_standalone,
-                               admin_browser_ok=cfg.admin_browser_ok)
+                               require_standalone=cfg.require_standalone)
 
     @app.get("/admin")
     def admin():
@@ -367,17 +369,104 @@ def create_app(cfg: Config):
                 return {"ok": False, "error": "bad_request"}
         if not rules_ok(login):
             return {"ok": False, "error": "rules"}
+        try:
+            fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
         if not limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        row = db.add_message(login, body, cfg.message_lifetime_seconds, reply_to=reply_to)
+        row = db.add_message(login, body, fuse or cfg.message_lifetime_seconds, reply_to=reply_to,
+                             data=extras.dumps({"fuse": fuse}) if fuse else None)
         if row is None:
             return {"ok": False, "error": "reply_gone"}
+        if fuse:
+            wake_sweeper()   # so it's deleted on time, not at the next regular sweep
         socketio.emit("message", msg_payload(row))
         push.notify_all("chat", login)   # queued; prefs, blocks, visibility checked server-side
         typing_last.pop(login, None)
         if db.set_seen(login, row["id"]):  # you've obviously seen your own message
             socketio.emit("seen", {"uid": uid(login), "message_id": row["id"]})
         return {"ok": True, "id": row["id"]}
+
+    def post_message(login: str, kind: str, body: str, data: dict | None, reply_to=None,
+                     attachment: dict | None = None):
+        """Add a non-text group message (poll, plan, dice, attachment) and
+        broadcast it. The caller validated everything and checked the rules
+        and rate limit."""
+        row = db.add_message(login, body, cfg.message_lifetime_seconds, reply_to=reply_to,
+                             kind=kind, data=extras.dumps(data), attachment=attachment)
+        if row is None:
+            return None
+        socketio.emit("message", msg_payload(row))
+        push.notify_all("chat", login)   # zero-content, like every push
+        if db.set_seen(login, row["id"]):
+            socketio.emit("seen", {"uid": uid(login), "message_id": row["id"]})
+        return row
+
+    @socketio.on("post")
+    def on_post(data):
+        """A poll, plan, or dice roll from the "+" menu."""
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "bad_request"}
+        try:
+            kind, body, payload = extras.build(data.get("type"), data)
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
+        if not rules_ok(login):
+            return {"ok": False, "error": "rules"}
+        if not limiter.allow(login):   # same budget as text messages
+            return {"ok": False, "error": "rate_limited"}
+        row = post_message(login, kind, body, payload)
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        return {"ok": True, "id": row["id"]}
+
+    @socketio.on("vote")
+    def on_vote(data):
+        """Vote in a poll or answer a plan. One answer per person (or one
+        per option for a multiple-choice poll); sending it again changes it."""
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        msg_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return {"ok": False, "error": "bad_request"}
+        if not rules_ok(login):
+            return {"ok": False, "error": "rules"}
+        if not react_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        try:
+            _row, votes, err = db.vote(msg_id, login, extras.vote_checker(data.get("choice")))
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
+        if err:
+            return {"ok": False, "error": err}
+        socketio.emit("votes", {"id": msg_id, "votes": rx_uids(votes)})
+        return {"ok": True}
+
+    @socketio.on("poll_close")
+    def on_poll_close(data):
+        """Only the poll's creator can close it early."""
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        msg_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return {"ok": False, "error": "bad_request"}
+        row = db.get_message(msg_id)
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        if row["author_login"] != login:
+            return {"ok": False, "error": "forbidden"}
+        new = extras.closed_poll(row["kind"], row["data"])
+        if new is None:
+            return {"ok": False, "error": "bad_request"}
+        db.set_message_data(msg_id, new)
+        socketio.emit("message_data", {"id": msg_id, "data": extras.loads(new)})
+        return {"ok": True}
 
     @socketio.on("react")
     def on_react(data):
@@ -552,6 +641,7 @@ def create_app(cfg: Config):
         if not db.delete_message(msg_id):
             return {"ok": False, "error": "not_found"}
         socketio.emit("messages_removed", {"ids": [msg_id], "reason": "deleted"})
+        wake_sweeper()   # removes its attachment, if any, from disk now
         return {"ok": True}
 
     @socketio.on("admin_remove_user")
@@ -580,8 +670,12 @@ def create_app(cfg: Config):
 
     up = uploads_api.install(app, socketio, cfg, db, SimpleNamespace(
         display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
-        current_login=current_login, presence=presence, uid=uid,
+        current_login=current_login, presence=presence, uid=uid, limiter=limiter,
         notify_story=lambda login: push.notify_all("story", login),
+        post_message=lambda *a, **k: post_message(*a, **k),
+        post_dm=lambda *a, **k: dm.post_attachment(*a, **k),
+        dm_reader=lambda login, conv_id: dm.can_read(login, conv_id),
+        dm_writer=lambda login, conv_id: dm.can_write(login, conv_id),
     ))
 
     # ---- direct messages --------------------------------------------------
@@ -594,9 +688,24 @@ def create_app(cfg: Config):
         uid=uid, rx_uids=rx_uids, login_for_uid=login_for_uid, ids=ids,
         notify_dm=lambda actor, other: push.notify("dm", actor, [other]),
         forget_push=push.forget_user,
+        wake_sweeper=lambda: wake_sweeper(),
     ))
 
     # ---- expiry sweeper -------------------------------------------------
+
+    wake = threading.Event()
+
+    def wake_sweeper() -> None:
+        wake.set()
+
+    def next_sleep() -> float:
+        """The regular interval, or sooner when a message (e.g. a short-fuse
+        one) expires before then, so it's deleted within seconds of its time."""
+        delay = float(cfg.effective_sweep_seconds)
+        nxt = db.next_expiry()
+        if nxt is not None:
+            delay = min(delay, max(2.0, (nxt - now_ms()) / 1000 + 1))
+        return min(delay, 30.0) if db.has_short_fuse() else delay
 
     def sweeper():
         last_vacuum = time.monotonic()
@@ -617,7 +726,12 @@ def create_app(cfg: Config):
                     log.info("VACUUM complete")
             except Exception:
                 log.exception("Sweeper error")
-            socketio.sleep(cfg.effective_sweep_seconds)
+            try:
+                delay = next_sleep()
+            except Exception:
+                delay = cfg.effective_sweep_seconds
+            wake.wait(delay)   # threading mode: a real Event; set by wake_sweeper()
+            wake.clear()
 
     db.vacuum()  # start each run from a compact file
     socketio.start_background_task(sweeper)

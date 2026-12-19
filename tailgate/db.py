@@ -48,6 +48,25 @@ group-chat query, broadcast or admin action can ever see or touch them:
       report. No conversation id is stored, so reports can't be used to
       browse a conversation.
 
+Phase 8 ("+" menu):
+
+  * messages.data / dm_messages.kind + .data
+      kind is 'text', 'poll', 'plan', 'dice', 'photo', 'video' or 'file';
+      data is server-built JSON (see extras.py). body is always a plain-text
+      summary, so previews, quotes, reports and the admin page keep working.
+      A short-fuse message is just a text message with an earlier expires_at.
+  * attachments(id TEXT PK, scope, message_key, owner_login, kind,
+                storage_name, mime, original_name, size_bytes, created_at,
+                expires_at)
+      Photos/videos/files sent in a chat. scope is 'main' or a DM
+      conversation id; message_key is the group message id or the DM's
+      public id. Bytes at <upload_dir>/chat/<storage_name>. Counted toward
+      the owner's files quota together with the Files tab. Deleted with
+      their message (expiry or admin) by the upload sweeper.
+  * msg_votes(message_id -> messages CASCADE, login, choice)
+    dm_msg_votes(message_seq -> dm_messages CASCADE, login, choice)
+      Poll votes (choice = option index) and plan answers (in/maybe/out).
+
 Every expiring row either carries its own `expires_at` or cascades from a
 row that does, so the sweeper stays "DELETE ... WHERE expires_at <= now".
 Times are integer Unix milliseconds.
@@ -65,7 +84,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -85,7 +104,8 @@ CREATE TABLE IF NOT EXISTS messages (
     body         TEXT    NOT NULL,
     reply_to     INTEGER,
     created_at   INTEGER NOT NULL,
-    expires_at   INTEGER NOT NULL
+    expires_at   INTEGER NOT NULL,
+    data         TEXT
 );
 """
 
@@ -93,6 +113,12 @@ CREATE TABLE IF NOT EXISTS messages (
 MIGRATIONS = [
     ("users", "rules_version", "ALTER TABLE users ADD COLUMN rules_version INTEGER NOT NULL DEFAULT 0"),
     ("messages", "reply_to", "ALTER TABLE messages ADD COLUMN reply_to INTEGER"),
+    ("messages", "data", "ALTER TABLE messages ADD COLUMN data TEXT"),
+]
+# Same, for tables created in SCHEMA_AFTER (run after it).
+MIGRATIONS_AFTER = [
+    ("dm_messages", "kind", "ALTER TABLE dm_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"),
+    ("dm_messages", "data", "ALTER TABLE dm_messages ADD COLUMN data TEXT"),
 ]
 
 SCHEMA_AFTER = """
@@ -174,7 +200,9 @@ CREATE TABLE IF NOT EXISTS dm_messages (
     body            TEXT    NOT NULL,
     reply_to        TEXT,
     created_at      INTEGER NOT NULL,
-    expires_at      INTEGER NOT NULL
+    expires_at      INTEGER NOT NULL,
+    kind            TEXT    NOT NULL DEFAULT 'text',
+    data            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_dm_messages_conv ON dm_messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_dm_messages_expires ON dm_messages(expires_at);
@@ -226,6 +254,39 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_login ON push_subscriptions(login);
 
+CREATE TABLE IF NOT EXISTS attachments (
+    id            TEXT    PRIMARY KEY,
+    scope         TEXT    NOT NULL,
+    message_key   TEXT    NOT NULL,
+    owner_login   TEXT    NOT NULL,
+    kind          TEXT    NOT NULL,
+    storage_name  TEXT    NOT NULL UNIQUE,
+    mime          TEXT    NOT NULL,
+    original_name TEXT    NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_login);
+CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(scope, message_key);
+
+CREATE TABLE IF NOT EXISTS msg_votes (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    login      TEXT    NOT NULL,
+    choice     TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (message_id, login, choice)
+);
+
+CREATE TABLE IF NOT EXISTS dm_msg_votes (
+    message_seq INTEGER NOT NULL REFERENCES dm_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    choice      TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, choice)
+);
+
 CREATE TABLE IF NOT EXISTS push_prefs (
     login TEXT PRIMARY KEY,
     dm    INTEGER NOT NULL DEFAULT 1,
@@ -255,6 +316,10 @@ class Database:
                 if column not in cols:
                     conn.execute(ddl)
             conn.executescript(SCHEMA_AFTER)
+            for table, column, ddl in MIGRATIONS_AFTER:
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    conn.execute(ddl)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             conn.close()
@@ -318,7 +383,7 @@ class Database:
     # ---- messages --------------------------------------------------------
 
     _MSG_SELECT = (
-        "SELECT m.id, m.room, m.author_login, m.kind, m.body, m.reply_to, m.created_at, m.expires_at, "
+        "SELECT m.id, m.room, m.author_login, m.kind, m.body, m.reply_to, m.created_at, m.expires_at, m.data, "
         "u.display_name, u.nickname, "
         f"o.id AS r_id, substr(o.body, 1, {REPLY_SNIPPET + 1}) AS r_body, o.author_login AS r_author, "
         "o.expires_at AS r_expires, ou.display_name AS r_display_name, ou.nickname AS r_nickname "
@@ -335,21 +400,108 @@ class Database:
             ).fetchone() is not None
 
     def add_message(self, author_login: str, body: str, lifetime_s: int,
-                    reply_to: int | None = None, room: str = "main") -> sqlite3.Row | None:
-        """Insert a message. Returns None if reply_to names a message that
-        doesn't exist (or has expired)."""
+                    reply_to: int | None = None, room: str = "main", *,
+                    kind: str = "text", data: str | None = None,
+                    attachment: dict | None = None) -> sqlite3.Row | None:
+        """Insert a message (and its attachment row, in the same transaction).
+        Returns None if reply_to names a message that doesn't exist (or has
+        expired)."""
         t = now_ms()
+        expires = t + lifetime_s * 1000
         with self.tx() as conn:
             if reply_to is not None and conn.execute(
                 "SELECT 1 FROM messages WHERE id = ? AND room = ? AND expires_at > ?", (reply_to, room, t)
             ).fetchone() is None:
                 return None
             cur = conn.execute(
-                "INSERT INTO messages (room, author_login, kind, body, reply_to, created_at, expires_at) "
-                "VALUES (?, ?, 'text', ?, ?, ?, ?)",
-                (room, author_login, body, reply_to, t, t + lifetime_s * 1000),
+                "INSERT INTO messages (room, author_login, kind, body, reply_to, created_at, expires_at, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (room, author_login, kind, body, reply_to, t, expires, data),
             )
+            if attachment is not None:
+                self._insert_attachment(conn, attachment, "main", str(cur.lastrowid), author_login, t, expires)
             return conn.execute(self._MSG_SELECT + "WHERE m.id = ?", (cur.lastrowid,)).fetchone()
+
+    @staticmethod
+    def _insert_attachment(conn, a: dict, scope: str, key: str, owner: str, t: int, expires: int) -> None:
+        conn.execute(
+            "INSERT INTO attachments (id, scope, message_key, owner_login, kind, storage_name, mime, original_name, "
+            "size_bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (a["id"], scope, key, owner, a["kind"], a["storage_name"], a["mime"], a["name"], a["size"], t, expires),
+        )
+
+    def get_message(self, msg_id: int, room: str = "main") -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute(self._MSG_SELECT + "WHERE m.id = ? AND m.room = ? AND m.expires_at > ?",
+                                (msg_id, room, now_ms())).fetchone()
+
+    def next_expiry(self) -> int | None:
+        """Earliest expires_at of any live group or direct message."""
+        with self.tx() as conn:
+            r = conn.execute("SELECT MIN(x) FROM (SELECT MIN(expires_at) AS x FROM messages "
+                             "UNION ALL SELECT MIN(expires_at) FROM dm_messages)").fetchone()
+        return r[0] if r else None
+
+    def has_short_fuse(self) -> bool:
+        t = now_ms()
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?) "
+                "OR EXISTS(SELECT 1 FROM dm_messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?)",
+                (t, t)).fetchone()[0] == 1
+
+    # ---- poll votes and plan answers ----------------------------------------
+    # The caller checked who may vote (group: any allowed user; DM: a
+    # participant) and validated `choice` against the message (extras.py).
+
+    @staticmethod
+    def _apply_vote(conn, table: str, col: str, key, login: str, choice: str, multi: bool, t: int) -> None:
+        exists = conn.execute(f"SELECT 1 FROM {table} WHERE {col} = ? AND login = ? AND choice = ?",
+                              (key, login, choice)).fetchone() is not None
+        if multi:
+            # multiple-choice poll: each option toggles on its own
+            if exists:
+                conn.execute(f"DELETE FROM {table} WHERE {col} = ? AND login = ? AND choice = ?", (key, login, choice))
+            else:
+                conn.execute(f"INSERT INTO {table} ({col}, login, choice, created_at) VALUES (?, ?, ?, ?)",
+                             (key, login, choice, t))
+            return
+        # one answer per person: replace it (tapping your current answer takes it back)
+        conn.execute(f"DELETE FROM {table} WHERE {col} = ? AND login = ?", (key, login))
+        if not exists:
+            conn.execute(f"INSERT INTO {table} ({col}, login, choice, created_at) VALUES (?, ?, ?, ?)",
+                         (key, login, choice, t))
+
+    def vote(self, msg_id: int, login: str, check) -> tuple[sqlite3.Row | None, dict, str | None]:
+        """check(kind, data) -> (choice, multi) or raises. Returns (row, votes, error)."""
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(self._MSG_SELECT + "WHERE m.id = ? AND m.room = 'main' AND m.expires_at > ?",
+                               (msg_id, t)).fetchone()
+            if row is None:
+                return None, {}, "not_found"
+            choice, multi = check(row["kind"], row["data"])
+            self._apply_vote(conn, "msg_votes", "message_id", msg_id, login, choice, multi, t)
+            rows = conn.execute("SELECT message_id, login, choice FROM msg_votes WHERE message_id = ? "
+                                "ORDER BY created_at", (msg_id,)).fetchall()
+        return row, _group_votes(rows).get(msg_id, {}), None
+
+    def set_message_data(self, msg_id: int, data: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE messages SET data = ? WHERE id = ?", (data, msg_id))
+
+    def votes_for_room(self, room: str = "main") -> dict[int, dict[str, list[str]]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT v.message_id, v.login, v.choice FROM msg_votes v JOIN messages m ON m.id = v.message_id "
+                "WHERE m.room = ? AND m.expires_at > ? ORDER BY v.created_at", (room, now_ms())).fetchall()
+        return _group_votes(rows)
+
+    def votes_for(self, msg_id: int) -> dict[str, list[str]]:
+        with self.tx() as conn:
+            rows = conn.execute("SELECT message_id, login, choice FROM msg_votes WHERE message_id = ? "
+                                "ORDER BY created_at", (msg_id,)).fetchall()
+        return _group_votes(rows).get(msg_id, {})
 
     def recent_messages(self, limit: int, room: str = "main") -> list[sqlite3.Row]:
         with self.tx() as conn:
@@ -420,11 +572,43 @@ class Database:
     )
 
     def file_usage(self, login: str) -> int:
+        """Bytes counted toward the files quota: the Files tab plus chat attachments."""
+        t = now_ms()
         with self.tx() as conn:
             return conn.execute(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?",
-                (login, now_ms()),
+                "SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?) "
+                "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE owner_login = ? AND expires_at > ?)",
+                (login, t, login, t),
             ).fetchone()[0]
+
+    # ---- chat attachments -------------------------------------------------
+
+    def get_attachment(self, att_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM attachments WHERE id = ? AND expires_at > ?", (att_id, now_ms())).fetchone()
+
+    def dead_attachments(self) -> list[sqlite3.Row]:
+        """Expired attachments, and ones whose message is gone (admin delete)."""
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT a.id, a.storage_name FROM attachments a WHERE a.expires_at <= ? "
+                "OR (a.scope = 'main' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = CAST(a.message_key AS INTEGER))) "
+                "OR (a.scope != 'main' AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = a.message_key))",
+                (now_ms(),)).fetchall()
+
+    def delete_attachment_rows(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        with self.tx() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                conn.execute(f"DELETE FROM attachments WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        self.dirty = True
+        self.checkpoint()
+
+    def all_attachment_names(self) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT storage_name FROM attachments")}
 
     def add_file(self, login: str, storage_name: str, name: str, size: int,
                  preview_mime: str | None, lifetime_s: int) -> sqlite3.Row:
@@ -578,7 +762,7 @@ class Database:
 
     _DM_SELECT = (
         "SELECT m.seq, m.id, m.conversation_id, m.author_login, m.body, m.reply_to, m.created_at, m.expires_at, "
-        "u.display_name, u.nickname, "
+        "m.kind, m.data, u.display_name, u.nickname, "
         f"o.id AS r_id, substr(o.body, 1, {REPLY_SNIPPET + 1}) AS r_body, o.author_login AS r_author, "
         "o.expires_at AS r_expires, ou.display_name AS r_display_name, ou.nickname AS r_nickname "
         "FROM dm_messages m "
@@ -639,7 +823,8 @@ class Database:
             ).fetchall()
 
     def dm_add_message(self, conv_id: str, author: str, body: str, lifetime_s: int,
-                       reply_to: str | None = None) -> sqlite3.Row | None:
+                       reply_to: str | None = None, *, kind: str = "text", data: str | None = None,
+                       attachment: dict | None = None) -> sqlite3.Row | None:
         """Insert a DM. Returns None if reply_to isn't a live message in the
         SAME conversation. The author's read pointer moves to the new message."""
         t = now_ms()
@@ -650,12 +835,15 @@ class Database:
                 (reply_to, conv_id, t),
             ).fetchone() is None:
                 return None
+            public_id = secrets.token_urlsafe(9)
             cur = conn.execute(
-                "INSERT INTO dm_messages (id, conversation_id, author_login, body, reply_to, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (secrets.token_urlsafe(9), conv_id, author, body, reply_to, t, expires),
+                "INSERT INTO dm_messages (id, conversation_id, author_login, body, reply_to, created_at, expires_at, "
+                "kind, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (public_id, conv_id, author, body, reply_to, t, expires, kind, data),
             )
             seq = cur.lastrowid
+            if attachment is not None:
+                self._insert_attachment(conn, attachment, conv_id, public_id, author, t, expires)
             conn.execute("UPDATE dm_conversations SET expires_at = MAX(expires_at, ?) WHERE id = ?", (expires, conv_id))
             self._dm_mark_read(conn, conv_id, author, seq, t)
             return conn.execute(self._DM_SELECT + "WHERE m.seq = ?", (seq,)).fetchone()
@@ -684,6 +872,33 @@ class Database:
                 self._DM_SELECT + "WHERE m.id = ? AND m.conversation_id = ? AND m.expires_at > ?",
                 (msg_id, conv_id, now_ms()),
             ).fetchone()
+
+    def dm_vote(self, conv_id: str, msg_id: str, login: str, check) -> tuple[sqlite3.Row | None, dict, str | None]:
+        """Like vote(), scoped to one conversation."""
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(self._DM_SELECT + "WHERE m.id = ? AND m.conversation_id = ? AND m.expires_at > ?",
+                               (msg_id, conv_id, t)).fetchone()
+            if row is None:
+                return None, {}, "not_found"
+            choice, multi = check(row["kind"], row["data"])
+            self._apply_vote(conn, "dm_msg_votes", "message_seq", row["seq"], login, choice, multi, t)
+            rows = conn.execute("SELECT ? AS message_id, login, choice FROM dm_msg_votes WHERE message_seq = ? "
+                                "ORDER BY created_at", (msg_id, row["seq"])).fetchall()
+        return row, _group_votes(rows).get(msg_id, {}), None
+
+    def dm_votes_for(self, conv_id: str) -> dict[str, dict[str, list[str]]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT m.id AS message_id, v.login, v.choice FROM dm_msg_votes v "
+                "JOIN dm_messages m ON m.seq = v.message_seq "
+                "WHERE m.conversation_id = ? AND m.expires_at > ? ORDER BY v.created_at",
+                (conv_id, now_ms())).fetchall()
+        return _group_votes(rows)
+
+    def dm_set_message_data(self, conv_id: str, msg_id: str, data: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE dm_messages SET data = ? WHERE id = ? AND conversation_id = ?", (data, msg_id, conv_id))
 
     def dm_toggle_reaction(self, conv_id: str, msg_id: str, login: str, emoji: str) -> dict[str, list[str]] | None:
         t = now_ms()
@@ -958,6 +1173,13 @@ class Database:
                 (login, int(cur["dm"]), int(cur["chat"]), int(cur["story"])),
             )
         return cur
+
+def _group_votes(rows) -> dict:
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r["message_id"], {}).setdefault(r["choice"], []).append(r["login"])
+    return out
+
 
 def _group_reactions(rows) -> dict[int, dict[str, list[str]]]:
     out: dict[int, dict[str, list[str]]] = {}

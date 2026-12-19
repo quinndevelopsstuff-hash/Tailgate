@@ -6,6 +6,10 @@ HTTP (all behind the same Tailscale identity gate as every page):
   GET  /files/<id>/download      always Content-Disposition: attachment
   GET  /files/<id>/preview       inline, only for JPEG/PNG/GIF/WebP (magic bytes)
   GET  /stories/<id>/media       inline (media we produced ourselves)
+  POST /api/attach               a photo/video/file sent IN a chat ("+" menu);
+                                 X-Conv header = DM conversation id, else group
+  GET  /a/<attachment id>        photos/videos inline, other files as downloads;
+                                 DM attachments only for that DM's participants
 
 Uploads are raw request bodies, not multipart forms, so nothing parses or
 buffers them: they're streamed straight to disk. Uploads must carry
@@ -21,6 +25,7 @@ files_removed, story_added, stories_removed, and story_views (owner only).
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 import time
 from urllib.parse import unquote
@@ -29,10 +34,13 @@ from flask import abort, g, jsonify, request, send_file
 
 from . import media
 from .uploads import Storage, UploadError, clean_filename, fmt_gb
+from .dms import CONV_ID
 
 log = logging.getLogger("tailgate.uploads")
 
 ORPHAN_SWEEP_EVERY_S = 10 * 60
+CHAT_VIDEO_TIMEOUT_S = 600    # stream copy of up to 1 GB on a Pi's disk
+ATT_ID_LEN = 12
 FILE_CSP = "default-src 'none'; sandbox"
 PREVIEW_CSP = "default-src 'none'; img-src 'self'; sandbox"
 
@@ -223,6 +231,118 @@ def install(app, socketio, cfg, db, h):
         h.notify_story(login)   # zero-content push; prefs/blocks/visibility checked server-side
         return jsonify({"ok": True, "story": story_payload(row, login), "limits": limits(login)})
 
+    # ---- chat attachments ("+" menu: Attach file / Camera) ----------------
+
+    def attach_target(login: str) -> str | None:
+        """None for the group chat, else a DM conversation the login may post in."""
+        conv = request.headers.get("X-Conv")
+        if conv is None:
+            return None
+        if not CONV_ID.fullmatch(conv):
+            raise UploadError(404, "not_found", "That conversation doesn't exist.")
+        err = h.dm_writer(login, conv)   # the same participant(write=True) checks as dm_send
+        if err:
+            raise UploadError(404 if err == "not_found" else 403, err, "You can't send to this conversation.")
+        return conv
+
+    @app.post("/api/attach")
+    def upload_attachment():
+        login = g.ident.login
+        try:
+            check_origin()
+            declared = declared_length()
+            conv = attach_target(login)
+            precheck("file", login, declared, False)   # same 1 GB limit and 1.5 GB quota as Files
+            if not h.limiter.allow(login):             # counts like a message
+                raise UploadError(429, "rate_limited", "You're sending too fast. Wait a moment.")
+            name = clean_filename(unquote(request.headers.get("X-Filename", "")))
+            request.max_content_length = cfg.max_file_bytes + 1
+            too_big = UploadError(413, "too_big", f"Files can be at most {fmt_gb(cfg.max_file_bytes)}.")
+            with storage.slot(login), storage.reservation(
+                ("files", login), db.file_usage(login), cfg.file_quota_bytes, declared or 0, quota_error("file")
+            ) as (grow, held):
+                raw = storage.new_tmp()
+                out = storage.new_tmp()
+                try:
+                    storage.receive(request.stream, raw, cfg.max_file_bytes, declared, grow, held, too_big)
+                    kind = media.detect_attachment_kind(raw)
+                    extra = {}
+                    src = raw
+                    with media_lock:
+                        if kind == "photo":
+                            media.process_photo(raw, out)   # strips EXIF/GPS; bomb guard on
+                            mime, src = "image/jpeg", out
+                            size_px = media.image_size(out)
+                            if size_px:
+                                extra = {"w": size_px[0], "h": size_px[1]}
+                        elif kind == "video":
+                            try:
+                                info = media.probe_video(raw)
+                            except UploadError:
+                                info = None   # not a video we can clean: it's just a file
+                            if info is None or not media.FFMPEG:
+                                kind = "file"
+                            else:
+                                mime = media.strip_video(raw, out, info, timeout=CHAT_VIDEO_TIMEOUT_S)
+                                src = out
+                                extra = {"duration_ms": int(info.duration * 1000)}
+                    if kind == "file":
+                        mime = "application/octet-stream"   # stored untouched, served as a download
+                    if src is out:
+                        storage.release_tmp(raw)   # the original (with its metadata) is gone now
+                    size = src.stat().st_size
+                    if db.file_usage(login) + size > cfg.file_quota_bytes:
+                        raise quota_error("file")
+                    stored = storage.finalize(src, "chat")
+                finally:
+                    storage.release_tmp(raw)
+                    storage.release_tmp(out)
+                att_id = secrets.token_urlsafe(9)
+                if kind != "file":
+                    name = name.rsplit(".", 1)[0] + (".jpg" if kind == "photo" else ".mp4" if mime == "video/mp4" else ".webm")
+                data = {"att": att_id, "type": kind, "name": name, "size": size, **extra}
+                body = {"photo": "\U0001F4F7 Photo", "video": "\U0001F3AC Video"}.get(kind, "\U0001F4CE " + name)
+                attachment = {"id": att_id, "kind": kind, "storage_name": stored, "mime": mime, "name": name, "size": size}
+                try:
+                    if conv is None:
+                        row = h.post_message(login, kind, body, data, attachment=attachment)
+                        err = None if row is not None else "not_found"
+                    else:
+                        row, err = h.post_dm(login, conv, kind, body, data, attachment)
+                except Exception:
+                    storage.unlink("chat", stored)
+                    raise
+                if err:
+                    storage.unlink("chat", stored)
+                    raise UploadError(403, err, "You can't send to this conversation.")
+                storage.mark_stored(stored)
+        except UploadError as e:
+            return error_response(e)
+        return jsonify({"ok": True, "id": row["id"], "limits": limits(login)})
+
+    @app.get("/a/<att_id>")
+    def attachment_media(att_id: str):
+        if len(att_id) != ATT_ID_LEN:
+            abort(404)
+        row = db.get_attachment(att_id)
+        if row is None:
+            abort(404)
+        if row["scope"] != "main" and not h.dm_reader(g.ident.login, row["scope"]):
+            abort(404)   # same answer as "doesn't exist"
+        path = storage.path("chat", row["storage_name"])
+        if not path.is_file():
+            abort(404)
+        if row["kind"] == "file":
+            resp = send_file(path, mimetype="application/octet-stream", as_attachment=True,
+                             download_name=row["original_name"], conditional=True, max_age=0)
+            resp.headers["Content-Security-Policy"] = FILE_CSP
+        else:
+            resp = send_file(path, mimetype=row["mime"], conditional=True, max_age=0)   # Range for iOS video
+            resp.headers["Content-Disposition"] = "inline"
+            resp.headers["Content-Security-Policy"] = PREVIEW_CSP
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
     # ---- serving --------------------------------------------------------
 
     @app.get("/files/<int:file_id>/download")
@@ -371,10 +491,17 @@ def install(app, socketio, cfg, db, h):
             db.delete_upload_rows(table, ids)
             log.info("Expired %d %s", len(ids), table)
             socketio.emit(event, {"ids": ids, "reason": "expired"})
+        dead = db.dead_attachments()   # expired, or their message was deleted
+        if dead:
+            for r in dead:
+                storage.unlink("chat", r["storage_name"])
+            db.delete_attachment_rows([r["id"] for r in dead])
+            log.info("Removed %d chat attachment(s)", len(dead))
         if time.monotonic() - state["last_orphan_sweep"] >= ORPHAN_SWEEP_EVERY_S:
             state["last_orphan_sweep"] = time.monotonic()
             storage.sweep_orphans({"files": db.all_storage_names("files"),
-                                   "stories": db.all_storage_names("stories")})
+                                   "stories": db.all_storage_names("stories"),
+                                   "chat": db.all_attachment_names()})
             db.prune_upload_events()
 
     def admin_payload() -> dict:

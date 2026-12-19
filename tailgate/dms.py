@@ -32,6 +32,7 @@ import time
 
 from flask import request
 
+from . import extras
 from .db import REPLY_SNIPPET
 
 log = logging.getLogger("tailgate")
@@ -106,6 +107,11 @@ def install(socketio, cfg, db, allow, h):
         if not login:
             return None, None, None, "not_invited"
         conv_id = data.get("conv") if isinstance(data, dict) else None
+        return check_participant(login, conv_id, write=write)
+
+    def check_participant(login: str, conv_id, *, write: bool = False):
+        """participant() for a login that's already authenticated: the same
+        checks, shared with the HTTP attachment routes (uploads_api.py)."""
         if not isinstance(conv_id, str) or not CONV_ID.fullmatch(conv_id):
             return login, None, None, "not_found"
         conv = db.dm_get_conversation(conv_id)
@@ -139,11 +145,12 @@ def install(socketio, cfg, db, allow, h):
         return {"id": row["r_id"], "expired": False, "author": h.uid(row["r_author"]),
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
-    def msg_payload(row, reactions=None) -> dict:
+    def msg_payload(row, reactions=None, votes=None) -> dict:
         return {
             "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
-            "kind": "text", "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
+            "kind": row["kind"], "data": extras.loads(row["data"]), "votes": h.rx_uids(votes),
+            "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
             "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": h.rx_uids(reactions),
         }
 
@@ -254,9 +261,10 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": err}
         join(login, conv["id"], sids=[request.sid])   # after the participant check
         rx = db.dm_reactions_for(conv["id"])
+        votes = db.dm_votes_for(conv["id"])
         return {
             "ok": True, "conversation": conv_header(conv, login),
-            "messages": [msg_payload(r, rx.get(r["id"])) for r in db.dm_history(conv["id"], cfg.history_limit)],
+            "messages": [msg_payload(r, rx.get(r["id"]), votes.get(r["id"])) for r in db.dm_history(conv["id"], cfg.history_limit)],
             "seen_upto": db.dm_seen_upto(conv["id"], other),
         }
 
@@ -278,16 +286,102 @@ def install(socketio, cfg, db, allow, h):
             reply_to = msg_id_arg(data, "reply_to")
             if reply_to is None:
                 return {"ok": False, "error": "bad_request"}
+        try:
+            fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
         if not h.limiter.allow(login):   # the SAME budget as group chat
             return {"ok": False, "error": "rate_limited"}
-        row = db.dm_add_message(conv["id"], login, body, cfg.message_lifetime_seconds, reply_to=reply_to)
+        row = db.dm_add_message(conv["id"], login, body, fuse or cfg.message_lifetime_seconds, reply_to=reply_to,
+                                data=extras.dumps({"fuse": fuse}) if fuse else None)
         if row is None:
             return {"ok": False, "error": "reply_gone"}
+        if fuse:
+            h.wake_sweeper()
         with typing_lock:
             typing_last.pop((login, conv["id"]), None)
         emit_conv(conv, "dm_message", msg_payload(row))
         h.notify_dm(login, _other)   # queued; blocks, removal, visibility checked server-side
         return {"ok": True, "id": row["id"]}
+
+    def add_and_emit(conv, login: str, other: str, kind: str, body: str, data, reply_to=None, attachment=None):
+        row = db.dm_add_message(conv["id"], login, body, cfg.message_lifetime_seconds, reply_to=reply_to,
+                                kind=kind, data=extras.dumps(data), attachment=attachment)
+        if row is None:
+            return None
+        emit_conv(conv, "dm_message", msg_payload(row))   # room-only, like text DMs
+        h.notify_dm(login, other)   # zero-content push
+        return row
+
+    def post_attachment(login: str, conv_id: str, kind: str, body: str, data: dict, attachment: dict):
+        """Called by uploads_api after the bytes are stored. Re-checks the
+        participant (write) rules at the moment of posting."""
+        login, conv, other, err = check_participant(login, conv_id, write=True)
+        if err:
+            return None, err
+        row = add_and_emit(conv, login, other, kind, body, data, attachment=attachment)
+        return row, None if row is not None else "not_found"
+
+    def can_read(login: str, conv_id: str) -> bool:
+        return check_participant(login, conv_id)[3] is None
+
+    def can_write(login: str, conv_id: str) -> str | None:
+        """None if login may post in conv_id, else the error code."""
+        return check_participant(login, conv_id, write=True)[3]
+
+    @socketio.on("dm_post")
+    def on_dm_post(data):
+        """A poll, plan, or dice roll in a DM."""
+        login, conv, other, err = participant(data, write=True)
+        if err:
+            return {"ok": False, "error": err}
+        try:
+            kind, body, payload = extras.build(data.get("type"), data)
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
+        if not h.limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        row = add_and_emit(conv, login, other, kind, body, payload)
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        return {"ok": True, "id": row["id"]}
+
+    @socketio.on("dm_vote")
+    def on_dm_vote(data):
+        login, conv, _other, err = participant(data, write=True)
+        if err:
+            return {"ok": False, "error": err}
+        msg_id = msg_id_arg(data)
+        if msg_id is None:
+            return {"ok": False, "error": "bad_request"}
+        if not h.react_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        try:
+            _row, votes, err = db.dm_vote(conv["id"], msg_id, login, extras.vote_checker(data.get("choice")))
+        except extras.Invalid as e:
+            return {"ok": False, "error": str(e)}
+        if err:
+            return {"ok": False, "error": err}
+        emit_conv(conv, "dm_votes", {"conv": conv["id"], "id": msg_id, "votes": h.rx_uids(votes)})
+        return {"ok": True}
+
+    @socketio.on("dm_poll_close")
+    def on_dm_poll_close(data):
+        login, conv, _other, err = participant(data)
+        if err:
+            return {"ok": False, "error": err}
+        msg_id = msg_id_arg(data)
+        row = db.dm_get_message(conv["id"], msg_id) if msg_id else None
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        if row["author_login"] != login:
+            return {"ok": False, "error": "forbidden"}
+        new = extras.closed_poll(row["kind"], row["data"])
+        if new is None:
+            return {"ok": False, "error": "bad_request"}
+        db.dm_set_message_data(conv["id"], msg_id, new)
+        emit_conv(conv, "dm_message_data", {"conv": conv["id"], "id": msg_id, "data": extras.loads(new)})
+        return {"ok": True}
 
     @socketio.on("dm_react")
     def on_dm_react(data):
@@ -435,6 +529,7 @@ def install(socketio, cfg, db, allow, h):
             conv = db.dm_get_conversation(conv_id)
             if conv is not None:
                 emit_conv(conv, "dm_removed", {"conv": conv_id, "ids": [report["message_id"]], "reason": "deleted"})
+        h.wake_sweeper()   # its attachment, if any, leaves the disk now
         return {"ok": True}
 
     # ---- expiry ---------------------------------------------------------------
@@ -461,4 +556,6 @@ def install(socketio, cfg, db, allow, h):
     return type("DMs", (), {
         "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
         "sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
+        "post_attachment": staticmethod(post_attachment), "can_read": staticmethod(can_read),
+        "can_write": staticmethod(can_write),
     })()

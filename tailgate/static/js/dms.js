@@ -40,7 +40,13 @@
       seen: (id) => { socket.emit("dm_seen", { conv: current.id, id }); setUnread(current.id, false); },
       typing: () => socket.emit("dm_typing", { conv: current.id }),
       report: (entry) => report(entry),
+      // the "+" menu: every one of these is checked as a participant on the server
+      post: (payload, cb) => socket.timeout(8000).emit("dm_post", Object.assign({ conv: current.id }, payload), cb),
+      vote: (id, choice, cb) => socket.timeout(6000).emit("dm_vote", { conv: current.id, id, choice }, cb),
+      closePoll: (id, cb) => socket.timeout(6000).emit("dm_poll_close", { conv: current.id, id }, cb),
+      attachHeaders: () => ({ "X-Conv": current.id }),
     },
+    plusBtn: $("dm-attach-btn"), uploads: $("dm-uploads"),
     onSendError: (err) => {
       if (err === "user_removed" || err === "cant_message" || err === "blocked") loadConversation(current.id);
     },
@@ -131,6 +137,7 @@
 
   // ---------- opening a conversation ----------
   function setHeader(h) {
+    if (!current || current.id !== h.id) view.setFuse(null);   // a short fuse belongs to one conversation
     current = h;
     ui.name.textContent = h.other_name;
     ui.avatar.textContent = T.initials(h.other_name);
@@ -143,6 +150,7 @@
     ui.banner.hidden = !banner;
     ui.composer.hidden = !!banner;
     view.canSend = !banner;
+    if (banner) view.setFuse(null);
     view.updateSendState();
   }
 
@@ -217,7 +225,7 @@
     if (!T.rulesOk()) { T.showRules(); return; }
     ui.contacts.replaceChildren(el("li", "muted small", "Loading…"));
     ui.contactsEmpty.hidden = true;
-    ui.newDialog.showModal();
+    T.openSheet(ui.newDialog);
     socket.timeout(8000).emit("dm_contacts", (err, res) => {
       ui.contacts.replaceChildren();
       if (err || !res.ok) { ui.contacts.appendChild(el("li", "muted small", "Couldn't load the guest list.")); return; }
@@ -245,7 +253,7 @@
     if (!current) return;
     ui.optionsTitle.textContent = current.other_name;
     ui.blockBtn.textContent = "Block " + current.other_name;
-    ui.options.showModal();
+    T.openSheet(ui.options);
   });
   ui.optionsClose.addEventListener("click", () => ui.options.close());
   ui.blockBtn.addEventListener("click", () => {
@@ -323,7 +331,7 @@
     const mine = m.author === me();
     if (isOpen(m.conv)) {
       view.clearTyper(m.author);
-      view.add(m, { forceScroll: mine });
+      view.add(m, { forceScroll: mine, live: true });
     }
     const c = convs.get(m.conv);
     if (!c) { refreshList(); return; }
@@ -338,6 +346,8 @@
     refreshList();
   });
   socket.on("dm_reactions", (p) => { if (isOpen(p.conv)) view.setReactions(p.id, p.reactions); });
+  socket.on("dm_votes", (p) => { if (isOpen(p.conv)) view.setVotes(p.id, p.votes); });
+  socket.on("dm_message_data", (p) => { if (isOpen(p.conv)) view.setData(p.id, p.data); });
   socket.on("dm_typing", (t) => { if (isOpen(t.conv)) view.setTyper(t.uid, t.name); });
   socket.on("dm_seen", (s) => {
     if (s.uid === me()) { setUnread(s.conv, false); return; }   // read on another of my devices

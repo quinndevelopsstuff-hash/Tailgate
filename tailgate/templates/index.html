@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block body_class %}app gating{% endblock %}
-{% block body_attrs %}data-require-standalone="{{ 'true' if require_standalone else 'false' }}" data-admin-browser-ok="{{ 'true' if admin_browser_ok else 'false' }}" data-is-admin="{{ 'true' if is_admin else 'false' }}"{% endblock %}
+{% block body_attrs %}data-require-standalone="{{ 'true' if require_standalone else 'false' }}" data-is-admin="{{ 'true' if is_admin else 'false' }}"{% endblock %}
 {% block body %}
 <div id="install" class="install" hidden>
   <div class="install-card">
@@ -49,14 +49,18 @@
 
 <div id="app" class="shell">
   <header class="topbar">
-    <button id="settings-btn" class="glass-btn settings-btn" type="button" aria-label="Settings">
-      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-    </button>
+    <div class="topbar-side topbar-left">
+      <button id="online-btn" class="online" type="button" aria-haspopup="dialog" aria-label="Online: 0. Show who's online">
+        <span id="online-avatars" class="avatar-stack" aria-hidden="true"></span>
+        <span class="online-label" aria-hidden="true"><span class="online-kicker">Online</span><span id="online-count" class="online-count">0</span></span>
+      </button>
+    </div>
     <h1 id="app-title" class="brand large-title">Tailgate</h1>
-    <button id="online-btn" class="online" type="button" aria-haspopup="dialog" aria-label="Online: 0. Show who's online">
-      <span id="online-avatars" class="avatar-stack" aria-hidden="true"></span>
-      <span class="online-label" aria-hidden="true"><span class="online-kicker">Online</span><span id="online-count" class="online-count">0</span></span>
-    </button>
+    <div class="topbar-side topbar-right">
+      <button id="settings-btn" class="glass-btn settings-btn" type="button" aria-label="Account and settings">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
   </header>
 
   <main class="panes">
@@ -76,8 +80,9 @@
               <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
             </button>
           </div>
+          <div id="chat-uploads" class="uploads chat-uploads"></div>
           <form id="composer" class="composer" autocomplete="off">
-            <button id="attach-btn" class="round-btn plus" type="button" aria-label="Share a file">
+            <button id="attach-btn" class="round-btn plus" type="button" aria-label="More: photos, files, polls and more" aria-haspopup="menu" aria-expanded="false" aria-controls="plus-menu">
               <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
             </button>
             <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
@@ -125,7 +130,11 @@
               <button id="dm-reply-cancel" class="round-btn" type="button" aria-label="Cancel reply"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
             </div>
             <p id="dm-banner" class="dm-banner" hidden></p>
+            <div id="dm-uploads" class="uploads chat-uploads"></div>
             <form id="dm-composer" class="composer" autocomplete="off">
+              <button id="dm-attach-btn" class="round-btn plus" type="button" aria-label="More: photos, files, polls and more" aria-haspopup="menu" aria-expanded="false" aria-controls="plus-menu">
+                <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              </button>
               <textarea id="dm-input" rows="1" placeholder="Message" aria-label="Direct message" enterkeyhint="send"></textarea>
               <button id="dm-send" class="send" type="submit" aria-label="Send" disabled>
                 <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -249,6 +258,86 @@
   <p id="menu-expiry" class="menu-info" role="none"></p>
 </div>
 
+<div id="plus-backdrop" class="menu-backdrop plus-backdrop" hidden></div>
+<div id="plus-menu" class="plus-menu" role="menu" aria-label="Add to message" hidden>
+    <button type="button" role="menuitem" id="plus-camera"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4zM12 17a4 4 0 100-8 4 4 0 000 8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Camera</span></button>
+    <button type="button" role="menuitem" id="plus-file"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 11.5l-8.2 8.2a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Attach file</span></button>
+    <button type="button" role="menuitem" id="plus-viewonce" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 21a9 9 0 100-18 9 9 0 000 18zM10 9l2-1.5V16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>View once</span></button>
+    <button type="button" role="menuitem" id="plus-voice" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 003-3V6a3 3 0 00-6 0v6a3 3 0 003 3zM19 11a7 7 0 01-14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Voice message</span></button>
+    <button type="button" role="menuitem" id="plus-poll"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 20V10M12 20V4M19 20v-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Poll</span></button>
+    <button type="button" role="menuitem" id="plus-plan"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Plan</span></button>
+    <button type="button" role="menuitem" id="plus-fuse"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 22a6 6 0 006-6c0-3.5-2.5-5-3.5-8-1 1.5-2 2.5-3.5 3 .5-3-1-6-3-8 0 4-4 6.5-4 11a6 6 0 006 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Short fuse</span></button>
+    <button type="button" role="menuitem" id="plus-dice"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 5h14v14H5zM9 9h.01M15 9h.01M9 15h.01M15 15h.01M12 12h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Dice &amp; coin</span></button>
+    <button type="button" role="menuitem" id="plus-doodle" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 20c2-1 3-4 6-4s3 3 6 2 3-5 4-8M15 4l5 5-9 9H6v-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Doodle</span></button>
+</div>
+<input id="attach-input" type="file" multiple hidden>
+<input id="camera-input" type="file" accept="image/*,video/*" capture="environment" hidden>
+
+<dialog id="poll-sheet" class="sheet" aria-labelledby="poll-title">
+  <form id="poll-form" method="dialog" novalidate>
+    <h2 id="poll-title">New poll</h2>
+    <label for="poll-question">Question</label>
+    <input id="poll-question" type="text" maxlength="200" autocomplete="off" placeholder="Ask something">
+    <p class="label">Options</p>
+    <ol id="poll-options" class="poll-edit"></ol>
+    <button type="button" class="btn ghost" id="poll-add">Add option</button>
+    <label class="toggle-row"><span>Allow multiple choices</span><input type="checkbox" id="poll-multi"></label>
+    <p id="poll-error" class="error" role="alert" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="btn ghost" id="poll-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="poll-send">Send poll</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="plan-sheet" class="sheet" aria-labelledby="plan-title">
+  <form id="plan-form" method="dialog" novalidate>
+    <h2 id="plan-title">New plan</h2>
+    <label for="plan-name">What</label>
+    <input id="plan-name" type="text" maxlength="120" autocomplete="off" placeholder="Pizza at mine">
+    <label for="plan-when">When <span class="muted">(optional)</span></label>
+    <input id="plan-when" type="datetime-local">
+    <label for="plan-place">Where <span class="muted">(optional)</span></label>
+    <input id="plan-place" type="text" maxlength="120" autocomplete="off">
+    <p class="muted small">Friends answer In, Maybe or Out. The plan burns out 24 hours after you send it.</p>
+    <p id="plan-error" class="error" role="alert" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="btn ghost" id="plan-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="plan-send">Send plan</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="fuse-sheet" class="sheet" aria-labelledby="fuse-title">
+  <h2 id="fuse-title">Short fuse</h2>
+  <p class="muted small">Your next message burns out sooner than 24 hours. Pick a time, then type and send.</p>
+  <div class="choice-grid">
+    <button type="button" class="btn ghost choice" data-fuse="600">10 minutes</button>
+    <button type="button" class="btn ghost choice" data-fuse="3600">1 hour</button>
+    <button type="button" class="btn ghost choice" data-fuse="21600">6 hours</button>
+  </div>
+  <div class="sheet-actions"><button type="button" class="btn ghost" id="fuse-cancel">Cancel</button></div>
+</dialog>
+
+<dialog id="dice-sheet" class="sheet" aria-labelledby="dice-title">
+  <h2 id="dice-title">Dice &amp; coin</h2>
+  <p class="muted small">The server rolls, so nobody can fake it.</p>
+  <div class="choice-grid">
+    <button type="button" class="btn ghost choice" data-dice="d6"><span class="choice-big" aria-hidden="true">&#x2683;</span>Roll 1 die</button>
+    <button type="button" class="btn ghost choice" data-dice="2d6"><span class="choice-big" aria-hidden="true">&#x2681;&#x2684;</span>Roll 2 dice</button>
+    <button type="button" class="btn ghost choice" data-dice="d20"><span class="choice-big" aria-hidden="true">20</span>Roll a d20</button>
+    <button type="button" class="btn ghost choice" data-dice="coin"><span class="choice-big" aria-hidden="true">H</span>Flip a coin</button>
+  </div>
+  <div class="sheet-actions"><button type="button" class="btn ghost" id="dice-cancel">Cancel</button></div>
+</dialog>
+
+<div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Photo" hidden>
+  <img id="lightbox-img" class="lightbox-img" alt="">
+  <button id="lightbox-close" class="sv-close lightbox-close" type="button" aria-label="Close photo">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+  </button>
+</div>
+
 <dialog id="dm-new" class="sheet">
   <h2>New message</h2>
   <p class="muted small">Pick someone on the guest list.</p>
@@ -314,5 +403,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }}"></script>
 {% endblock %}

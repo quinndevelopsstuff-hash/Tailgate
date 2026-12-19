@@ -106,10 +106,11 @@
     if (lead) lead.textContent = "Installed. Open Tailgate from your Home Screen or app list.";
   });
 
-  const allowed = isStandalone()
-    || !flag("requireStandalone")
-    || (flag("isAdmin") && flag("adminBrowserOk"));
+  // No exemptions (not even the admin): in a browser tab it's the install
+  // page. Only /admin itself works in a tab, and it doesn't load this file.
+  const allowed = isStandalone() || !flag("requireStandalone");
 
+  window.TailgateInstallPage = showInstallPage;   // app.js's own standalone check uses it
   body.classList.remove("gating");
   if (allowed) loadScripts();
   else showInstallPage();

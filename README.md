@@ -4,7 +4,8 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 
 **What it does:**
 - Live group chat with iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
-- An iOS "Liquid Glass" look on charcoal: a large title, an online pill with your friends' initials, and a floating glass composer and tab bar that messages scroll under.
+- An iOS "Liquid Glass" look on charcoal: one header row with the online pill (your friends' initials) on the left, the orange title centered and your account button on the right, plus a floating glass composer and tab bar that messages scroll under.
+- **The "+" menu** in the composer (group chat and DMs): **Camera**, **Attach file** (photos, videos or any file, shown inline or as a download card), **Poll**, **Plan** (In / Maybe / Out), **Short fuse** (the next message burns out in 10 minutes, 1 hour or 6 hours), and **Dice & coin** (rolled by the server). See "The + menu" below.
 - Emoji reactions: long-press a message, or hover on desktop.
 - Replies: swipe right, or use the reply button. If the original has burned out, the quote says "original message expired".
 - Typing indicators: a gray bubble with three dots.
@@ -15,7 +16,7 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
 - **Notifications:** optional web push for new DMs (on by default once enabled), group messages and stories (off by default). Notifications never contain what was said, who said it, file names or anything else: just "New DM", "New message in the chat" or "New story".
-- **Home Screen app only:** friends add Tailgate to their Home Screen and open it from there. In a normal browser tab they get an "Install Tailgate" page with steps for their phone or computer, and no chat loads.
+- **Home Screen app only:** everyone, the admin included, adds Tailgate to their Home Screen and opens it from there. In a normal browser tab they get an "Install Tailgate" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
@@ -136,7 +137,7 @@ Then restart:
 sudo systemctl restart tailgate
 ```
 
-Reload on your phone. Because you're the admin, the app works in a normal Safari tab too (`admin_browser_ok`), but add it to your Home Screen like everyone else; see the next section.
+Reload on your phone. In Safari you'll see the install page: add Tailgate to your Home Screen like everyone else (see the next section). Only the admin page (`/admin`) works in a normal browser tab.
 
 ### Add Tailgate to your Home Screen (everyone)
 
@@ -153,7 +154,7 @@ Tailgate only runs as a Home Screen app. Opened in a normal browser tab, it show
 
 **Computer:** open the link in Chrome or Edge and click the install icon at the right end of the address bar (or the browser menu, then **Install Tailgate**). It opens in its own window.
 
-If a gap ever shows up at the top or bottom of the app on an iPhone, tap the large **Tailgate** title 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
+If a gap ever shows up at the top or bottom of the app on an iPhone, tap the orange **Tailgate** title 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
 
 The install page is a convenience, not a lock. Who gets in is still decided only by Tailscale and the guest list.
 
@@ -241,6 +242,20 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading from Phase 7 (the "+" menu)
+
+Phase 8 adds the composer's **+** menu, a new header row and a new app icon. No new dependencies. The database upgrades itself on startup (new columns, plus tables for chat attachments and votes). Run:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+Things to know:
+
+- **The admin no longer gets the app in a browser tab.** `admin_browser_ok` is gone: in Safari the admin gets the install page like everyone else, and only `/admin` works in a tab. If your `config.toml` still has an `admin_browser_ok` line, it's ignored; you can delete it. `require_standalone` is the one switch left.
+- **Chat attachments count toward each person's Files quota** (1 GB per file, 1.5 GB per person, together with the Files tab) and live in a new `chat/` folder inside the upload folder, which Tailgate creates.
+- **New app icon.** iOS caches Home Screen icons, so everyone has to delete Tailgate from their Home Screen and add it again to see the new "Friends" icon (then tap **Enable notifications** again if they had it on).
 
 ### Upgrading from Phase 6 (the new look)
 
@@ -382,6 +397,21 @@ sudo systemctl restart tailgate
 cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart tailgate
 ```
 
+## The + menu
+
+Tap **+** in the composer, in the group chat or in a DM. A menu slides up; tap outside it or press Escape to close it. Everything you post from it burns out after 24 hours like any other message (short fuse sooner), and in a DM only the two of you can see it, vote on it or download it.
+
+| Item | What it does | Limits |
+|---|---|---|
+| **Camera** | Take a photo or video right away and send it | Same as Attach file |
+| **Attach file** | Send photos, videos or any other file | 1 GB per file. Counts toward your 1.5 GB of files, together with the Files tab |
+| **Poll** | A question with 2–6 options, optionally "allow multiple choices". Everyone votes (one vote each, or one per option), can change their vote, and sees live bars, counts and who voted for what. You can close your poll early | Question up to 200 characters, options up to 80 |
+| **Plan** | A title, an optional date and time, and an optional place. Everyone answers **In**, **Maybe** or **Out** (one answer each, changeable) and sees the counts and names | Title and place up to 120 characters |
+| **Short fuse** | Pick 10 minutes, 1 hour or 6 hours, then type and send. That message shows a fuse icon and a live countdown, and burns out at that time | The server sets the time (between 1 minute and the normal lifetime) and deletes it within seconds |
+| **Dice & coin** | Roll 1 die, 2 dice or a d20, or flip a coin. The server rolls, so nobody can fake or re-roll it | Counts toward the message rate limit |
+
+Photos and videos sent in a chat get the same cleanup as stories: photos are re-saved without EXIF/GPS by Pillow (with its decompression-bomb guard on), videos are stream-copied by `ffmpeg -map_metadata -1 -c copy` without re-encoding. Photos show inline (tap for full screen), videos get a player. Anything else, including videos the server can't clean, is stored untouched and only ever offered as a download, exactly like the Files tab.
+
 ## Configuration
 
 `config.toml` (see `config.example.toml` for comments):
@@ -409,17 +439,16 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `uploads.story_video_max_seconds` | `15` | Longest story video |
 | `uploads.story_videos_per_day` | `10` | Story videos per person per rolling 24 hours |
 | `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
-| `app.require_standalone` | `true` | Only run as the installed Home Screen app. A browser tab shows the install page. A UX nudge, not a security control |
-| `app.admin_browser_ok` | `true` | Let the admin login use a normal browser tab anyway (testing, the admin page) |
+| `app.require_standalone` | `true` | Only run as the installed Home Screen app, for everyone including the admin. A browser tab shows the install page (only `/admin` works there). A UX nudge, not a security control |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
-Files, stories, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
+Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat attachments use the Files tab's limits (`uploads.max_file_mb`, and `uploads.file_quota_mb` covers both together). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
 
 Environment variables:
 
 - `TAILGATE_DATA_DIR`: where the database lives. The default is `./data`, which is gitignored.
 - `TAILGATE_CONFIG`: path to `config.toml`.
-- `TAILGATE_UPLOAD_DIR`: the upload folder on the HDD. Overrides `uploads.dir`. The folder must already exist, otherwise uploads are disabled (chat keeps working). Tailgate creates `files/`, `stories/` and `tmp/` inside it.
+- `TAILGATE_UPLOAD_DIR`: the upload folder on the HDD. Overrides `uploads.dir`. The folder must already exist, otherwise uploads are disabled (chat keeps working). Tailgate creates `files/`, `stories/`, `chat/` and `tmp/` inside it.
 
 ## Test plan
 
@@ -611,7 +640,7 @@ Use two devices signed in as two different friends (for example your phone and a
 
 **L. Home Screen app**
 
-Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed in as a friend, not the admin. For step 1 the admin login doesn't work, because the admin may use a browser tab; borrow a friend's phone or set `admin_browser_ok = false` under `[app]` for the test.
+Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer). The admin login works for every step.
 
 1. **Install page, no chat.** Open the link in Safari. You get the **Install Tailgate** page with the orange flame and the Share → Add to Home Screen steps. No messages, names or online count appear anywhere. Optional: open it in Chrome on the iPhone and you get "Open this link in Safari" with **Copy link**.
 2. **The app works.** Add it to the Home Screen and open it from the icon. You get the rules card (if you haven't agreed yet) and then the chat. Send a message, react, open DMs, Stories and Files.
@@ -620,7 +649,7 @@ Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed 
 5. **Keyboard.** Tap the message box. The keyboard opens, the message bar stays visible just above it, the tab bar hides, and the messages above can still be scrolled. Close the keyboard: the tab bar comes back and nothing is shifted or gapped. Do the same in a DM.
 6. **No accidental zoom.** Double-tap a message or the header: nothing zooms. Tap the message box: the page doesn't zoom in.
 7. **Pinch-zoom still works.** Pinch out on the chat: it zooms. Pinch back in.
-8. **Admin in Safari.** As the admin, open the link in a normal Safari tab: the app loads (with `admin_browser_ok = true`). Open the person icon, then **Admin**: the admin page works and scrolls. The admin page also works when opened from inside the Home Screen app.
+8. **Admin in Safari.** As the admin, open the link in a normal Safari tab: you get the install page, not the app. Open the link with `/admin` at the end in Safari: the admin page works and scrolls there. It also works from inside the Home Screen app (person icon, then **Admin**).
 
 **M. Notifications**
 
@@ -650,11 +679,31 @@ Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a frien
 
 Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 
-1. **Header.** The large orange title says **Tailgate** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. Under it, the **ONLINE** pill shows up to three overlapping initials (then `+N`) and the count. Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM.
+1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Tailgate** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
 2. **Glass.** Scroll the chat up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
 3. **Bubbles.** Send three quick messages: they stack 3px apart, and only the last one has the small corner (bottom right for yours, bottom left for friends'). A friend's name shows once above their group. After a 30-minute gap there's a centered timestamp such as `Today 7:42 PM`.
-4. **Composer and tabs.** The **+** button in the group chat opens the file picker and shares to **Files** (DMs have no **+**, so nothing private ends up in the shared Files tab). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
-5. **Reduced motion.** Turn on Settings → Accessibility → Motion → Reduce Motion: the typing dots stop moving but stay visible.
+4. **Composer and tabs.** The **+** button opens the + menu (see test plan O). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
+5. **Reduced motion.** Turn on Settings → Accessibility → Motion → Reduce Motion: the typing dots stop moving but stay visible, and dice don't spin.
+6. **No keyboard pop-ups.** Open the person menu, the online sheet, the new-message sheet and the poll and plan sheets: the keyboard stays down until you tap a text field. VoiceOver starts at each sheet's title.
+
+**O. The + menu**
+
+Use two phones in the Home Screen app (device 1 and device 2), plus a third person (device 3) for the DM checks.
+
+1. **Menu.** Tap **+**: the menu slides up from the button with Camera, Attach file, Poll, Plan, Short fuse and Dice & coin. Tap outside it: it closes. It works the same in a DM.
+2. **Photo.** Tap **Camera**, take a photo. It shows inline on both phones; tap it for full screen. Save it on device 2 and check its info: no location. Files tab quota (on device 1) went up by its size.
+3. **File.** Tap **Attach file**, pick a PDF. Both phones show a card with its name and size; tapping it downloads it.
+4. **Poll.** Make a poll with 3 options. Vote on device 2, then change the vote: the bars, counts and names update on both phones right away. Device 2 has no **Close poll**; on device 1 tap it, and nobody can vote any more. Try again with **Allow multiple choices**: device 2 can pick two options.
+5. **Plan.** Make a plan with a time and a place. Device 2 taps **In**, then **Out**: one answer, changed, with names shown.
+6. **Short fuse.** Pick **10 minutes**, type, send. Both phones show a fuse icon and a countdown. It disappears from both at 0:00 and is gone after a reload. (To test faster, set `message_lifetime_minutes = 2`: a 10-minute fuse is then clamped to 2 minutes.)
+7. **Dice & coin.** Roll 2 dice: both phones show the same result, with a short roll animation (none with Reduce Motion).
+8. **In a DM.** Repeat a poll, a plan and a photo in a DM between device 1 and device 2. Device 3 sees none of it. Notifications for all of these still say only "New DM" or "New message in the chat".
+9. **New icon.** Delete Tailgate from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
+10. **Automated checks.** `tests/test_plus_menu.py` covers validation, one vote per person, creator-only close, server-made dice, fuse clamping and on-time deletion, metadata stripping, the decompression-bomb guard, and forged requests from someone outside a DM (history, vote, answer, close, post, upload, download with GET, HEAD and Range):
+
+   ```bash
+   .venv/bin/python -m unittest discover -s tests -v
+   ```
 
 ## Security notes
 
@@ -674,6 +723,9 @@ Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 - **Stories have their metadata stripped.** Photos are decoded by Pillow with its decompression-bomb limit kept on, and anything it refuses is rejected. They're rotated upright, then re-saved as a new JPEG with no EXIF, GPS, XMP or comments. Only the color profile is kept. Videos are checked with `ffprobe` (metadata only) and stream-copied with `ffmpeg -map_metadata -1 -c copy`, so there's no re-encode. Container, stream and chapter metadata are dropped. Both tools only read local MP4/MOV/WebM files (`-protocol_whitelist file`, `-format_whitelist`), so a disguised playlist can't make them fetch URLs or read other files. The original upload is deleted as soon as it's processed. HEIC photos are refused with a hint to use "Most Compatible".
 - **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
 - View counts and the list of viewers are only ever sent to the story's poster.
+- **The + menu's messages are built by the server.** Polls, plans and dice are validated (lengths, 2–6 distinct options, a strict date/time format) and stored as server-made JSON; nothing in them is ever rendered as HTML. Dice and coin results come from Python's `secrets` module, and there's no event that edits a message, so a roll can't be redone quietly. Votes are stored one row per person per choice, so one person can't vote twice. Only a poll's creator can close it. Short-fuse times are clamped between 1 minute and the normal lifetime, and the server, not the browser, sets `expires_at`. The sweeper wakes up for the next expiry, so a short-fuse message is deleted within seconds of its time.
+- **Chat attachments use the Files tab's upload path**: the same streaming, `X-Tailgate`/Origin check, size limit, quota reservation and disk-space check. Photos and videos get the stories' metadata stripping; everything else is stored untouched and served only as an `application/octet-stream` download with a sandbox CSP. Attachment ids are random. A DM attachment is checked against that DM's participants on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted.
+- **DM extras follow the DM rules.** `dm_post`, `dm_vote`, `dm_poll_close` and DM uploads all go through the same participant check as a text DM, and their updates go only to that conversation's room.
 - **DMs are checked on every request.** Every DM event (history, send, react, reply, typing, seen, report) loads the conversation and checks that the current login, re-checked against the allowlist, is one of its two people. Ids from the browser are never trusted on their own. A conversation you're not in gets the same `not_found` as one that doesn't exist, so ids can't be probed. Message, reaction, reply and read lookups are all scoped to that one conversation, so an id from another conversation does nothing.
 - **DM ids aren't guessable.** Conversation ids are random 144-bit tokens, and message ids are random too. The internal sequence number is never sent to browsers, so ids don't even reveal how many DMs exist.
 - **DMs are never broadcast.** Each conversation has its own Socket.IO room, which a socket joins only after the participant check. DM events go only to that room, or to the acting user's own sockets. DMs live in separate database tables, so the group chat's events and admin tools (`message`, `messages_removed`, `reactions`, `seen`, `typing`, admin delete) can't see or touch them, even with a guessed id. Every existing broadcast was audited: none carries DM content or metadata.
@@ -702,19 +754,20 @@ tailgate/
   identity.py      Tailscale header parsing (incl. RFC 2047 names)
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
+  extras.py        the + menu's polls, plans, dice and short fuse: validation, server-side rolls
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
   uploads_api.py   upload/download routes and Socket.IO events for files and stories
   media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
   templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, files.js, stories.js, plus.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit test: push payloads never contain user content
+tests/             unit tests: push payloads never contain user content; the + menu (incl. forged DM requests)
 tailgate.service   systemd unit template
 ```
 
 ## Icons
 
-`tailgate/static/icons/icon.svg` (an orange flame on charcoal, `#1C1C1E`) is the source for the app icon. The PNGs (`apple-touch-icon.png` at 180px, `icon-192.png`, `icon-512.png`) were rendered from it with a headless browser. `icon-maskable.svg` is the same flame, smaller and full-bleed, for Android's adaptive icons; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).
+`tailgate/static/icons/icon.svg` ("Friends": three overlapping circles and a small orange dot on a charcoal `#1C1C1E` rounded square, 180×180) is the source for the app icon and the favicon. `icon-192.png` and `icon-512.png` were rendered from it with a headless browser; `apple-touch-icon.png` (180px) is the same art on a square background, since iOS rounds the corners itself. `icon-maskable.svg` is the same art at 80% on a full-bleed background, so it stays inside Android's safe zone; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. iOS caches Home Screen icons: after changing the icon, people have to remove Tailgate from their Home Screen and add it again. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).

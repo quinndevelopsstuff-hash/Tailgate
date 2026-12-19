@@ -3,6 +3,18 @@
 (function () {
   "use strict";
 
+  // Home Screen enforcement, checked here too (gate.js normally doesn't load
+  // this file in a browser tab): not standalone means the install page, and
+  // no socket and no chat data.
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  if (!standalone && document.body.dataset.requireStandalone !== "false") {
+    document.body.classList.remove("gating");
+    if (window.TailgateInstallPage) window.TailgateInstallPage();
+    else { document.body.classList.add("install-mode"); document.getElementById("install").hidden = false; }
+    window.Tailgate = null;
+    return;
+  }
+
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"),
@@ -52,6 +64,9 @@
     not_invited: "You're not on the guest list anymore.",
     reply_gone: "The message you replied to has burned out.",
     not_found: "That message is gone.",
+    closed: "That poll is closed.",
+    forbidden: "Only the person who made it can do that.",
+    bad_request: "That didn't look right. Check it and try again.",
     rules: "Please agree to the house rules first.",
     user_removed: "This person isn't on Tailgate anymore.",
     cant_message: "You can't message this person.",
@@ -194,7 +209,11 @@
       const stack = el("div", "stack");
       const bubble = el("div", "bubble");
       const text = el("span", "text", m.body);   // never innerHTML
-      bubble.append(quote, text);
+      const rich = el("div", "rich");
+      rich.hidden = true;
+      const fuse = el("span", "fuse-tag");
+      fuse.hidden = true;
+      bubble.append(quote, text, rich, fuse);
       const tools = el("div", "tools");
       const reactBtn = el("button", "tool");
       reactBtn.type = "button"; reactBtn.title = "React"; reactBtn.setAttribute("aria-label", "React");
@@ -207,7 +226,7 @@
       stack.append(bubble, reactions);
       row.append(stack, tools);
       li.append(author, row);
-      const entry = { view: v, data: m, li, author, quote, row, bubble, reactions };
+      const entry = { view: v, data: m, li, author, quote, row, bubble, reactions, text, rich, fuse };
 
       reactBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openMenu(entry); });
       replyBtn.addEventListener("click", () => v.startReply(entry));
@@ -216,9 +235,33 @@
       attachTouch(entry);
       renderQuote(entry);
       renderReactions(entry);
+      renderRich(entry);
       updateHeat(entry, now());
       return entry;
     }
+
+    // The "+" menu's message types. Everything shown comes from the server's
+    // data object; user-written parts (questions, options, titles, places,
+    // file names) only ever go through textContent.
+    function renderRich(e) {
+      const m = e.data, d = m.data || {};
+      const kind = m.kind || "text";
+      e.li.dataset.kind = kind;
+      e.bubble.classList.toggle("rich-bubble", kind !== "text");
+      e.bubble.classList.toggle("media-bubble", kind === "photo" || kind === "video");
+      // short fuse: fuse icon + live countdown
+      e.fuse.hidden = !d.fuse;
+      if (d.fuse) {
+        e.fuse.replaceChildren(fuseIcon(), el("span", "fuse-left"));
+        updateFuse(e, now());
+      }
+      const R = RICH[kind];
+      if (!R) { e.text.hidden = false; e.rich.hidden = true; e.rich.replaceChildren(); return; }
+      e.text.hidden = true;
+      e.rich.hidden = false;
+      e.rich.replaceChildren(...R(e, v));
+    }
+    v.rerender = (e) => v.keepBottom(() => renderRich(e));
 
     function renderQuote(e) {
       const m = e.data;
@@ -307,6 +350,8 @@
       regroup();
       v.renderSeen();
       if (stick) v.scrollToBottom();
+      if (m.data && m.data.fuse) startFuseTimer();
+      if (m.kind === "dice" && opts && opts.live) rollIn(entry);
       v.maybeMarkSeen();
       requestAnimationFrame(v.maybeMarkSeen);  // again after layout settles
     };
@@ -353,6 +398,7 @@
       regroup();
       v.renderSeen();
       v.scrollToBottom();
+      startFuseTimer();
     };
 
     v.setReactions = (id, reactions) => {
@@ -388,12 +434,63 @@
       }
       if (expired.length) v.remove(expired, true);
     };
+    // Every second while short-fuse messages are on screen: the countdown,
+    // and hiding them right at expires_at (the server deletes them too).
+    v.fuseTick = (t) => {
+      let any = false;
+      const expired = [];
+      for (const [id, e] of v.msgs) {
+        if (!e.data.data || !e.data.data.fuse) continue;
+        if (e.data.expires_at <= t) expired.push(id);
+        else { any = true; updateFuse(e, t); }
+      }
+      if (expired.length) v.remove(expired, true);
+      return any;
+    };
+    v.setVotes = (id, votes) => {
+      const e = v.msgs.get(key(id));
+      if (!e) return;
+      e.data.votes = votes;
+      v.rerender(e);
+    };
+    v.setData = (id, data) => {
+      const e = v.msgs.get(key(id));
+      if (!e) return;
+      e.data.data = data;
+      v.rerender(e);
+    };
 
     v.react = (id, emoji) => {
       if (!state.rulesOk) return showRules(true);
       o.backend.react(id, emoji, (err, res) => {
         if (err) showStatus("Couldn't react. Check your connection.", 3000);
         else if (!res.ok) showStatus(ERRORS[res.error] || "Couldn't react to that.", 3000);
+      });
+    };
+
+    v.vote = (id, choice) => {
+      if (!state.rulesOk) return showRules(true);
+      if (!o.backend.vote) return;
+      o.backend.vote(id, choice, (err, res) => {
+        if (err) showStatus("Couldn't vote. Check your connection.", 3000);
+        else if (!res.ok) showStatus(ERRORS[res.error] || "Couldn't do that.", 3000);
+      });
+    };
+    v.closePoll = (id) => {
+      if (!o.backend.closePoll) return;
+      o.backend.closePoll(id, (err, res) => {
+        if (err || !res.ok) showStatus(res && ERRORS[res.error] ? ERRORS[res.error] : "Couldn't close the poll.", 3000);
+      });
+    };
+    v.post = (payload, cb) => {
+      if (!state.rulesOk) { showRules(true); return cb && cb(false); }
+      o.backend.post(payload, (err, res) => {
+        if (err) showStatus("Couldn't send. Check your connection.", 3000);
+        else if (!res.ok) {
+          showStatus(ERRORS[res.error] || "Couldn't send that.", 3000);
+          if (o.onSendError) o.onSendError(res.error);
+        }
+        if (cb) cb(!err && res.ok, res);
       });
     };
 
@@ -543,6 +640,7 @@
       v.updateSendState();
       const payload = { body };
       if (v.replyTo != null) payload.reply_to = v.replyTo;
+      if (v.fuse) payload.fuse = v.fuse;   // the server clamps it and sets expires_at
       o.backend.send(payload, (err, res) => {
         v.sending = false;
         if (err) {
@@ -555,13 +653,279 @@
         } else {
           if (o.input.value === body) { o.input.value = ""; autosize(); }
           v.cancelReply();
+          v.setFuse(null);
           v.lastTypingSent = 0;
         }
         v.updateSendState();
       });
     });
 
+    // short fuse: armed from the "+" menu, shown as a chip above the composer
+    v.fuse = null;
+    const fuseChip = el("div", "fuse-chip");
+    fuseChip.hidden = true;
+    const fuseText = el("span", "fuse-chip-text");
+    const fuseCancel = el("button", "round-btn small", "");
+    fuseCancel.type = "button";
+    fuseCancel.setAttribute("aria-label", "Cancel short fuse");
+    fuseCancel.appendChild(closeIcon());
+    fuseChip.append(fuseIcon(), fuseText, fuseCancel);
+    o.composer.parentElement.insertBefore(fuseChip, o.composer);
+    fuseCancel.addEventListener("click", () => v.setFuse(null));
+    v.setFuse = (seconds) => {
+      v.fuse = seconds || null;
+      v.keepBottom(() => {
+        fuseChip.hidden = !v.fuse;
+        fuseText.textContent = v.fuse ? "Short fuse: this message burns out in " + fuseName(v.fuse) : "";
+      });
+      o.input.placeholder = v.fuse ? "Short-fuse message" : "Message";
+    };
+
     return v;
+  }
+
+  // ---------- rich message renderers ----------
+  function svgPath(d, size, fill) {
+    // static path data only; never user text
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size || 16)); svg.setAttribute("height", String(size || 16));
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    if (fill) { p.setAttribute("fill", "currentColor"); }
+    else {
+      p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "2");
+      p.setAttribute("stroke-linecap", "round"); p.setAttribute("stroke-linejoin", "round");
+    }
+    svg.appendChild(p);
+    return svg;
+  }
+  const fuseIcon = () => svgPath("M12 22a6 6 0 006-6c0-3.5-2.5-5-3.5-8-1 1.5-2 2.5-3.5 3 .5-3-1-6-3-8 0 4-4 6.5-4 11a6 6 0 006 6z", 14, true);
+  const closeIcon = () => svgPath("M6 6l12 12M18 6L6 18", 16);
+  function fuseName(s) { return s >= HOUR / 1000 ? (s / 3600) + (s === 3600 ? " hour" : " hours") : Math.round(s / 60) + " min"; }
+  function fuseLeft(ms) {
+    const s = Math.max(0, Math.ceil(ms / 1000));
+    if (s >= 3600) return Math.floor(s / 3600) + "h " + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + "m";
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+  function updateFuse(e, t) {
+    const left = e.fuse.querySelector(".fuse-left");
+    if (!left) return;
+    const text = fuseLeft(e.data.expires_at - t);
+    if (left.textContent !== text) left.textContent = text;
+    e.fuse.setAttribute("aria-label", "Short fuse, burns out in " + text);
+  }
+  let fuseTimer = null;
+  function startFuseTimer() {
+    if (fuseTimer) return;
+    fuseTimer = setInterval(() => {
+      const t = now();
+      let any = false;
+      for (const v of views) any = v.fuseTick(t) || any;
+      if (!any) { clearInterval(fuseTimer); fuseTimer = null; }
+    }, 1000);
+  }
+
+  function fmtBytes(n) {
+    if (window.Tailgate && window.Tailgate.fmtSize) return window.Tailgate.fmtSize(n);
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+  function votersOf(m, choice) { return ((m.votes || {})[choice] || []).slice(); }
+  function whoText(uids) {
+    return uids.map((u) => (state.me && u === state.me.uid ? "You" : nameOf(u))).join(", ");
+  }
+
+  const RICH = {
+    photo(e) {
+      const d = e.data.data;
+      const b = el("button", "photo-btn");
+      b.type = "button";
+      b.setAttribute("aria-label", "Photo from " + e.data.name + ". Open full screen.");
+      const img = document.createElement("img");
+      img.alt = "";
+      img.decoding = "async";
+      img.loading = "lazy";
+      img.draggable = false;
+      if (d.w && d.h) { img.width = d.w; img.height = d.h; b.style.setProperty("--ar", d.w + " / " + d.h); }
+      img.src = "/a/" + encodeURIComponent(d.att);
+      b.appendChild(img);
+      b.addEventListener("click", () => openLightbox(img.src, "Photo from " + e.data.name));
+      return [b];
+    },
+    video(e) {
+      const d = e.data.data;
+      const vid = document.createElement("video");
+      vid.className = "chat-video";
+      vid.controls = true;
+      vid.preload = "metadata";
+      vid.playsInline = true;
+      vid.setAttribute("playsinline", "");
+      vid.setAttribute("aria-label", "Video from " + e.data.name);
+      vid.src = "/a/" + encodeURIComponent(d.att);
+      return [vid];
+    },
+    file(e) {
+      const d = e.data.data;
+      const a = el("a", "file-card");
+      a.href = "/a/" + encodeURIComponent(d.att);
+      a.setAttribute("download", "");
+      const m = /\.([A-Za-z0-9]{1,5})$/.exec(d.name || "");
+      const ext = el("span", "file-card-ext", m ? m[1].toUpperCase() : "FILE");
+      const info = el("span", "file-card-info");
+      info.append(el("span", "file-card-name", d.name), el("span", "file-card-size", fmtBytes(d.size) + " \u00B7 Download"));
+      a.setAttribute("aria-label", "Download " + d.name + ", " + fmtBytes(d.size));
+      a.append(ext, info, svgPath("M12 4v11M7 10l5 5 5-5M5 20h14", 20));
+      return [a];
+    },
+    poll(e, v) {
+      const m = e.data, d = m.data;
+      const out = [];
+      const head = el("div", "card-kicker");
+      head.append(svgPath("M5 20V10M12 20V4M19 20v-7", 14), el("span", "", d.multi ? "Poll \u00B7 pick any" : "Poll"));
+      out.push(head, el("p", "card-title", d.question));
+      const total = new Set();
+      for (const uids of Object.values(m.votes || {})) for (const u of uids) total.add(u);
+      const max = Math.max(1, ...d.options.map((_, i) => votersOf(m, String(i)).length));
+      const list = el("div", "poll-options");
+      list.setAttribute("role", "group");
+      list.setAttribute("aria-label", d.question);
+      d.options.forEach((label, i) => {
+        const uids = votersOf(m, String(i));
+        const mine = !!state.me && uids.includes(state.me.uid);
+        const b = el("button", "poll-opt" + (mine ? " mine" : ""));
+        b.type = "button";
+        b.disabled = !!d.closed;
+        b.setAttribute("aria-pressed", mine ? "true" : "false");
+        const bar = el("span", "poll-bar");
+        bar.style.setProperty("--pct", ((uids.length / max) * 100).toFixed(1) + "%");
+        const top = el("span", "poll-top");
+        top.append(el("span", "poll-label", label), el("span", "poll-count", String(uids.length)));
+        b.append(bar, top);
+        if (uids.length) b.appendChild(el("span", "poll-who", whoText(uids)));
+        b.setAttribute("aria-label", label + ", " + uids.length + (uids.length === 1 ? " vote" : " votes")
+          + (uids.length ? ": " + whoText(uids) : "") + (mine ? ". Your choice." : ""));
+        b.addEventListener("click", () => v.vote(m.id, i));
+        list.appendChild(b);
+      });
+      out.push(list);
+      const foot = el("div", "card-foot");
+      foot.appendChild(el("span", "", total.size + (total.size === 1 ? " person voted" : " people voted")
+        + (d.closed ? " \u00B7 Closed" : "")));
+      if (!d.closed && state.me && m.author === state.me.uid) {
+        const close = el("button", "link-btn", "Close poll");
+        close.type = "button";
+        close.addEventListener("click", () => v.closePoll(m.id));
+        foot.appendChild(close);
+      }
+      out.push(foot);
+      return out;
+    },
+    plan(e, v) {
+      const m = e.data, d = m.data;
+      const out = [];
+      const head = el("div", "card-kicker");
+      head.append(svgPath("M4 6h16v14H4zM4 10h16M8 3v4M16 3v4", 14), el("span", "", "Plan"));
+      out.push(head, el("p", "card-title", d.title));
+      if (d.when) {
+        const dt = new Date(d.when);   // "YYYY-MM-DDTHH:MM", local to whoever reads it
+        const txt = isNaN(dt) ? d.when : dt.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+        const row = el("p", "card-line");
+        row.append(svgPath("M12 7v5l3 2M12 21a9 9 0 100-18 9 9 0 000 18z", 14), el("span", "", txt));
+        out.push(row);
+      }
+      if (d.place) {
+        const row = el("p", "card-line");
+        row.append(svgPath("M12 21s-7-6.2-7-11.5a7 7 0 0114 0C19 14.8 12 21 12 21zM12 12a2.5 2.5 0 100-5 2.5 2.5 0 000 5z", 14), el("span", "", d.place));
+        out.push(row);
+      }
+      const btns = el("div", "plan-btns");
+      btns.setAttribute("role", "group");
+      btns.setAttribute("aria-label", "Are you in?");
+      const labels = { in: "In", maybe: "Maybe", out: "Out" };
+      const names = [];
+      for (const c of ["in", "maybe", "out"]) {
+        const uids = votersOf(m, c);
+        const mine = !!state.me && uids.includes(state.me.uid);
+        const b = el("button", "plan-btn " + c + (mine ? " mine" : ""));
+        b.type = "button";
+        b.setAttribute("aria-pressed", mine ? "true" : "false");
+        b.append(el("span", "", labels[c]), el("span", "plan-n", String(uids.length)));
+        b.setAttribute("aria-label", labels[c] + ", " + uids.length + (mine ? ". Your answer." : ""));
+        b.addEventListener("click", () => v.vote(m.id, c));
+        btns.appendChild(b);
+        if (uids.length) names.push(labels[c] + ": " + whoText(uids));
+      }
+      out.push(btns);
+      if (names.length) {
+        const who = el("div", "plan-who");
+        for (const n of names) who.appendChild(el("p", "", n));
+        out.push(who);
+      }
+      return out;
+    },
+    dice(e) {
+      const d = e.data.data;
+      const box = el("div", "dice-box");
+      const faces = el("div", "dice-faces");
+      faces.setAttribute("aria-hidden", "true");
+      const D6 = ["\u2680", "\u2681", "\u2682", "\u2683", "\u2684", "\u2685"];
+      for (const r of d.result) {
+        let face;
+        if (d.dice === "coin") face = el("span", "die coin", r === "heads" ? "H" : "T");
+        else if (d.dice === "d20") face = el("span", "die d20", String(r));
+        else face = el("span", "die d6", D6[r - 1] || String(r));
+        faces.appendChild(face);
+      }
+      const label = el("p", "dice-label", e.data.body);   // the server's own summary, e.g. "Rolled 2 dice: 3 + 5 = 8"
+      box.append(faces, label);
+      return [box];
+    },
+  };
+
+  // a quick roll when a new dice message arrives (CSS skips it for reduced motion)
+  function rollIn(entry) {
+    const faces = entry.rich.querySelector(".dice-faces");
+    if (!faces) return;
+    faces.classList.add("rolling");
+    setTimeout(() => faces.classList.remove("rolling"), 700);
+  }
+
+  // ---------- photo lightbox ----------
+  const lightbox = $("lightbox");
+  const lightboxImg = $("lightbox-img");
+  let lightboxReturn = null;
+  function openLightbox(src, label) {
+    lightboxReturn = document.activeElement;
+    lightboxImg.src = src;
+    lightboxImg.alt = label;
+    lightbox.hidden = false;
+    $("lightbox-close").focus({ preventScroll: true });
+  }
+  function closeLightbox() {
+    if (lightbox.hidden) return false;
+    lightbox.hidden = true;
+    lightboxImg.removeAttribute("src");
+    if (lightboxReturn && lightboxReturn.focus) lightboxReturn.focus({ preventScroll: true });
+    return true;
+  }
+  $("lightbox-close").addEventListener("click", closeLightbox);
+  lightbox.addEventListener("click", (ev) => { if (ev.target === lightbox) closeLightbox(); });
+
+  // ---------- sheets: focus the heading, never a text field ----------
+  // Opening a sheet must not pop the iPhone keyboard. showModal() would focus
+  // the first focusable element (often an input), so the heading (tabindex
+  // -1) gets focus instead.
+  function openSheet(dialog) {
+    dialog.showModal();
+    const h = dialog.querySelector("h2, h1");
+    if (h) {
+      h.tabIndex = -1;
+      h.focus({ preventScroll: true });
+    } else if (document.activeElement && isField(document.activeElement)) {
+      document.activeElement.blur();
+    }
   }
 
   // ---------- touch: long-press for menu, swipe right to reply ----------
@@ -714,9 +1078,7 @@
     // me last in the pill, so the stack shows friends first
     const meFirst = (a, b) => (state.me && a.uid === state.me.uid) - (state.me && b.uid === state.me.uid);
     const stack = people.slice().sort(meFirst);
-    const shown = stack.slice(0, stack.length > 3 ? 2 : 3).map((x) => avatarFor(x.uid, x.name));
-    if (stack.length > 3) shown.push(el("span", "avatar more", "+" + (stack.length - 2)));
-    els.onlineAvatars.replaceChildren(...shown);
+    els.onlineAvatars.replaceChildren(...stack.slice(0, 3).map((x) => avatarFor(x.uid, x.name)));
     els.onlineList.replaceChildren(...people.map((person) => {
       const li = el("li");
       const isMe = state.me && person.uid === state.me.uid;
@@ -741,7 +1103,7 @@
       return li;
     }));
   }
-  els.onlineBtn.addEventListener("click", () => { closeMenu(); els.onlineSheet.showModal(); });
+  els.onlineBtn.addEventListener("click", () => { closeMenu(); openSheet(els.onlineSheet); });
   els.onlineClose.addEventListener("click", () => els.onlineSheet.close());
   // tap outside the sheet (on the backdrop) closes it
   els.onlineSheet.addEventListener("click", (ev) => { if (ev.target === els.onlineSheet) els.onlineSheet.close(); });
@@ -794,7 +1156,12 @@
       seen: (id) => socket.emit("seen", { id }),
       typing: () => socket.emit("typing"),
       report: null,
+      post: (payload, cb) => socket.timeout(8000).emit("post", payload, cb),
+      vote: (id, choice, cb) => socket.timeout(6000).emit("vote", { id, choice }, cb),
+      closePoll: (id, cb) => socket.timeout(6000).emit("poll_close", { id }, cb),
+      attachHeaders: () => ({}),   // group chat: no X-Conv
     },
+    plusBtn: $("attach-btn"), uploads: $("chat-uploads"),
   });
 
   // Small shared surface for dms.js / files.js / stories.js (loaded after this file).
@@ -802,6 +1169,7 @@
     socket, state, el, now, nameOf, showStatus, emberOf, applyEmber, initials, colorFor, avatarFor, ERRORS,
     rulesOk: () => state.rulesOk, showRules: () => showRules(true),
     createChatView, closeMenu, showPane: (id) => showPane(id), openDM: null,
+    openSheet, activeView: () => activeView(), closeLightbox, views,
   };
 
   socket.on("hello", (h) => {
@@ -831,8 +1199,10 @@
 
   socket.on("message", (m) => {
     group.clearTyper(m.author);
-    group.add(m, { forceScroll: state.me && m.author === state.me.uid });
+    group.add(m, { forceScroll: state.me && m.author === state.me.uid, live: true });
   });
+  socket.on("votes", (p) => group.setVotes(p.id, p.votes));
+  socket.on("message_data", (p) => group.setData(p.id, p.data));
   socket.on("messages_removed", (p) => group.remove(p.ids, true));
   socket.on("reactions", (p) => group.setReactions(p.id, p.reactions));
   socket.on("typing", (t) => group.setTyper(t.uid, t.name));
@@ -878,6 +1248,7 @@
     if (ev.key !== "Escape") return;
     const v = activeView();
     if (state.menuFor) closeMenu();
+    else if (closeLightbox()) { /* closed the photo */ }
     else if (!els.welcome.hidden && els.rulesAgree.hidden) hideRules();
     else if (v && v.replyTo != null) v.cancelReply();
     else document.dispatchEvent(new CustomEvent("tailgate:escape"));
@@ -900,20 +1271,13 @@
   for (const tab of document.querySelectorAll(".tab")) {
     tab.addEventListener("click", () => showPane(tab.dataset.pane));
   }
-  // Composer "+": share a file with everyone (the Files tab handles the upload).
-  els.attach.addEventListener("click", () => {
-    if (!state.rulesOk) return showRules(true);
-    showPane("pane-files");
-    const up = $("files-upload-btn");
-    if (up) up.click();
-  });
 
   // ---------- menu sheet (nickname, rules, blocked people) ----------
   els.settingsBtn.addEventListener("click", () => {
     els.nickname.value = state.me ? state.me.nickname : "";
     els.settingsError.hidden = true;
     document.dispatchEvent(new CustomEvent("tailgate:settings"));
-    els.settings.showModal();
+    openSheet(els.settings);
   });
   els.settingsCancel.addEventListener("click", () => els.settings.close());
   els.settingsForm.addEventListener("submit", (ev) => {
