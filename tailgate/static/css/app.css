@@ -936,3 +936,41 @@ body.doodling { overflow: hidden; }
   .plus-menu, .poll-bar, .composer .round-btn.plus svg, .brush-dot { transition: none; }
   .rec-dot { animation: none; }
 }
+
+/* ---------- groups (Chats tab) ---------- */
+
+#scroller { padding-top: calc(var(--header-h) + 72px); }
+.list-caps { margin: 14px 4px 0; font-size: 13px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: var(--text-2); }
+.sheet .field-label { margin: 16px 0 2px; font-weight: 600; }
+.g-avatar, .g-badge-emoji { background: rgba(255, 255, 255, 0.12); font-size: 1.15rem; }
+.dm-head .g-avatar.avatar.big { font-size: 1.05rem; }
+.dm-row .g-avatar.avatar.big { font-size: 1.4rem; }
+.g-avatar.no-emoji { font-size: .9rem; }
+.dm-row-muted { font-size: .74rem; color: var(--text-2); white-space: nowrap; }
+.dm-sub.g-members-sub { color: var(--text-2); }
+
+/* invite card: who invited you, and Accept / Decline */
+.g-invite { margin-top: 8px; padding: 12px 14px; border-radius: 20px; background: var(--surface); display: flex; flex-direction: column; gap: 10px; }
+.g-invite-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.g-invite-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.g-invite-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-invite-sub { font-size: .84rem; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-invite-actions { display: flex; gap: 8px; }
+.g-invite-actions .btn { flex: 1 1 0; }
+
+/* pick people (new group, invite) */
+.pick-list .contact { cursor: pointer; }
+.pick-list .contact input { flex: 0 0 auto; width: 24px; height: 24px; min-height: 0; padding: 0; margin: 0; accent-color: var(--mine); }
+.emoji-input { max-width: 120px; font-size: 22px !important; text-align: center; }
+
+/* group info sheet */
+.g-owner-edit { margin-bottom: 8px; }
+.g-owner-edit .btn { margin-top: 10px; }
+.g-members .person { cursor: default; }
+.g-members .person-owner { font-size: .78rem; color: var(--text-2-float); }
+.g-info-actions { flex-wrap: wrap; }
+.g-info-actions .ghost:first-child { margin-right: 0; }
+
+/* system lines: "Sam joined", "Jordan was removed" */
+.msg.system-line { align-items: center; margin: 10px 0; }
+.system-text { max-width: 80%; text-align: center; font-size: .8rem; color: var(--text-2); }

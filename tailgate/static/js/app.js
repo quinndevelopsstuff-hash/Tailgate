@@ -45,7 +45,6 @@
     maxLength: 2000,
     reactionSet: [],
     users: new Map(),     // opaque user id -> display name (logins never reach the browser)
-    seen: new Map(),      // group chat: user id -> last seen message id
     menuFor: null,        // entry the action menu is open for (entry.view is its chat view)
     rulesOk: true,
     rulesVersion: 0,
@@ -178,11 +177,11 @@
 
   // =====================================================================
   // A chat view: message list + composer + replies + typing + seen.
-  // The group chat and the open DM conversation are two instances. Each
+  // The open group and the open DM conversation are two instances. Each
   // has its own DOM and state; how messages are sent and receipts shown
   // is passed in, so the same bubbles and menus serve both.
   //   o.backend: { send(payload, cb), react(id, emoji, cb), seen(id), typing(), report(entry) }
-  //   o.seenMode: "group" (avatars) or "dm" (just "Seen")
+  //   o.seenMode: "group" (names, from v.seenBy {uid: msg id}) or "dm" (just "Seen", from v.seenUpto)
   // =====================================================================
   const views = [];
 
@@ -190,7 +189,7 @@
     const v = {
       o, msgs: new Map(),   // String(id) -> entry
       typers: new Map(), replyTo: null, lastSeenSent: null, lastTypingSent: 0,
-      sending: false, seenUpto: null, canSend: true,
+      sending: false, seenUpto: null, seenBy: new Map(), canSend: true,
     };
     views.push(v);
     const key = (id) => String(id);
@@ -200,7 +199,24 @@
     v.scrollToBottom = () => { o.scroller.scrollTop = o.scroller.scrollHeight; };
     v.keepBottom = (fn) => { const stick = v.nearBottom(); fn(); if (stick) v.scrollToBottom(); };
 
+    // "Sam joined", "Jordan was removed": a centered line, no bubble, no
+    // reactions, replies or menu. Text from the server, via textContent.
+    function buildSystem(m) {
+      const li = el("li", "msg system-line");
+      li.dataset.id = key(m.id);
+      li.dataset.kind = "system";
+      const text = el("span", "system-text", m.body);
+      li.appendChild(text);
+      // detached stand-ins so code that walks every entry still works
+      const entry = { view: v, data: m, li, author: el("div"), quote: el("button"), row: el("div"),
+        bubble: el("div"), reactions: el("div"), text, rich: el("div"), fuse: el("span"), system: true };
+      entry.reactions.appendChild(el("span"));
+      updateHeat(entry, now());
+      return entry;
+    }
+
     function buildMessage(m) {
+      if (m.kind === "system") return buildSystem(m);
       const li = el("li", "msg");
       li.dataset.id = key(m.id);
       if (state.me && m.author === state.me.uid) li.classList.add("mine");
@@ -246,6 +262,7 @@
     // data object; user-written parts (questions, options, titles, places,
     // file names) only ever go through textContent.
     function renderRich(e) {
+      if (e.system) return;
       const m = e.data, d = m.data || {};
       const kind = m.kind || "text";
       e.li.dataset.kind = kind;
@@ -313,11 +330,12 @@
       for (const d of [...o.messages.querySelectorAll(":scope > .time-divider")]) d.remove();
       const list = [];
       for (const li of o.messages.children) { const e = v.msgs.get(li.dataset.id); if (e) list.push(e); }
+      const who = (e) => (e.system ? "" : e.data.author);   // a system line breaks a run
       for (let i = 0; i < list.length; i++) {
         const e = list[i], prev = list[i - 1], next = list[i + 1];
         const divider = !prev || e.data.created_at - prev.data.created_at >= DIVIDER_GAP;
-        const start = divider || prev.data.author !== e.data.author || e.data.created_at - prev.data.created_at > GROUP_GAP;
-        const end = !next || next.data.author !== e.data.author || next.data.created_at - e.data.created_at > GROUP_GAP
+        const start = divider || who(prev) !== who(e) || e.data.created_at - prev.data.created_at > GROUP_GAP;
+        const end = !next || who(next) !== who(e) || next.data.created_at - e.data.created_at > GROUP_GAP
           || next.data.created_at - e.data.created_at >= DIVIDER_GAP;
         if (divider) {
           const d = el("li", "time-divider", dividerText(e.data.created_at));
@@ -572,20 +590,19 @@
     v.renderSeen = () => {
       const last = v.lastEntry();
       const row = o.seenRow;
-      if (!last || !state.me || last.data.author !== state.me.uid) { row.hidden = true; return; }
+      if (!last || !state.me || last.system || last.data.author !== state.me.uid) { row.hidden = true; return; }
+      const ids = [...o.messages.children].map((li) => li.dataset.id);
+      const at = ids.indexOf(key(last.data.id));
       if (o.seenMode === "dm") {
         // "Seen" under my last message once the other person has read it
         let show = false;
-        if (last.data.author === state.me.uid && v.seenUpto != null) {
-          const ids = [...o.messages.children].map((li) => li.dataset.id);
-          show = ids.indexOf(key(v.seenUpto)) >= ids.indexOf(key(last.data.id));
-        }
+        if (v.seenUpto != null) show = ids.indexOf(key(v.seenUpto)) >= at;
         row.hidden = !show;
         return;
       }
       const viewers = [];
-      for (const [uid, id] of state.seen) {
-        if (id >= last.data.id && uid !== state.me.uid) viewers.push(uid);
+      for (const [uid, id] of v.seenBy) {
+        if (uid !== state.me.uid && ids.indexOf(key(id)) >= at) viewers.push(uid);
       }
       if (!viewers.length) { row.hidden = true; return; }
       viewers.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
@@ -604,12 +621,8 @@
       if (!socket.connected || document.hidden || !state.rulesOk || !o.visible()) return;
       const last = v.lastEntry();
       if (!last || !onScreen(last)) return;
-      if (o.seenMode === "dm") {
-        if (last.data.author === state.me.uid || v.lastSeenSent === key(last.data.id)) return;
-      } else if (last.data.id <= (v.lastSeenSent || 0)) {
-        return;
-      }
-      v.lastSeenSent = o.seenMode === "dm" ? key(last.data.id) : last.data.id;
+      if (last.data.author === state.me.uid || v.lastSeenSent === key(last.data.id)) return;
+      v.lastSeenSent = key(last.data.id);
       o.backend.seen(last.data.id);
     };
     let seenScrollQueued = false;
@@ -1274,28 +1287,6 @@
   // ---------- socket ----------
   const socket = io({ reconnectionDelayMax: 10000 });
 
-  // ---------- the group chat ----------
-  const group = createChatView({
-    messages: $("messages"), scroller: $("scroller"), seenRow: $("seen-row"), typing: $("typing"),
-    replyBar: $("reply-bar"), replyName: $("reply-name"), replySnippet: $("reply-snippet"), replyCancel: $("reply-cancel"),
-    input: $("input"), send: $("send"), composer: $("composer"),
-    seenMode: "group",
-    visible: () => !$("pane-chat").hidden && els.welcome.hidden,
-    backend: {
-      send: (payload, cb) => socket.timeout(8000).emit("send", payload, cb),
-      react: (id, emoji, cb) => socket.timeout(6000).emit("react", { id, emoji }, cb),
-      seen: (id) => socket.emit("seen", { id }),
-      typing: () => socket.emit("typing"),
-      report: null,
-      post: (payload, cb) => socket.timeout(8000).emit("post", payload, cb),
-      vote: (id, choice, cb) => socket.timeout(6000).emit("vote", { id, choice }, cb),
-      closePoll: (id, cb) => socket.timeout(6000).emit("poll_close", { id }, cb),
-      viewOnce: (id, cb) => socket.timeout(6000).emit("viewonce_open", { id }, cb),
-      attachHeaders: () => ({}),   // group chat: no X-Conv
-    },
-    plusBtn: $("attach-btn"), uploads: $("chat-uploads"),
-  });
-
   // Small shared surface for dms.js / files.js / stories.js (loaded after this file).
   window.Tailgate = {
     socket, state, el, now, nameOf, showStatus, emberOf, applyEmber, initials, colorFor, avatarFor, ERRORS,
@@ -1314,36 +1305,17 @@
     state.rulesVersion = h.rules_version;
     state.blocked = false;
     state.users = new Map(Object.entries(h.users));
-    state.seen = new Map(Object.entries(h.seen));
-    group.lastSeenSent = h.seen[h.me.uid] || 0;
     for (const v of views) v.o.input.maxLength = h.max_length;
     els.nickname.maxLength = h.max_nickname;
     buildEmojiMenu();
-    group.replaceAll(h.messages);
     renderPresence(h.presence);
     startTicking();
     hideStatus();
     if (!state.rulesOk) showRules(true);
     else if (!els.rulesAgree.hidden && !els.welcome.hidden) hideRules();
     for (const v of views) v.updateSendState();
-    group.maybeMarkSeen();
   });
 
-  socket.on("message", (m) => {
-    group.clearTyper(m.author);
-    group.add(m, { forceScroll: state.me && m.author === state.me.uid, live: true });
-  });
-  socket.on("votes", (p) => group.setVotes(p.id, p.votes));
-  socket.on("message_data", (p) => group.setData(p.id, p.data));
-  socket.on("viewonce_opened", (p) => group.setOpened(p.id, p.opened));
-  socket.on("messages_removed", (p) => group.remove(p.ids, true));
-  socket.on("reactions", (p) => group.setReactions(p.id, p.reactions));
-  socket.on("typing", (t) => group.setTyper(t.uid, t.name));
-  socket.on("seen", (s) => {
-    if ((state.seen.get(s.uid) || 0) >= s.message_id) return;
-    state.seen.set(s.uid, s.message_id);
-    group.renderSeen();
-  });
   socket.on("presence", renderPresence);
   socket.on("user_updated", (u) => {
     state.users.set(u.uid, u.name);
@@ -1398,7 +1370,6 @@
       $(t.dataset.pane).hidden = !active;
     }
     closeMenu();
-    if (paneId === "pane-chat") { group.scrollToBottom(); group.maybeMarkSeen(); }
     document.dispatchEvent(new CustomEvent("tailgate:tab", { detail: { pane: paneId } }));
   }
   for (const tab of document.querySelectorAll(".tab")) {

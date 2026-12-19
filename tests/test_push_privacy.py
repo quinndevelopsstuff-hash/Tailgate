@@ -28,6 +28,7 @@ RECIPIENT = "recipient.person@example.com"
 TEXT_DM = "zebra-marmalade-DM-90417"
 TEXT_CHAT = "quartz-pelican-CHAT-55120"
 NICKNAME = "Captain Wobblesworth"
+GROUP_NAME = "Narwhal Supper Club"
 FILENAME = "secret-plans-77342.png"
 ENDPOINT = "https://web.push.apple.com/QH-test-endpoint-not-real"
 
@@ -67,6 +68,15 @@ class PushPrivacyTest(unittest.TestCase):
         self.assertTrue(c.emit("agree_rules", {"version": self.cfg.rules_version}, callback=True)["ok"])
         return c
 
+    def group_with(self, sender, recipient):
+        """The sender's group; the recipient accepts the invite. Returns the group id."""
+        uid = next(u["uid"] for u in sender.emit("dm_contacts", callback=True)["users"] if u["name"] == "recipient.person")
+        r = sender.emit("g_create", {"name": GROUP_NAME, "emoji": "🦭", "uids": [uid]}, callback=True)
+        self.assertTrue(r["ok"], r)
+        inv = recipient.emit("g_list", callback=True)["invites"][0]["id"]
+        self.assertTrue(recipient.emit("g_invite_accept", {"invite": inv}, callback=True)["ok"])
+        return r["group"]["id"]
+
     def wait_for(self, n, timeout=5.0):
         end = time.time() + timeout
         while len(self.captured) < n and time.time() < end:
@@ -89,7 +99,8 @@ class PushPrivacyTest(unittest.TestCase):
         self.assertTrue(conv["ok"])
         conv_id = conv["conversation"]["id"]
         self.assertTrue(sender.emit("dm_send", {"conv": conv_id, "body": TEXT_DM}, callback=True)["ok"])
-        self.assertTrue(sender.emit("send", {"body": TEXT_CHAT}, callback=True)["ok"])
+        gid = self.group_with(sender, recipient)   # the invite itself pushes too
+        self.assertTrue(sender.emit("g_send", {"group": gid, "body": TEXT_CHAT}, callback=True)["ok"])
 
         http = self.app.test_client()
         hdrs = {"Tailscale-User-Login": SENDER, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": FILENAME}
@@ -98,12 +109,12 @@ class PushPrivacyTest(unittest.TestCase):
         resp = http.post("/api/stories", data=tiny_png(), headers={**hdrs, "Content-Type": "image/png"})
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
 
-        self.wait_for(3)
+        self.wait_for(4)
         kinds = sorted(k for _, _, k in self.captured)
-        self.assertEqual(kinds, ["chat", "dm", "story"])
+        self.assertEqual(kinds, ["chat", "dm", "invite", "story"])
 
         forbidden = [TEXT_DM, TEXT_CHAT, NICKNAME, FILENAME, "secret-plans", SENDER, RECIPIENT,
-                     "sender.person", "recipient.person", "example.com", conv_id, target,
+                     "sender.person", "recipient.person", "example.com", conv_id, target, gid, GROUP_NAME, "Narwhal", "🦭",
                      ENDPOINT, "Sam", "Wobble"]
         allowed_keys = {"title", "body", "tag", "url", "expires_at"}
         for endpoint, payload, kind in self.captured:
@@ -123,21 +134,29 @@ class PushPrivacyTest(unittest.TestCase):
         recipient = self.client(RECIPIENT)
         recipient.emit("push_subscribe", {"endpoint": ENDPOINT, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
         recipient.emit("push_prefs", {"chat": True}, callback=True)
+        gid = self.group_with(sender, recipient)   # visible while accepting: no invite push
+        send = lambda body: sender.emit("g_send", {"group": gid, "body": body}, callback=True)
         # recipient has the app open and visible: no push
-        sender.emit("send", {"body": "hello"}, callback=True)
+        send("hello")
         time.sleep(0.4)
         self.assertEqual(self.captured, [])
         # in the background, but they blocked the sender: still no push
         recipient.emit("visibility", {"visible": False})
         sender_uid = next(u["uid"] for u in recipient.emit("dm_contacts", callback=True)["users"] if u["name"] == "sender.person")
         self.assertTrue(recipient.emit("dm_block", {"uid": sender_uid}, callback=True)["ok"])
-        sender.emit("send", {"body": "hello again"}, callback=True)
+        send("hello again")
         time.sleep(0.4)
         self.assertEqual(self.captured, [])
-        # unblocked: one push; a burst right after collapses into it
+        # unblocked but the group is muted: nothing
         self.assertTrue(recipient.emit("dm_unblock", {"uid": sender_uid}, callback=True)["ok"])
+        self.assertTrue(recipient.emit("g_mute", {"group": gid, "muted": True}, callback=True)["ok"])
+        send("muted")
+        time.sleep(0.4)
+        self.assertEqual(self.captured, [])
+        self.assertTrue(recipient.emit("g_mute", {"group": gid, "muted": False}, callback=True)["ok"])
+        # unmuted: one push; a burst right after collapses into it
         for i in range(3):
-            sender.emit("send", {"body": f"burst {i}"}, callback=True)
+            send(f"burst {i}")
         self.wait_for(1)
         time.sleep(0.4)
         self.assertEqual([k for _, _, k in self.captured], ["chat"])

@@ -65,31 +65,60 @@
 
   <main class="panes">
     <div id="status" class="status" role="status" hidden></div>
-    <section id="pane-chat" class="pane pane-chat" aria-label="Chat">
-      <div id="scroller" class="scroller">
-        <ol id="messages" class="messages" aria-live="polite"></ol>
-        <div id="seen-row" class="seen-row" hidden></div>
-        <div id="typing" class="typing" role="status" aria-live="polite"></div>
-        <div class="dock">
-          <div id="reply-bar" class="reply-bar" hidden>
-            <div class="reply-bar-text">
-              <span class="reply-bar-label">Replying to <span id="reply-name"></span></span>
-              <span id="reply-snippet" class="reply-bar-snippet"></span>
+    <section id="pane-chat" class="pane pane-dms pane-groups" aria-label="Chats">
+      <div id="g-home" class="dm-home">
+        <div class="dm-home-head">
+          <h2 class="sr-only">Chats</h2>
+          <button id="g-new-btn" class="btn primary" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+            <span>New group</span>
+          </button>
+        </div>
+        <div id="g-invites-section" class="g-invites-section" hidden>
+          <h3 class="list-caps">Invites</h3>
+          <ul id="g-invites" class="dm-list g-invites"></ul>
+        </div>
+        <h3 id="g-groups-caps" class="list-caps" hidden>Groups</h3>
+        <ul id="g-list" class="dm-list"></ul>
+        <p id="g-empty" class="empty-state">No groups yet. Tap <strong>New group</strong> and pick who to invite. Only people you invite can see a group.</p>
+      </div>
+      <div id="g-convo" class="dm-convo pane-chat" hidden>
+        <div class="dm-head">
+          <button id="g-back" class="round-btn" type="button" aria-label="Back to chats">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span id="g-avatar" class="avatar big g-avatar" aria-hidden="true"></span>
+          <span class="dm-who"><span id="g-name" class="dm-name"></span><span id="g-sub" class="dm-sub"></span></span>
+          <button id="g-more" class="round-btn" type="button" aria-label="Group info">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div id="scroller" class="scroller">
+          <p class="intro">Only members can see this group. Messages burn out after 24 hours.</p>
+          <ol id="messages" class="messages" aria-live="polite"></ol>
+          <div id="seen-row" class="seen-row" hidden></div>
+          <div id="typing" class="typing" role="status" aria-live="polite"></div>
+          <div class="dock">
+            <div id="reply-bar" class="reply-bar" hidden>
+              <div class="reply-bar-text">
+                <span class="reply-bar-label">Replying to <span id="reply-name"></span></span>
+                <span id="reply-snippet" class="reply-bar-snippet"></span>
+              </div>
+              <button id="reply-cancel" class="round-btn" type="button" aria-label="Cancel reply">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              </button>
             </div>
-            <button id="reply-cancel" class="round-btn" type="button" aria-label="Cancel reply">
-              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-            </button>
+            <div id="chat-uploads" class="uploads chat-uploads"></div>
+            <form id="composer" class="composer" autocomplete="off">
+              <button id="attach-btn" class="round-btn plus" type="button" aria-label="More: photos, files, polls and more" aria-haspopup="menu" aria-expanded="false" aria-controls="plus-menu">
+                <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              </button>
+              <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+              <button id="send" class="send" type="submit" aria-label="Send" disabled>
+                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </form>
           </div>
-          <div id="chat-uploads" class="uploads chat-uploads"></div>
-          <form id="composer" class="composer" autocomplete="off">
-            <button id="attach-btn" class="round-btn plus" type="button" aria-label="More: photos, files, polls and more" aria-haspopup="menu" aria-expanded="false" aria-controls="plus-menu">
-              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-            </button>
-            <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
-            <button id="send" class="send" type="submit" aria-label="Send" disabled>
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
-          </form>
         </div>
       </div>
     </section>
@@ -174,9 +203,12 @@
   </main>
 
   <nav class="tabbar" aria-label="Sections">
-    <button class="tab active" data-pane="pane-chat" type="button" aria-current="page" aria-label="Chat">
-      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
-      <span class="tab-label">Chat</span>
+    <button class="tab active" data-pane="pane-chat" type="button" id="tab-chat" aria-current="page" aria-label="Chats">
+      <span class="tab-icon">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        <span id="g-badge" class="badge" hidden></span>
+      </span>
+      <span class="tab-label">Chats</span>
     </button>
     <button class="tab" data-pane="pane-dms" type="button" id="tab-dms" aria-label="DMs">
       <span class="tab-icon">
@@ -219,8 +251,8 @@
       <p class="muted small">Notifications never show what was said or who said it, just "New DM", "New message in the chat" or "New story".</p>
       <button type="button" class="btn primary wide" id="push-enable">Enable notifications</button>
       <div id="push-on" hidden>
-        <label class="toggle-row"><span>Direct messages to me</span><input type="checkbox" id="push-dm"></label>
-        <label class="toggle-row"><span>Group chat messages</span><input type="checkbox" id="push-chat"></label>
+        <label class="toggle-row"><span>Direct messages and group invites</span><input type="checkbox" id="push-dm"></label>
+        <label class="toggle-row"><span>Messages in my groups</span><input type="checkbox" id="push-chat"></label>
         <label class="toggle-row"><span>New stories</span><input type="checkbox" id="push-story"></label>
         <div class="push-actions">
           <button type="button" class="btn ghost" id="push-test">Send test notification</button>
@@ -392,6 +424,58 @@
   </div>
 </dialog>
 
+<dialog id="g-new" class="sheet" aria-labelledby="g-new-title">
+  <form id="g-new-form" method="dialog" novalidate>
+    <h2 id="g-new-title">New group</h2>
+    <label for="g-new-name">Name</label>
+    <input id="g-new-name" type="text" maxlength="40" autocomplete="off" placeholder="Friday crew">
+    <label for="g-new-emoji">Emoji <span class="muted">(optional)</span></label>
+    <input id="g-new-emoji" class="emoji-input" type="text" maxlength="16" autocomplete="off" placeholder="🎉">
+    <p class="field-label">Invite</p>
+    <ul id="g-new-people" class="contact-list pick-list"></ul>
+    <p id="g-new-people-empty" class="muted small" hidden>Nobody else is on the guest list yet. You can invite people later.</p>
+    <p id="g-new-error" class="error" role="alert" hidden></p>
+    <div class="sheet-actions">
+      <button type="button" class="btn ghost" id="g-new-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="g-new-create">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="g-info" class="sheet" aria-labelledby="g-info-title">
+  <h2 id="g-info-title">Group</h2>
+  <p id="g-info-sub" class="muted small"></p>
+  <div id="g-owner-edit" class="g-owner-edit" hidden>
+    <label for="g-edit-name">Name</label>
+    <input id="g-edit-name" type="text" maxlength="40" autocomplete="off">
+    <label for="g-edit-emoji">Emoji <span class="muted">(optional)</span></label>
+    <input id="g-edit-emoji" class="emoji-input" type="text" maxlength="16" autocomplete="off">
+    <button type="button" class="btn ghost" id="g-edit-save">Save name and emoji</button>
+  </div>
+  <label class="toggle-row"><span>Mute notifications</span><input type="checkbox" id="g-mute"></label>
+  <p class="field-label">Members</p>
+  <ul id="g-members" class="people-list g-members"></ul>
+  <p id="g-info-error" class="error" role="alert" hidden></p>
+  <div class="sheet-actions g-info-actions">
+    <button type="button" class="btn primary" id="g-invite-btn">Invite people</button>
+    <button type="button" class="btn danger" id="g-leave-btn">Leave group</button>
+    <button type="button" class="btn danger" id="g-delete-btn" hidden>Delete group</button>
+    <button type="button" class="btn ghost" id="g-info-close">Close</button>
+  </div>
+</dialog>
+
+<dialog id="g-invite" class="sheet" aria-labelledby="g-invite-title">
+  <h2 id="g-invite-title">Invite people</h2>
+  <p class="muted small">They'll see the group's name, who invited them and how many people are in it. Nothing else until they accept.</p>
+  <ul id="g-invite-people" class="contact-list pick-list"></ul>
+  <p id="g-invite-empty" class="muted small" hidden>Everyone you can invite is already in or invited.</p>
+  <p id="g-invite-error" class="error" role="alert" hidden></p>
+  <div class="sheet-actions">
+    <button type="button" class="btn ghost" id="g-invite-cancel">Cancel</button>
+    <button type="button" class="btn primary" id="g-invite-send" disabled>Invite</button>
+  </div>
+</dialog>
+
 <div id="welcome" class="welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title"{% if not needs_rules %} hidden{% endif %}>
   <div class="welcome-card">
     <div class="welcome-flame">{% include "_flame.html" %}</div>
@@ -440,5 +524,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }}"></script>
 {% endblock %}

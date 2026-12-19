@@ -29,6 +29,7 @@ ALICE = "alice@example.com"
 BOB = "bob@example.com"
 MALLORY = "mallory@example.com"
 ADMIN = "admin@example.com"
+CAROL = "carol@example.com"   # joins the group after the photo was sent
 SECRET = "kumquat-lighthouse-4471"
 HAVE_FF = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
@@ -61,7 +62,7 @@ def bomb_png() -> bytes:
 class PartBTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        (self.tmp / "allowlist.txt").write_text(f"{ALICE}\n{BOB}\n{MALLORY}\n")
+        (self.tmp / "allowlist.txt").write_text(f"{ALICE}\n{BOB}\n{MALLORY}\n{CAROL}\n")
         (self.tmp / "rules.md").write_text("# Rules\n1. Be nice.\n")
         cfg = Config()
         cfg.public_origins = [ORIGIN]
@@ -77,6 +78,30 @@ class PartBTest(unittest.TestCase):
         pushmod.LAST_INSTANCE.send_func = lambda sub, payload, kind: self.captured.append((payload, kind))
         self.http = self.app.test_client()
         self.chat_dir = cfg.upload_dir / "chat"
+        self.gid = self.make_group(BOB, MALLORY)
+
+    def uid_of(self, c, name):
+        return next(u["uid"] for u in c.emit("dm_contacts", callback=True)["users"] if u["name"] == name)
+
+    def make_group(self, *members):
+        """Alice's group; each of `members` has accepted. The admin is not a member."""
+        alice = self.client(ALICE)
+        r = alice.emit("g_create", {"name": "Crew", "uids": [self.uid_of(alice, m.split("@")[0]) for m in members]},
+                       callback=True)
+        self.assertTrue(r["ok"], r)
+        for m in members:
+            self.join(m)
+        alice.disconnect()
+        return r["group"]["id"]
+
+    def join(self, login):
+        c = self.client(login)
+        inv = c.emit("g_list", callback=True)["invites"][0]["id"]
+        self.assertTrue(c.emit("g_invite_accept", {"invite": inv}, callback=True)["ok"])
+        c.disconnect()
+
+    def g(self, c, event, data):
+        return c.emit("g_" + event, {**data, "group": self.gid}, callback=True)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -93,6 +118,8 @@ class PartBTest(unittest.TestCase):
             h["X-Kind"] = kind
         if conv:
             h["X-Conv"] = conv
+        else:
+            h["X-Group"] = self.gid
         return self.http.post("/api/attach", data=body, headers=h)
 
     def get(self, login, url, **headers):
@@ -112,21 +139,28 @@ class PartBTest(unittest.TestCase):
         alice, bob, mallory, admin = (self.client(x) for x in (ALICE, BOB, MALLORY, ADMIN))
         r = self.attach(ALICE, jpeg_with_gps(), kind="viewonce", name="beach.jpg")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        msg = self.last(bob, "message")
+        msg = self.last(bob, "g_message")
         self.assertEqual(msg["kind"], "viewonce")
         self.assertEqual(msg["data"], {"type": "viewonce"})   # no id, size, name or preview
         self.assertNotIn("beach", str(msg))
         self.assertEqual(msg["opened"], [])
         self.assertEqual(len(self.files_on_disk()), 1)
         mid = msg["id"]
+        # Carol joins after it was sent: she isn't one of its recipients
+        alice.emit("g_invite", {"group": self.gid, "uids": [self.uid_of(alice, "carol")]}, callback=True)
+        self.join(CAROL)
+        carol = self.client(CAROL)
+        self.assertEqual(self.g(carol, "viewonce_open", {"id": mid})["error"], "not_found")
+        # the server admin isn't a member: same answer as for a group that doesn't exist
+        self.assertEqual(self.g(admin, "viewonce_open", {"id": mid})["error"], "not_found")
         # the sender can't open their own
-        self.assertEqual(alice.emit("viewonce_open", {"id": mid}, callback=True)["error"], "own_viewonce")
+        self.assertEqual(self.g(alice, "viewonce_open", {"id": mid})["error"], "own_viewonce")
         # Bob: HEAD and Range don't consume or reveal anything; the GET works once
-        url = bob.emit("viewonce_open", {"id": mid}, callback=True)["url"]
+        url = self.g(bob, "viewonce_open", {"id": mid})["url"]
         self.assertEqual(self.http.head(url, headers={"Tailscale-User-Login": BOB}).status_code, 404)
         self.assertEqual(self.get(BOB, url, Range="bytes=0-100").status_code, 404)
         self.assertEqual(self.get(MALLORY, url).status_code, 404)   # bound to Bob (and now burned)
-        url = bob.emit("viewonce_open", {"id": mid}, callback=True)["url"]
+        url = self.g(bob, "viewonce_open", {"id": mid})["url"]
         got = self.get(BOB, url)
         self.assertEqual(got.status_code, 200)
         self.assertEqual(got.mimetype, "image/jpeg")
@@ -135,25 +169,23 @@ class PartBTest(unittest.TestCase):
         self.assertNotIn(SECRET.encode(), got.data)   # EXIF gone
         # second fetch: same token, then a new token, both refused
         self.assertEqual(self.get(BOB, url).status_code, 404)
-        self.assertEqual(bob.emit("viewonce_open", {"id": mid}, callback=True)["error"], "already_opened")
+        self.assertEqual(self.g(bob, "viewonce_open", {"id": mid})["error"], "already_opened")
         # the sender sees who opened it
-        self.assertEqual(len(self.last(alice, "viewonce_opened")["opened"]), 1)
+        self.assertEqual(len(self.last(alice, "g_viewonce_opened")["opened"]), 1)
         # there is no other way in: /a/<id> refuses view-once attachments
         from tailgate.db import Database
-        att = Database(self.cfg.db_path).attachment_for_message("main", str(mid))
+        att = Database(self.cfg.db_path).attachment_for_message("g:" + self.gid, mid)
         self.assertEqual(self.get(BOB, "/a/" + att["id"]).status_code, 404)
         self.assertEqual(self.get(MALLORY, "/a/" + att["id"]).status_code, 404)
-        # still on disk until everyone has opened it, then gone
+        # still on disk until every recipient (Bob, Mallory) has opened it, then gone
         self.assertEqual(len(self.files_on_disk()), 1)
-        for c, login in ((mallory, MALLORY), (admin, ADMIN)):
-            u = c.emit("viewonce_open", {"id": mid}, callback=True)["url"]
-            self.assertEqual(self.get(login, u).status_code, 200)
+        u = self.g(mallory, "viewonce_open", {"id": mid})["url"]
+        self.assertEqual(self.get(MALLORY, u).status_code, 200)
         self.assertEqual(self.files_on_disk(), [])
-        self.assertEqual(len(self.last(alice, "viewonce_opened")["opened"]), 3)
+        self.assertEqual(len(self.last(alice, "g_viewonce_opened")["opened"]), 2)
         # and the bubble is still there for history, with "opened by"
-        hello = self.sio.test_client(self.app, headers={"Tailscale-User-Login": ALICE, "Origin": ORIGIN})
-        msgs = [e["args"][0] for e in hello.get_received() if e["name"] == "hello"][0]["messages"]
-        self.assertEqual(len(next(m for m in msgs if m["id"] == mid)["opened"]), 3)
+        msgs = self.g(self.client(ALICE), "history", {})["messages"]
+        self.assertEqual(len(next(m for m in msgs if m["id"] == mid)["opened"]), 2)
 
     def test_view_once_dm(self):
         alice, bob, mallory = (self.client(x) for x in (ALICE, BOB, MALLORY))
@@ -165,7 +197,7 @@ class PartBTest(unittest.TestCase):
         mid = r.get_json()["id"]
         # Mallory: no token, ever
         self.assertEqual(mallory.emit("dm_viewonce_open", {"conv": conv, "id": mid}, callback=True)["error"], "not_found")
-        self.assertEqual(mallory.emit("viewonce_open", {"id": 1}, callback=True)["error"], "not_found")
+        self.assertEqual(mallory.emit("viewonce_open", {"id": 1}, callback=True)["error"], "gone")
         # Bob's token is useless to Mallory
         url = bob.emit("dm_viewonce_open", {"conv": conv, "id": mid}, callback=True)["url"]
         self.assertEqual(self.get(MALLORY, url).status_code, 404)
@@ -210,7 +242,7 @@ class PartBTest(unittest.TestCase):
                 "-metadata", "title=" + SECRET, "-metadata", "location=+51.5-000.1/", str(ok))
         r = self.attach(ALICE, ok.read_bytes(), kind="voice")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        m = self.last(alice, "message")
+        m = self.last(alice, "g_message")
         self.assertEqual(m["kind"], "voice")
         self.assertTrue(4500 <= m["data"]["duration_ms"] <= 5500, m["data"])
         self.assertEqual(m["body"], "\U0001F3A4 Voice message (0:05)")
@@ -224,7 +256,7 @@ class PartBTest(unittest.TestCase):
                             "-f", "webm", "pipe:1"], stdout=f, check=True)
         r = self.attach(ALICE, webm.read_bytes(), kind="voice")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        self.assertEqual(self.last(alice, "message")["data"]["name"], "voice.webm")
+        self.assertEqual(self.last(alice, "g_message")["data"]["name"], "voice.webm")
         # over 2 minutes: rejected, whether the length is in the file or not
         long = self.tmp / "long.m4a"
         self.ff("-f", "lavfi", "-i", "sine=duration=130", "-c:a", "aac", "-b:a", "16k", str(long))
@@ -254,7 +286,7 @@ class PartBTest(unittest.TestCase):
         alice = self.client(ALICE)
         r = self.attach(ALICE, png(), kind="doodle")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        m = self.last(alice, "message")
+        m = self.last(alice, "g_message")
         self.assertEqual((m["kind"], m["data"]["w"], m["data"]["h"]), ("doodle", 300, 200))
         got = self.get(BOB, "/a/" + m["data"]["att"])
         self.assertEqual((got.status_code, got.mimetype), (200, "image/png"))

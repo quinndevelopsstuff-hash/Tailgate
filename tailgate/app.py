@@ -1,4 +1,4 @@
-"""Tailgate: a private, friends-only group chat behind Tailscale."""
+"""Orbit (internally: tailgate): private, invite-only group chats and DMs behind Tailscale."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from flask_socketio import SocketIO, disconnect, emit
 from . import identity
 from .allowlist import Allowlist, normalize
 from .config import Config
-from .db import REPLY_SNIPPET, Database, now_ms
+from .db import Database, now_ms
 from .rules import Rules
-from . import dms, extras, push as pushmod, uploads_api
+from . import dms, extras, groups as groupsmod, push as pushmod, uploads_api
 from .keys import UserIds
 
 log = logging.getLogger("tailgate")
@@ -28,7 +28,8 @@ _WS = re.compile(r"\s+")
 
 # Fixed reaction set. Order here is the display order.
 REACTIONS = ["\U0001F525", "\U0001F602", "\U0001F62E", "\u2764\ufe0f", "\U0001F44D", "\U0001F44E"]  # fire joy wow heart up down
-TYPING_MIN_INTERVAL = 1.0  # seconds; server ignores typing pings faster than this
+# The everyone room's events. It's gone (Phase 9): they're refused, never broadcast.
+GONE_EVENTS = ("send", "post", "vote", "poll_close", "viewonce_open", "react", "typing", "seen")
 
 
 def clean_body(text: str) -> str:
@@ -108,7 +109,6 @@ def create_app(cfg: Config):
     react_limiter = RateLimiter(30, 10.0)
     report_limiter = RateLimiter(20, 3600.0)
     push_limiter = RateLimiter(10, 60.0)
-    typing_last: dict[str, float] = {}
     rules = Rules(cfg.rules_file, fallback_path=cfg.rules_file.parent / "rules.example.md")
     ids = UserIds(cfg.data_dir)
     uid = ids.uid   # logins never leave the server (except to the admin page)
@@ -136,41 +136,6 @@ def create_app(cfg: Config):
     def display_name(login: str, name: str | None, nickname: str | None) -> str:
         return nickname or name or login.split("@", 1)[0]
 
-    def reply_payload(row) -> dict | None:
-        if row["reply_to"] is None:
-            return None
-        if row["r_id"] is None or row["r_expires"] <= now_ms():
-            return {"id": row["reply_to"], "expired": True}
-        body = row["r_body"]
-        if len(body) > REPLY_SNIPPET:
-            body = body[:REPLY_SNIPPET].rstrip() + "\u2026"
-        return {
-            "id": row["r_id"],
-            "expired": False,
-            "author": uid(row["r_author"]),
-            "name": display_name(row["r_author"], row["r_display_name"], row["r_nickname"]),
-            "body": body,
-        }
-
-    def msg_payload(row, reactions: dict | None = None, votes: dict | None = None) -> dict:
-        p = {
-            "data": extras.loads(row["data"]),   # server-built (extras.py / uploads_api.py)
-            "votes": rx_uids(votes),
-            "id": row["id"],
-            "author": uid(row["author_login"]),
-            "name": display_name(row["author_login"], row["display_name"], row["nickname"]),
-            "kind": row["kind"],
-            "body": row["body"],
-            "created_at": row["created_at"],
-            "expires_at": row["expires_at"],
-            "reply_to": row["reply_to"],
-            "reply": reply_payload(row),
-            "reactions": rx_uids(reactions),
-        }
-        if row["kind"] == "viewonce":
-            p["opened"] = [uid(lg) for lg in db.viewonce_opened("main", str(row["id"]))]
-        return p
-
     def rx_uids(reactions: dict | None) -> dict:
         """{emoji: [login, ...]} -> {emoji: [uid, ...]}"""
         return {e: [uid(lg) for lg in logins] for e, logins in (reactions or {}).items()}
@@ -184,11 +149,6 @@ def create_app(cfg: Config):
 
     def login_for_uid(value) -> str | None:
         return ids.login_for(value, known_logins())
-
-    def recent_payloads() -> list[dict]:
-        rx = db.reactions_for_room()
-        votes = db.votes_for_room()
-        return [msg_payload(r, rx.get(r["id"]), votes.get(r["id"])) for r in db.recent_messages(cfg.history_limit)]
 
     def rules_ok(login: str) -> bool:
         u = db.get_user(login)
@@ -320,7 +280,8 @@ def create_app(cfg: Config):
         db.touch_user(ident.login, ident.name)
         presence.add(request.sid, ident.login)
         push.socket_connected(request.sid)
-        dm.on_connect(ident.login, request.sid)   # rooms of this user's own conversations
+        dm.on_connect(ident.login, request.sid)    # rooms of this user's own conversations
+        grp.on_connect(ident.login, request.sid)   # rooms of this user's current groups
         u = db.get_user(ident.login)
         allowed = known_logins()
         emit("hello", {
@@ -336,12 +297,10 @@ def create_app(cfg: Config):
             "reactions": REACTIONS,
             "users": {uid(r["login"]): display_name(r["login"], r["display_name"], r["nickname"])
                       for r in db.all_users() if r["login"] in allowed},
-            "seen": {uid(lg): mid for lg, mid in db.all_seen().items() if lg in allowed},
             "server_now": now_ms(),
             "lifetime_ms": cfg.message_lifetime_seconds * 1000,
             "max_length": cfg.max_message_length,
             "max_nickname": cfg.max_nickname_length,
-            "messages": recent_payloads(),
             # included here because a socket isn't in the broadcast room
             # until its connect handler returns
             "presence": presence_payload(),
@@ -354,200 +313,32 @@ def create_app(cfg: Config):
         push.socket_gone(request.sid)
         broadcast_presence()
 
-    @socketio.on("send")
-    def on_send(data):
-        login = current_login()
-        if not login:
+    def gone(*_args):
+        """The everyone room is gone: nothing is stored or broadcast."""
+        if not current_login():
             return {"ok": False, "error": "not_invited"}
-        body = data.get("body") if isinstance(data, dict) else None
-        if not isinstance(body, str):
-            return {"ok": False, "error": "bad_request"}
-        body = clean_body(body)
-        if not body:
-            return {"ok": False, "error": "empty"}
-        if len(body) > cfg.max_message_length:
-            return {"ok": False, "error": "too_long"}
-        reply_to = data.get("reply_to")
-        if reply_to is not None:
-            if isinstance(reply_to, bool) or not isinstance(reply_to, int):
-                return {"ok": False, "error": "bad_request"}
-        if not rules_ok(login):
-            return {"ok": False, "error": "rules"}
-        try:
-            fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
-        except extras.Invalid as e:
-            return {"ok": False, "error": str(e)}
-        if not limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        row = db.add_message(login, body, fuse or cfg.message_lifetime_seconds, reply_to=reply_to,
-                             data=extras.dumps({"fuse": fuse}) if fuse else None)
-        if row is None:
-            return {"ok": False, "error": "reply_gone"}
-        if fuse:
-            wake_sweeper()   # so it's deleted on time, not at the next regular sweep
-        socketio.emit("message", msg_payload(row))
-        push.notify_all("chat", login)   # queued; prefs, blocks, visibility checked server-side
-        typing_last.pop(login, None)
-        if db.set_seen(login, row["id"]):  # you've obviously seen your own message
-            socketio.emit("seen", {"uid": uid(login), "message_id": row["id"]})
-        return {"ok": True, "id": row["id"]}
+        return {"ok": False, "error": "gone"}
 
-    def post_message(login: str, kind: str, body: str, data: dict | None, reply_to=None,
-                     attachment: dict | None = None):
-        """Add a non-text group message (poll, plan, dice, attachment) and
-        broadcast it. The caller validated everything and checked the rules
-        and rate limit."""
-        row = db.add_message(login, body, cfg.message_lifetime_seconds, reply_to=reply_to,
-                             kind=kind, data=extras.dumps(data), attachment=attachment)
-        if row is None:
-            return None
-        socketio.emit("message", msg_payload(row))
-        push.notify_all("chat", login)   # zero-content, like every push
-        if db.set_seen(login, row["id"]):
-            socketio.emit("seen", {"uid": uid(login), "message_id": row["id"]})
-        return row
+    for _event in GONE_EVENTS:
+        socketio.on_event(_event, gone)
 
-    @socketio.on("post")
-    def on_post(data):
-        """A poll, plan, or dice roll from the "+" menu."""
-        login = current_login()
-        if not login:
-            return {"ok": False, "error": "not_invited"}
-        if not isinstance(data, dict):
-            return {"ok": False, "error": "bad_request"}
-        try:
-            kind, body, payload = extras.build(data.get("type"), data)
-        except extras.Invalid as e:
-            return {"ok": False, "error": str(e)}
-        if not rules_ok(login):
-            return {"ok": False, "error": "rules"}
-        if not limiter.allow(login):   # same budget as text messages
-            return {"ok": False, "error": "rate_limited"}
-        row = post_message(login, kind, body, payload)
-        if row is None:
-            return {"ok": False, "error": "not_found"}
-        return {"ok": True, "id": row["id"]}
-
-    @socketio.on("vote")
-    def on_vote(data):
-        """Vote in a poll or answer a plan. One answer per person (or one
-        per option for a multiple-choice poll); sending it again changes it."""
-        login = current_login()
-        if not login:
-            return {"ok": False, "error": "not_invited"}
-        msg_id = data.get("id") if isinstance(data, dict) else None
-        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
-            return {"ok": False, "error": "bad_request"}
-        if not rules_ok(login):
-            return {"ok": False, "error": "rules"}
-        if not react_limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        try:
-            _row, votes, err = db.vote(msg_id, login, extras.vote_checker(data.get("choice")))
-        except extras.Invalid as e:
-            return {"ok": False, "error": str(e)}
-        if err:
-            return {"ok": False, "error": err}
-        socketio.emit("votes", {"id": msg_id, "votes": rx_uids(votes)})
-        return {"ok": True}
-
-    @socketio.on("poll_close")
-    def on_poll_close(data):
-        """Only the poll's creator can close it early."""
-        login = current_login()
-        if not login:
-            return {"ok": False, "error": "not_invited"}
-        msg_id = data.get("id") if isinstance(data, dict) else None
-        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
-            return {"ok": False, "error": "bad_request"}
-        row = db.get_message(msg_id)
-        if row is None:
-            return {"ok": False, "error": "not_found"}
-        if row["author_login"] != login:
-            return {"ok": False, "error": "forbidden"}
-        new = extras.closed_poll(row["kind"], row["data"])
-        if new is None:
-            return {"ok": False, "error": "bad_request"}
-        db.set_message_data(msg_id, new)
-        socketio.emit("message_data", {"id": msg_id, "data": extras.loads(new)})
-        return {"ok": True}
-
-    @socketio.on("viewonce_open")
-    def on_viewonce_open(data):
-        """A single-use, one-minute token for one look at a view-once photo."""
-        login = current_login()
-        if not login:
-            return {"ok": False, "error": "not_invited"}
-        msg_id = data.get("id") if isinstance(data, dict) else None
-        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
-            return {"ok": False, "error": "bad_request"}
-        row = db.get_message(msg_id)
-        if row is None or row["kind"] != "viewonce":
-            return {"ok": False, "error": "not_found"}
-        token, err = up.issue_view_token(login, "main", str(msg_id), row["author_login"])
-        if err:
-            return {"ok": False, "error": err}
-        return {"ok": True, "url": "/v/" + token}
-
-    def viewonce_recipients(scope: str, author: str) -> set[str]:
-        if scope == "main":
-            return known_logins() - {author}
+    def viewonce_recipients(scope: str, key: str, author: str) -> set[str]:
+        if scope.startswith("g:"):
+            return grp.viewonce_recipients(scope[2:], key, author)
         conv = db.dm_get_conversation(scope)
         return {conv["user_a"], conv["user_b"]} - {author} if conv else set()
 
     def viewonce_opened(scope: str, key: str, logins: list[str]) -> None:
-        if scope == "main":
-            socketio.emit("viewonce_opened", {"id": int(key), "opened": [uid(lg) for lg in logins]})
-        else:
+        if scope.startswith("g:"):
+            grp.viewonce_opened(scope[2:], key, logins)
+        elif scope != "main":
             dm.viewonce_opened(scope, key, logins)
 
-    @socketio.on("react")
-    def on_react(data):
-        login = current_login()
-        if not login:
-            return {"ok": False, "error": "not_invited"}
-        if not isinstance(data, dict) or data.get("emoji") not in REACTIONS:
-            return {"ok": False, "error": "bad_request"}
-        msg_id = data.get("id")
-        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
-            return {"ok": False, "error": "bad_request"}
-        if not rules_ok(login):
-            return {"ok": False, "error": "rules"}
-        if not react_limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        reactions = db.toggle_reaction(msg_id, login, data["emoji"])
-        if reactions is None:
-            return {"ok": False, "error": "not_found"}
-        socketio.emit("reactions", {"id": msg_id, "reactions": rx_uids(reactions)})
-        return {"ok": True}
-
-    @socketio.on("typing")
-    def on_typing(*_args):
-        login = current_login()
-        if not login:
-            return
-        t = time.monotonic()
-        if t - typing_last.get(login, 0.0) < TYPING_MIN_INTERVAL:
-            return
-        typing_last[login] = t
-        u = db.get_user(login)
-        socketio.emit(
-            "typing",
-            {"uid": uid(login), "name": display_name(login, u["display_name"], u["nickname"])},
-            skip_sid=request.sid,
-        )
-
-    @socketio.on("seen")
-    def on_seen(data):
-        login = current_login()
-        if not login:
-            return {"ok": False}
-        msg_id = data.get("id") if isinstance(data, dict) else None
-        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
-            return {"ok": False}
-        if db.set_seen(login, msg_id):
-            socketio.emit("seen", {"uid": uid(login), "message_id": msg_id})
-        return {"ok": True}
+    def admin_nudge() -> None:
+        """A content-free nudge so an open admin page refreshes its reports."""
+        if cfg.admin_login:
+            for sid in presence.sids_for(cfg.admin_login):
+                socketio.emit("reports_changed", {}, to=sid)
 
     @socketio.on("agree_rules")
     def on_agree_rules(data):
@@ -658,24 +449,17 @@ def create_app(cfg: Config):
             "ok": True,
             "admin": cfg.admin_login,
             "allowlist": [{"login": lg, "online": lg in online} for lg in allow.logins()],
-            "messages": recent_payloads(),
             **up.admin_payload(),
             **dm.admin_payload(),   # DM reports only; never conversations
         }
 
     @socketio.on("admin_delete")
     def on_admin_delete(data):
+        """The everyone room is gone, and the admin can't browse groups: group
+        messages reach the admin only through reports."""
         if not require_admin():
             return {"ok": False, "error": "forbidden"}
-        try:
-            msg_id = int(data.get("id"))
-        except (AttributeError, TypeError, ValueError, OverflowError):   # OverflowError: Infinity
-            return {"ok": False, "error": "bad_request"}
-        if not db.delete_message(msg_id):
-            return {"ok": False, "error": "not_found"}
-        socketio.emit("messages_removed", {"ids": [msg_id], "reason": "deleted"})
-        wake_sweeper()   # removes its attachment, if any, from disk now
-        return {"ok": True}
+        return {"ok": False, "error": "gone"}
 
     @socketio.on("admin_remove_user")
     def on_admin_remove_user(data):
@@ -686,7 +470,7 @@ def create_app(cfg: Config):
             return {"ok": False, "error": "bad_request"}
         if not allow.remove(login):
             return {"ok": False, "error": "not_found"}
-        dm.on_user_removed(login)   # disconnects them and tells their DM partners
+        dm.on_user_removed(login)   # disconnects them, tells their DM partners, takes them out of every group
         push.forget_user(login)     # and their devices get no more pushes
         return {"ok": True}
 
@@ -705,7 +489,9 @@ def create_app(cfg: Config):
         display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
         current_login=current_login, presence=presence, uid=uid, limiter=limiter,
         notify_story=lambda login: push.notify_all("story", login),
-        post_message=lambda *a, **k: post_message(*a, **k),
+        post_group=lambda *a, **k: grp.post_attachment(*a, **k),
+        group_reader=lambda login, gid: grp.can_read(login, gid),
+        group_writer=lambda login, gid: grp.can_write(login, gid),
         post_dm=lambda *a, **k: dm.post_attachment(*a, **k),
         dm_reader=lambda login, conv_id: dm.can_read(login, conv_id),
         dm_writer=lambda login, conv_id: dm.can_write(login, conv_id),
@@ -725,6 +511,22 @@ def create_app(cfg: Config):
         forget_push=push.forget_user,
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
+        also_removed=lambda login: grp.on_user_removed(login),
+        group_delete_message=lambda msg_id: grp.delete_reported(msg_id),
+        admin_nudge=admin_nudge,
+    ))
+
+    # ---- invite-only groups -----------------------------------------------
+
+    grp = groupsmod.install(socketio, cfg, db, allow, SimpleNamespace(
+        display_name=display_name, rules_ok=rules_ok, current_login=current_login, presence=presence,
+        limiter=limiter, react_limiter=react_limiter, report_limiter=report_limiter,
+        clean_body=clean_body, reactions=REACTIONS,
+        uid=uid, rx_uids=rx_uids, login_for_uid=login_for_uid, ids=ids,
+        notify=push.notify,
+        wake_sweeper=lambda: wake_sweeper(),
+        viewonce_token=up.issue_view_token,
+        admin_nudge=admin_nudge,
     ))
 
     # ---- expiry sweeper -------------------------------------------------
@@ -749,10 +551,7 @@ def create_app(cfg: Config):
                  cfg.effective_sweep_seconds, cfg.message_lifetime_seconds)
         while True:
             try:
-                ids = db.delete_expired()
-                if ids:
-                    log.info("Expired %d message(s)", len(ids))
-                    socketio.emit("messages_removed", {"ids": ids, "reason": "expired"})
+                grp.sweep()   # expired group messages (to their own rooms only) and invites
                 dm.sweep()   # expired DMs (to their own rooms only) and reports
                 up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
                 push.sweep()  # subscriptions of people no longer on the allowlist

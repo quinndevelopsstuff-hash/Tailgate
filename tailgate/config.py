@@ -50,6 +50,11 @@ class Config:
 
     data_dir: Path = PROJECT_DIR / "data"
 
+    # Invite-only group chats: members per group, groups per person
+    # (enforced on create, invite and accept).
+    group_max_members: int = 50
+    max_groups_per_user: int = 50
+
     # Home Screen app gate (client-side UX only, see static/js/gate.js).
     require_standalone: bool = True
 
@@ -97,6 +102,7 @@ def load_config() -> Config:
     uploads = raw.get("uploads", {})
     app_sec = raw.get("app", {})
     push_sec = raw.get("push", {})
+    groups_sec = raw.get("groups", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -123,6 +129,11 @@ def load_config() -> Config:
 
     c.rules_version = int(rules.get("version", c.rules_version))
     c.rules_file = _resolve(str(rules.get("file", "rules.md")))
+
+    c.group_max_members = int(groups_sec.get("max_members", c.group_max_members))
+    c.max_groups_per_user = int(groups_sec.get("max_groups_per_user", c.max_groups_per_user))
+    if c.group_max_members < 2 or c.max_groups_per_user < 1:
+        raise SystemExit("[tailgate] [groups] max_members must be at least 2 and max_groups_per_user at least 1")
 
     c.require_standalone = bool(app_sec.get("require_standalone", c.require_standalone))
 

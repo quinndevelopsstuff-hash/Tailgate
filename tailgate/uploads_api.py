@@ -7,9 +7,9 @@ HTTP (all behind the same Tailscale identity gate as every page):
   GET  /files/<id>/preview       inline, only for JPEG/PNG/GIF/WebP (magic bytes)
   GET  /stories/<id>/media       inline (media we produced ourselves)
   POST /api/attach               a photo/video/file sent IN a chat ("+" menu);
-                                 X-Conv header = DM conversation id, else group
+                                 X-Group header = group id, X-Conv = DM id
   GET  /a/<attachment id>        photos/videos inline, other files as downloads;
-                                 DM attachments only for that DM's participants
+                                 only for CURRENT members of that group or DM
 
 Uploads are raw request bodies, not multipart forms, so nothing parses or
 buffers them: they're streamed straight to disk. Uploads must carry
@@ -235,17 +235,29 @@ def install(app, socketio, cfg, db, h):
 
     # ---- chat attachments ("+" menu: Attach file / Camera) ----------------
 
-    def attach_target(login: str) -> str | None:
-        """None for the group chat, else a DM conversation the login may post in."""
-        conv = request.headers.get("X-Conv")
-        if conv is None:
-            return None
-        if not CONV_ID.fullmatch(conv):
+    def attach_target(login: str) -> tuple[str, str]:
+        """("group", id) or ("dm", id) that the login may post in RIGHT NOW:
+        the same membership / participant(write=True) checks as a text message.
+        There is no everyone room any more, so a request naming neither is refused."""
+        gid, conv = request.headers.get("X-Group"), request.headers.get("X-Conv")
+        if (gid is None) == (conv is None):
+            raise UploadError(410, "gone", "Pick a group or a DM to send this to.")
+        target = gid if gid is not None else conv
+        if not CONV_ID.fullmatch(target):
             raise UploadError(404, "not_found", "That conversation doesn't exist.")
-        err = h.dm_writer(login, conv)   # the same participant(write=True) checks as dm_send
+        err = h.group_writer(login, gid) if gid is not None else h.dm_writer(login, conv)
         if err:
             raise UploadError(404 if err == "not_found" else 403, err, "You can't send to this conversation.")
-        return conv
+        return ("group", gid) if gid is not None else ("dm", conv)
+
+    def can_read_scope(login: str, scope: str) -> bool:
+        """May login read an attachment stored under scope? Re-checked on
+        every request, so leaving a group or DM cuts access off at once."""
+        if scope.startswith("g:"):
+            return h.group_reader(login, scope[2:])
+        if scope == "main":
+            return False   # the everyone room is gone
+        return h.dm_reader(login, scope)
 
     # X-Kind picks what the "+" menu is sending; anything else is a normal attachment.
     MODES = {"viewonce", "voice", "doodle"}
@@ -303,7 +315,7 @@ def install(app, socketio, cfg, db, h):
             too_big = UploadError(413, "too_big", limit_msg)
             if declared is not None and declared > limit:
                 raise too_big
-            conv = attach_target(login)
+            where, target = attach_target(login)
             precheck("file", login, declared, False)   # same 1 GB limit and 1.5 GB quota as Files
             if mode == "voice" and not (media.FFPROBE and media.FFMPEG):
                 raise UploadError(503, "no_ffprobe", "Voice messages are unavailable on this server right now.")
@@ -349,11 +361,8 @@ def install(app, socketio, cfg, db, h):
                                 "doodle": "\U0001F58D Doodle"}.get(kind, "\U0001F4CE " + name)
                 attachment = {"id": att_id, "kind": kind, "storage_name": stored, "mime": mime, "name": name, "size": size}
                 try:
-                    if conv is None:
-                        row = h.post_message(login, kind, body, data, attachment=attachment)
-                        err = None if row is not None else "not_found"
-                    else:
-                        row, err = h.post_dm(login, conv, kind, body, data, attachment)
+                    post = h.post_group if where == "group" else h.post_dm
+                    row, err = post(login, target, kind, body, data, attachment)   # re-checks membership
                 except Exception:
                     storage.unlink("chat", stored)
                     raise
@@ -372,7 +381,7 @@ def install(app, socketio, cfg, db, h):
         row = db.get_attachment(att_id)
         if row is None or row["kind"] == "viewonce":   # view-once photos only via a single-use token
             abort(404)
-        if row["scope"] != "main" and not h.dm_reader(g.ident.login, row["scope"]):
+        if not can_read_scope(g.ident.login, row["scope"]):
             abort(404)   # same answer as "doesn't exist"
         path = storage.path("chat", row["storage_name"])
         if not path.is_file():
@@ -398,8 +407,9 @@ def install(app, socketio, cfg, db, h):
     view_lock = threading.Lock()
 
     def issue_view_token(login: str, scope: str, key: str, author: str) -> tuple[str | None, str | None]:
-        """The caller checked that login may read this message (group, or a
-        DM participant). Returns (token, error)."""
+        """The caller checked that login may read this message (a current
+        group member who was there when it was sent, or a DM participant).
+        Returns (token, error)."""
         if login == author:
             return None, "own_viewonce"   # the sender can't reopen it either
         if login in db.viewonce_opened(scope, key):
@@ -424,7 +434,7 @@ def install(app, socketio, cfg, db, h):
         if entry is None or entry["exp"] < time.monotonic() or entry["login"] != g.ident.login:
             abort(404)
         login, scope, key = entry["login"], entry["scope"], entry["key"]
-        if scope != "main" and not h.dm_reader(login, scope):
+        if not can_read_scope(login, scope):
             abort(404)
         att = db.get_attachment(entry["att"])
         if att is None:
@@ -437,7 +447,7 @@ def install(app, socketio, cfg, db, h):
         if not db.viewonce_mark(scope, key, login):
             abort(404)   # already opened: refreshes and second tabs get nothing
         opened = db.viewonce_opened(scope, key)
-        if h.viewonce_recipients(scope, att["owner_login"]) <= set(opened):
+        if h.viewonce_recipients(scope, key, att["owner_login"]) <= set(opened):
             storage.unlink("chat", att["storage_name"])   # everyone has seen it: gone from disk
             db.delete_attachment_rows([att["id"]])
         h.viewonce_opened(scope, key, opened)

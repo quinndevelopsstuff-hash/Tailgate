@@ -42,11 +42,16 @@ QUEUE_MAX = 500
 # The ONLY things a notification can say. Fixed strings, no placeholders.
 PAYLOADS = {
     "dm":    {"title": "Orbit", "body": "New DM",                  "tag": "tg-dm",    "url": "/#dms"},
-    "chat":  {"title": "Orbit", "body": "New message in the chat", "tag": "tg-chat",  "url": "/#chat"},
+    "chat":  {"title": "Orbit", "body": "New message in a group",  "tag": "tg-chat",  "url": "/#chat"},
+    "invite": {"title": "Orbit", "body": "New group invite",       "tag": "tg-invite", "url": "/#chat"},
     "story": {"title": "Orbit", "body": "New story",               "tag": "tg-story", "url": "/#stories"},
     "test":  {"title": "Orbit", "body": "Test notification",       "tag": "tg-test",  "url": "/#chat"},
 }
-URGENCY = {"dm": "high", "chat": "normal", "story": "normal", "test": "high"}
+URGENCY = {"dm": "high", "chat": "normal", "invite": "normal", "story": "normal", "test": "high"}
+# Which settings toggle decides each kind: invites ride on "Direct messages
+# and group invites"; group messages are also skipped for a muted group (the
+# caller leaves those people out).
+PREF_FOR = {"dm": "dm", "invite": "dm", "chat": "chat", "story": "story"}
 
 # Push services real browsers use. Anything else is refused, so a
 # subscription can't point the Pi at an arbitrary (e.g. internal) URL.
@@ -155,7 +160,7 @@ class Push:
         Never the actor, never across a block (either direction), never a
         removed user, never someone who has the app open and visible, and
         at most one per type per person every COLLAPSE_SECONDS."""
-        if kind not in ("dm", "chat", "story"):
+        if kind not in PREF_FOR:
             return
         now = time.monotonic()
         for login in recipients:
@@ -163,7 +168,7 @@ class Push:
                 continue
             if not self.db.push_subscriptions_for(login):
                 continue
-            if not self.db.push_prefs(login)[kind]:
+            if not self.db.push_prefs(login)[PREF_FOR[kind]]:
                 continue
             a, b = self.db.dm_block_state(login, actor)
             if a or b:
@@ -177,7 +182,7 @@ class Push:
             self._enqueue(login, kind)
 
     def notify_all(self, kind: str, actor: str) -> None:
-        """Group chat / stories: everyone with a subscription (prefs decide)."""
+        """Stories: everyone with a subscription (prefs decide)."""
         self.notify(kind, actor, self.db.push_logins())
 
     def send_test(self, login: str) -> bool:

@@ -68,6 +68,7 @@ class PlusMenuTest(unittest.TestCase):
         self.push = pushmod.LAST_INSTANCE
         self.push.send_func = lambda sub, payload, kind: self.captured.append((sub["endpoint"], payload, kind))
         self.http = self.app.test_client()
+        self.make_group()
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -93,7 +94,24 @@ class PlusMenuTest(unittest.TestCase):
         h = self.hdrs(login, **{"X-Filename": name})
         if conv:
             h["X-Conv"] = conv
+        else:
+            h["X-Group"] = self.gid
         return self.http.post("/api/attach", data=body, headers=h)
+
+    def make_group(self):
+        """Alice owns a group; Bob has accepted her invite. Mallory is outside it."""
+        alice, bob = self.client(ALICE), self.client(BOB)
+        bob_uid = next(u["uid"] for u in alice.emit("dm_contacts", callback=True)["users"] if u["name"] == "bob")
+        r = alice.emit("g_create", {"name": "Crew", "emoji": "", "uids": [bob_uid]}, callback=True)
+        self.assertTrue(r["ok"], r)
+        self.gid = r["group"]["id"]
+        inv = bob.emit("g_list", callback=True)["invites"][0]["id"]
+        self.assertTrue(bob.emit("g_invite_accept", {"invite": inv}, callback=True)["ok"])
+        alice.disconnect()
+        bob.disconnect()
+
+    def g(self, c, event, data, callback=True):
+        return c.emit("g_" + event, {**data, "group": self.gid}, callback=callback)
 
     @staticmethod
     def events(c, name):
@@ -106,8 +124,7 @@ class PlusMenuTest(unittest.TestCase):
 
     def history(self):
         alice = self.client(ALICE)
-        welcome = self.events(alice, "hello")
-        return welcome[-1]["messages"] if welcome else []
+        return self.g(alice, "history", {})["messages"]
 
     # ---- group chat ----
 
@@ -121,23 +138,23 @@ class PlusMenuTest(unittest.TestCase):
                {"type": "poll", "question": "q", "options": ["a", "y" * 81]},
                {"type": "nope"}]
         for d in bad:
-            self.assertFalse(alice.emit("post", d, callback=True)["ok"], d)
-        r = alice.emit("post", {"type": "poll", "question": "Pizza?", "options": ["Yes", "No", "Maybe"]}, callback=True)
+            self.assertFalse(self.g(alice, "post", d, callback=True)["ok"], d)
+        r = self.g(alice, "post", {"type": "poll", "question": "Pizza?", "options": ["Yes", "No", "Maybe"]}, callback=True)
         self.assertTrue(r["ok"])
         pid = r["id"]
         # single choice: a second vote replaces the first
-        self.assertTrue(bob.emit("vote", {"id": pid, "choice": 0}, callback=True)["ok"])
-        self.assertTrue(bob.emit("vote", {"id": pid, "choice": 2}, callback=True)["ok"])
-        self.assertFalse(bob.emit("vote", {"id": pid, "choice": 3}, callback=True)["ok"])
-        self.assertFalse(bob.emit("vote", {"id": pid, "choice": "0"}, callback=True)["ok"])
-        votes = self.events(alice, "votes")[-1]["votes"]
+        self.assertTrue(self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)["ok"])
+        self.assertTrue(self.g(bob, "vote", {"id": pid, "choice": 2}, callback=True)["ok"])
+        self.assertFalse(self.g(bob, "vote", {"id": pid, "choice": 3}, callback=True)["ok"])
+        self.assertFalse(self.g(bob, "vote", {"id": pid, "choice": "0"}, callback=True)["ok"])
+        votes = self.events(alice, "g_votes")[-1]["votes"]
         self.assertEqual(list(votes), ["2"])
         self.assertEqual(len(votes["2"]), 1)
         self.assertNotIn(BOB, json.dumps(votes))   # opaque ids, never logins
         # only the creator can close it; then nobody can vote
-        self.assertEqual(bob.emit("poll_close", {"id": pid}, callback=True)["error"], "forbidden")
-        self.assertTrue(alice.emit("poll_close", {"id": pid}, callback=True)["ok"])
-        self.assertEqual(bob.emit("vote", {"id": pid, "choice": 1}, callback=True)["error"], "closed")
+        self.assertEqual(self.g(bob, "poll_close", {"id": pid}, callback=True)["error"], "forbidden")
+        self.assertTrue(self.g(alice, "poll_close", {"id": pid}, callback=True)["ok"])
+        self.assertEqual(self.g(bob, "vote", {"id": pid, "choice": 1}, callback=True)["error"], "closed")
         # votes come with the history too
         msg = next(m for m in self.history() if m["id"] == pid)
         self.assertTrue(msg["data"]["closed"])
@@ -145,70 +162,70 @@ class PlusMenuTest(unittest.TestCase):
 
     def test_multi_poll_and_plan(self):
         alice, bob = self.client(ALICE), self.client(BOB)
-        pid = alice.emit("post", {"type": "poll", "question": "Days?", "options": ["Fri", "Sat"], "multi": True},
+        pid = self.g(alice, "post", {"type": "poll", "question": "Days?", "options": ["Fri", "Sat"], "multi": True},
                          callback=True)["id"]
-        bob.emit("vote", {"id": pid, "choice": 0}, callback=True)
-        bob.emit("vote", {"id": pid, "choice": 1}, callback=True)
-        self.assertEqual(sorted(self.events(alice, "votes")[-1]["votes"]), ["0", "1"])
-        bob.emit("vote", {"id": pid, "choice": 0}, callback=True)   # toggles off
-        self.assertEqual(sorted(self.events(alice, "votes")[-1]["votes"]), ["1"])
+        self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)
+        self.g(bob, "vote", {"id": pid, "choice": 1}, callback=True)
+        self.assertEqual(sorted(self.events(alice, "g_votes")[-1]["votes"]), ["0", "1"])
+        self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)   # toggles off
+        self.assertEqual(sorted(self.events(alice, "g_votes")[-1]["votes"]), ["1"])
 
-        self.assertFalse(alice.emit("post", {"type": "plan", "title": "Bowling", "when": "tomorrow"}, callback=True)["ok"])
-        r = alice.emit("post", {"type": "plan", "title": "Bowling", "when": "2026-12-20T19:30", "place": "Lanes"},
+        self.assertFalse(self.g(alice, "post", {"type": "plan", "title": "Bowling", "when": "tomorrow"}, callback=True)["ok"])
+        r = self.g(alice, "post", {"type": "plan", "title": "Bowling", "when": "2026-12-20T19:30", "place": "Lanes"},
                        callback=True)
         self.assertTrue(r["ok"])
-        self.assertTrue(bob.emit("vote", {"id": r["id"], "choice": "in"}, callback=True)["ok"])
-        self.assertTrue(bob.emit("vote", {"id": r["id"], "choice": "out"}, callback=True)["ok"])
-        self.assertFalse(bob.emit("vote", {"id": r["id"], "choice": "yes"}, callback=True)["ok"])
-        self.assertEqual(list(self.events(alice, "votes")[-1]["votes"]), ["out"])
+        self.assertTrue(self.g(bob, "vote", {"id": r["id"], "choice": "in"}, callback=True)["ok"])
+        self.assertTrue(self.g(bob, "vote", {"id": r["id"], "choice": "out"}, callback=True)["ok"])
+        self.assertFalse(self.g(bob, "vote", {"id": r["id"], "choice": "yes"}, callback=True)["ok"])
+        self.assertEqual(list(self.events(alice, "g_votes")[-1]["votes"]), ["out"])
         # plans and dice aren't votable as polls and vice versa
-        did = alice.emit("post", {"type": "dice", "dice": "d6"}, callback=True)["id"]
-        self.assertEqual(bob.emit("vote", {"id": did, "choice": 0}, callback=True)["error"], "not_votable")
+        did = self.g(alice, "post", {"type": "dice", "dice": "d6"}, callback=True)["id"]
+        self.assertEqual(self.g(bob, "vote", {"id": did, "choice": 0}, callback=True)["error"], "not_votable")
 
     def test_dice_is_server_made(self):
         alice = self.client(ALICE)
         seen = set()
         for _ in range(40):
-            r = alice.emit("post", {"type": "dice", "dice": "d20", "result": [20]}, callback=True)
+            r = self.g(alice, "post", {"type": "dice", "dice": "d20", "result": [20]}, callback=True)
             self.assertTrue(r["ok"])
-        for m in self.events(alice, "message"):
+        for m in self.events(alice, "g_message"):
             self.assertEqual(m["kind"], "dice")
             (v,) = m["data"]["result"]
             self.assertTrue(1 <= v <= 20)
             seen.add(v)
         self.assertGreater(len(seen), 3)   # not the client's "20" every time
-        coin = alice.emit("post", {"type": "dice", "dice": "coin"}, callback=True)
+        coin = self.g(alice, "post", {"type": "dice", "dice": "coin"}, callback=True)
         self.assertTrue(coin["ok"])
-        self.assertIn(self.events(alice, "message")[-1]["data"]["result"][0], ("heads", "tails"))
-        self.assertFalse(alice.emit("post", {"type": "dice", "dice": "d100"}, callback=True)["ok"])
+        self.assertIn(self.events(alice, "g_message")[-1]["data"]["result"][0], ("heads", "tails"))
+        self.assertFalse(self.g(alice, "post", {"type": "dice", "dice": "d100"}, callback=True)["ok"])
 
     def test_dice_rate_limited(self):
         self.cfg.rate_limit_count = 3
         self.app, self.sio = create_app(self.cfg)
         alice = self.client(ALICE)
-        results = [alice.emit("post", {"type": "dice", "dice": "coin"}, callback=True) for _ in range(5)]
+        results = [self.g(alice, "post", {"type": "dice", "dice": "coin"}, callback=True) for _ in range(5)]
         self.assertEqual([r.get("error") for r in results][-1], "rate_limited")
 
     def test_short_fuse_clamped_and_swept(self):
         alice = self.client(ALICE)
         life = self.cfg.message_lifetime_seconds
         for asked, expect in ((1, 60), (600, 600), (10 ** 9, life)):
-            self.assertTrue(alice.emit("send", {"body": "boom", "fuse": asked}, callback=True)["ok"])
-            m = self.events(alice, "message")[-1]
+            self.assertTrue(self.g(alice, "send", {"body": "boom", "fuse": asked}, callback=True)["ok"])
+            m = self.events(alice, "g_message")[-1]
             self.assertEqual((m["expires_at"] - m["created_at"]) // 1000, expect)
             self.assertEqual(m["data"], {"fuse": expect})
-        self.assertFalse(alice.emit("send", {"body": "x", "fuse": "soon"}, callback=True)["ok"])
+        self.assertFalse(self.g(alice, "send", {"body": "x", "fuse": "soon"}, callback=True)["ok"])
         # it's deleted on time: with the floor lowered for the test, a 1 s fuse
         # is gone within a few seconds, without waiting for the regular sweep
         old = extras.FUSE_MIN_S
         extras.FUSE_MIN_S = 1
         try:
-            r = alice.emit("send", {"body": "quick", "fuse": 1}, callback=True)
+            r = self.g(alice, "send", {"body": "quick", "fuse": 1}, callback=True)
             end = time.time() + 8
             removed = []
             while time.time() < end and r["id"] not in removed:
                 time.sleep(0.2)
-                for e in self.events(alice, "messages_removed"):
+                for e in self.events(alice, "g_removed"):
                     removed += e["ids"]
             self.assertIn(r["id"], removed)
         finally:
@@ -220,19 +237,19 @@ class PlusMenuTest(unittest.TestCase):
         conv = self.open_dm(alice, "bob")
         bad = {"ok": False, "error": "bad_request"}
         for value in (float("inf"), float("-inf"), float("nan")):
-            self.assertEqual(alice.emit("send", {"body": "x", "fuse": value}, callback=True), bad)
+            self.assertEqual(self.g(alice, "send", {"body": "x", "fuse": value}, callback=True), bad)
             self.assertEqual(alice.emit("dm_send", {"conv": conv, "body": "x", "fuse": value}, callback=True), bad)
-        self.assertEqual(self.events(alice, "message"), [])        # nothing was stored or sent
+        self.assertEqual([m for m in self.events(alice, "g_message") if m["kind"] != "system"], [])        # nothing was stored or sent
         self.assertEqual(self.events(bob, "dm_message"), [])
         admin = self.client(self.cfg.admin_login)
         for value in (float("inf"), float("nan")):
-            self.assertEqual(admin.emit("admin_delete", {"id": value}, callback=True), bad)
+            self.assertFalse(admin.emit("admin_report_delete_message", {"id": value}, callback=True)["ok"])
 
     def test_group_attachments(self):
         alice = self.client(ALICE)
         r = self.attach(ALICE, png_with_gps(), name="holiday.jpeg")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        msg = self.events(alice, "message")[-1]
+        msg = self.events(alice, "g_message")[-1]
         self.assertEqual(msg["kind"], "photo")
         self.assertEqual((msg["data"]["w"], msg["data"]["h"]), (40, 30))
         got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
@@ -245,7 +262,7 @@ class PlusMenuTest(unittest.TestCase):
         # a non-media file: stored untouched, served only as a download
         r = self.attach(ALICE, b"<html><script>alert(1)</script>", name="page.html")
         self.assertEqual(r.status_code, 200)
-        msg = self.events(alice, "message")[-1]
+        msg = self.events(alice, "g_message")[-1]
         self.assertEqual(msg["kind"], "file")
         got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
         self.assertEqual(got.data, b"<html><script>alert(1)</script>")
@@ -273,7 +290,7 @@ class PlusMenuTest(unittest.TestCase):
         alice = self.client(ALICE)
         r = self.attach(ALICE, src.read_bytes(), name="clip.mov")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        msg = self.events(alice, "message")[-1]
+        msg = self.events(alice, "g_message")[-1]
         self.assertEqual(msg["kind"], "video")
         got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
         self.assertEqual(got.mimetype, "video/mp4")
@@ -285,11 +302,15 @@ class PlusMenuTest(unittest.TestCase):
     def test_admin_delete_removes_attachment_file(self):
         alice = self.client(ALICE)
         self.attach(ALICE, b"some bytes", name="notes.txt")
-        msg = self.events(alice, "message")[-1]
+        msg = self.events(alice, "g_message")[-1]
         chat_dir = self.cfg.upload_dir / "chat"
         self.assertEqual(len(list(chat_dir.iterdir())), 1)
+        bob = self.client(BOB)
+        self.assertTrue(self.g(bob, "report", {"id": msg["id"]})["ok"])
         admin = self.client("admin@example.com")
-        self.assertTrue(admin.emit("admin_delete", {"id": msg["id"]}, callback=True)["ok"])
+        reports = admin.emit("admin_state", callback=True)["reports"]
+        self.assertEqual([r["source"] for r in reports], ["group"])
+        self.assertTrue(admin.emit("admin_report_delete_message", {"id": reports[0]["id"]}, callback=True)["ok"])
         end = time.time() + 5
         while time.time() < end and list(chat_dir.iterdir()):
             time.sleep(0.1)
@@ -342,8 +363,8 @@ class PlusMenuTest(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(), resp.data)
         r = self.attach(MALLORY, b"spam", name="x.txt", conv=conv)
         self.assertEqual(r.status_code, 404)
-        # a group-chat vote/close with a DM message id doesn't reach DMs either
-        self.assertFalse(mallory.emit("vote", {"id": poll["id"], "choice": 0}, callback=True)["ok"])
+        # a group vote with a DM message id doesn't reach DMs either (Mallory isn't in the group: not_found)
+        self.assertEqual(self.g(mallory, "vote", {"id": poll["id"], "choice": 0})["error"], "not_found")
         # and nothing from the DM was ever sent to Mallory's socket
         everything = json.dumps([e.get("args") for e in mallory.get_received()])
         self.assertNotIn(SECRET, everything)
@@ -370,7 +391,7 @@ class PlusMenuTest(unittest.TestCase):
         bob.emit("push_prefs", {"chat": True}, callback=True)
         bob.emit("visibility", {"visible": False})
         conv = self.open_dm(alice, "bob")
-        alice.emit("post", {"type": "poll", "question": SECRET, "options": ["a", "b"]}, callback=True)
+        self.g(alice, "post", {"type": "poll", "question": SECRET, "options": ["a", "b"]}, callback=True)
         alice.emit("dm_post", {"conv": conv, "type": "plan", "title": SECRET, "place": SECRET}, callback=True)
         end = time.time() + 5
         while len(self.captured) < 2 and time.time() < end:

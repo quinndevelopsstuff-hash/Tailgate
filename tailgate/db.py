@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -123,6 +123,7 @@ MIGRATIONS = [
 MIGRATIONS_AFTER = [
     ("dm_messages", "kind", "ALTER TABLE dm_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"),
     ("dm_messages", "data", "ALTER TABLE dm_messages ADD COLUMN data TEXT"),
+    ("dm_reports", "source", "ALTER TABLE dm_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'dm'"),
 ]
 
 SCHEMA_AFTER = """
@@ -299,6 +300,75 @@ CREATE TABLE IF NOT EXISTS dm_msg_votes (
     PRIMARY KEY (message_seq, login, choice)
 );
 
+-- Invite-only group chats (Phase 9). Groups persist; their messages expire.
+CREATE TABLE IF NOT EXISTS groups (
+    id          TEXT    PRIMARY KEY,
+    name        TEXT    NOT NULL,
+    emoji       TEXT    NOT NULL DEFAULT '',
+    owner_login TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id  TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    login     TEXT    NOT NULL,
+    joined_at INTEGER NOT NULL,
+    muted     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, login)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_login ON group_members(login);
+
+CREATE TABLE IF NOT EXISTS group_invites (
+    id            TEXT    PRIMARY KEY,
+    group_id      TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    inviter_login TEXT    NOT NULL,
+    invitee_login TEXT    NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    UNIQUE (group_id, invitee_login)
+);
+CREATE INDEX IF NOT EXISTS idx_group_invites_invitee ON group_invites(invitee_login);
+CREATE INDEX IF NOT EXISTS idx_group_invites_expires ON group_invites(expires_at);
+
+CREATE TABLE IF NOT EXISTS g_messages (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           TEXT    NOT NULL UNIQUE,
+    group_id     TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    author_login TEXT    NOT NULL,
+    body         TEXT    NOT NULL,
+    reply_to     TEXT,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    kind         TEXT    NOT NULL DEFAULT 'text',
+    data         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_g_messages_group ON g_messages(group_id, seq);
+CREATE INDEX IF NOT EXISTS idx_g_messages_expires ON g_messages(expires_at);
+
+CREATE TABLE IF NOT EXISTS g_reactions (
+    message_seq INTEGER NOT NULL REFERENCES g_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    emoji       TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, emoji)
+);
+
+CREATE TABLE IF NOT EXISTS g_reads (
+    group_id   TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    login      TEXT    NOT NULL,
+    read_seq   INTEGER NOT NULL,
+    read_at    INTEGER NOT NULL,
+    PRIMARY KEY (group_id, login)
+);
+
+CREATE TABLE IF NOT EXISTS g_msg_votes (
+    message_seq INTEGER NOT NULL REFERENCES g_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    choice      TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, choice)
+);
+
 CREATE TABLE IF NOT EXISTS push_prefs (
     login TEXT PRIMARY KEY,
     dm    INTEGER NOT NULL DEFAULT 1,
@@ -332,6 +402,14 @@ class Database:
                 cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
                 if column not in cols:
                     conn.execute(ddl)
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
+                # Phase 9: the everyone room is gone. Its messages would expire
+                # within a day anyway; delete them now (reactions, seen and votes
+                # cascade). Their attachment rows are left for the upload sweeper,
+                # which unlinks the files first and then drops the rows.
+                if conn.execute("DELETE FROM messages").rowcount:
+                    self.dirty = True
+                conn.execute("DELETE FROM viewonce_opens WHERE scope = 'main'")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             conn.close()
@@ -451,7 +529,9 @@ class Database:
         """Earliest expires_at of any live group or direct message."""
         with self.tx() as conn:
             r = conn.execute("SELECT MIN(x) FROM (SELECT MIN(expires_at) AS x FROM messages "
-                             "UNION ALL SELECT MIN(expires_at) FROM dm_messages)").fetchone()
+                             "UNION ALL SELECT MIN(expires_at) FROM dm_messages "
+                             "UNION ALL SELECT MIN(expires_at) FROM g_messages "
+                             "UNION ALL SELECT MIN(expires_at) FROM group_invites)").fetchone()
         return r[0] if r else None
 
     def has_short_fuse(self) -> bool:
@@ -459,8 +539,9 @@ class Database:
         with self.tx() as conn:
             return conn.execute(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?) "
-                "OR EXISTS(SELECT 1 FROM dm_messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?)",
-                (t, t)).fetchone()[0] == 1
+                "OR EXISTS(SELECT 1 FROM dm_messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?) "
+                "OR EXISTS(SELECT 1 FROM g_messages WHERE data LIKE '{\"fuse\":%' AND expires_at > ?)",
+                (t, t, t)).fetchone()[0] == 1
 
     # ---- poll votes and plan answers ----------------------------------------
     # The caller checked who may vote (group: any allowed user; DM: a
@@ -605,7 +686,9 @@ class Database:
             return conn.execute(
                 "SELECT a.id, a.storage_name FROM attachments a WHERE a.expires_at <= ? "
                 "OR (a.scope = 'main' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = CAST(a.message_key AS INTEGER))) "
-                "OR (a.scope != 'main' AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = a.message_key))",
+                "OR (a.scope LIKE 'g:%' AND NOT EXISTS (SELECT 1 FROM g_messages x WHERE x.id = a.message_key)) "
+                "OR (a.scope != 'main' AND a.scope NOT LIKE 'g:%' "
+                "    AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = a.message_key))",
                 (now_ms(),)).fetchall()
 
     def delete_attachment_rows(self, ids: list[str]) -> None:
@@ -641,7 +724,9 @@ class Database:
             conn.execute(
                 "DELETE FROM viewonce_opens WHERE "
                 "(scope = 'main' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = CAST(message_key AS INTEGER))) "
-                "OR (scope != 'main' AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = message_key))")
+                "OR (scope LIKE 'g:%' AND NOT EXISTS (SELECT 1 FROM g_messages x WHERE x.id = message_key)) "
+                "OR (scope != 'main' AND scope NOT LIKE 'g:%' "
+                "    AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = message_key))")
 
     def all_attachment_names(self) -> set[str]:
         with self.tx() as conn:
@@ -1046,15 +1131,17 @@ class Database:
 
     # reports
 
-    def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int) -> bool:
+    def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int, source: str = "dm") -> bool:
+        """source: 'dm' or 'group'. Either way only this one message is copied."""
+        assert source in ("dm", "group")
         t = now_ms()
         # The copy never outlives the reported message itself.
         expires = min(t + lifetime_s * 1000, msg["expires_at"])
         with self.tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO dm_reports (reporter, message_id, sender_login, body, message_created_at, "
-                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, expires),
+                "created_at, expires_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, expires, source),
             )
             return cur.rowcount > 0
 
@@ -1065,6 +1152,7 @@ class Database:
             conn.execute(
                 "UPDATE dm_reports SET expires_at = MIN(expires_at, COALESCE("
                 "(SELECT m.expires_at FROM dm_messages m WHERE m.id = dm_reports.message_id), "
+                "(SELECT m.expires_at FROM g_messages m WHERE m.id = dm_reports.message_id), "
                 "message_created_at + ?))",
                 (lifetime_s * 1000,),
             )
@@ -1074,10 +1162,12 @@ class Database:
             return conn.execute(
                 "SELECT r.*, su.display_name AS s_display_name, su.nickname AS s_nickname, "
                 "ru.display_name AS r_display_name, ru.nickname AS r_nickname, "
-                "EXISTS (SELECT 1 FROM dm_messages m WHERE m.id = r.message_id AND m.expires_at > ?) AS alive "
+                "CASE WHEN r.source = 'group' "
+                "     THEN EXISTS (SELECT 1 FROM g_messages m WHERE m.id = r.message_id AND m.expires_at > ?) "
+                "     ELSE EXISTS (SELECT 1 FROM dm_messages m WHERE m.id = r.message_id AND m.expires_at > ?) END AS alive "
                 "FROM dm_reports r LEFT JOIN users su ON su.login = r.sender_login "
                 "LEFT JOIN users ru ON ru.login = r.reporter WHERE r.expires_at > ? ORDER BY r.id DESC",
-                (now_ms(), now_ms()),
+                (now_ms(), now_ms(), now_ms()),
             ).fetchall()
 
     def dm_get_report(self, report_id: int) -> sqlite3.Row | None:
@@ -1117,6 +1207,339 @@ class Database:
             self.dirty = True
             self.checkpoint()
         return gone, convs, reports
+
+    # ---- groups (Phase 9) ------------------------------------------------------
+    # Like the DM section: nothing here checks WHO is asking. groups.py proves
+    # current membership (g_member) before calling any of these, and every
+    # message lookup is scoped to its group, so an id from one group is
+    # useless in another.
+
+    _G_SELECT = (
+        "SELECT m.seq, m.id, m.group_id, m.author_login, m.body, m.reply_to, m.created_at, m.expires_at, "
+        "m.kind, m.data, u.display_name, u.nickname, "
+        f"o.id AS r_id, substr(o.body, 1, {REPLY_SNIPPET + 1}) AS r_body, o.author_login AS r_author, "
+        "o.expires_at AS r_expires, ou.display_name AS r_display_name, ou.nickname AS r_nickname "
+        "FROM g_messages m "
+        "LEFT JOIN users u ON u.login = m.author_login "
+        "LEFT JOIN g_messages o ON o.id = m.reply_to AND o.group_id = m.group_id "
+        "LEFT JOIN users ou ON ou.login = o.author_login "
+    )
+
+    @staticmethod
+    def _g_count_for(conn, login: str) -> int:
+        return conn.execute("SELECT COUNT(*) FROM group_members WHERE login = ?", (login,)).fetchone()[0]
+
+    @staticmethod
+    def _g_size(conn, group_id: str) -> int:
+        return conn.execute("SELECT COUNT(*) FROM group_members WHERE group_id = ?", (group_id,)).fetchone()[0]
+
+    def g_create(self, owner: str, name: str, emoji: str, max_groups: int) -> tuple[sqlite3.Row | None, str | None]:
+        t = now_ms()
+        with self.tx() as conn:
+            if self._g_count_for(conn, owner) >= max_groups:
+                return None, "too_many_groups"
+            gid = secrets.token_urlsafe(18)
+            conn.execute("INSERT INTO groups (id, name, emoji, owner_login, created_at) VALUES (?, ?, ?, ?, ?)",
+                         (gid, name, emoji, owner, t))
+            conn.execute("INSERT INTO group_members (group_id, login, joined_at) VALUES (?, ?, ?)", (gid, owner, t))
+            return conn.execute("SELECT * FROM groups WHERE id = ?", (gid,)).fetchone(), None
+
+    def g_get(self, group_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
+
+    def g_member(self, group_id: str, login: str) -> sqlite3.Row | None:
+        """The membership row, or None. THE membership check."""
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM group_members WHERE group_id = ? AND login = ?",
+                                (group_id, login)).fetchone()
+
+    def g_members(self, group_id: str) -> list[sqlite3.Row]:
+        """Longest-standing first."""
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT gm.login, gm.joined_at, gm.muted, u.display_name, u.nickname FROM group_members gm "
+                "LEFT JOIN users u ON u.login = gm.login WHERE gm.group_id = ? ORDER BY gm.joined_at, gm.rowid",
+                (group_id,)).fetchall()
+
+    def g_member_logins(self, group_id: str) -> list[str]:
+        return [r["login"] for r in self.g_members(group_id)]
+
+    def g_groups_of(self, login: str) -> list[str]:
+        with self.tx() as conn:
+            return [r[0] for r in conn.execute("SELECT group_id FROM group_members WHERE login = ?", (login,))]
+
+    def g_all_member_logins(self) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT DISTINCT login FROM group_members")}
+
+    def g_list(self, login: str) -> list[sqlite3.Row]:
+        """The login's groups, latest activity first, with the last live
+        message and whether there's anything unread."""
+        t = now_ms()
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT g.id, g.name, g.emoji, g.owner_login, gm.joined_at, gm.muted, "
+                "(SELECT COUNT(*) FROM group_members x WHERE x.group_id = g.id) AS members, "
+                "m.id AS last_id, substr(m.body, 1, 121) AS last_body, m.author_login AS last_author, "
+                "m.kind AS last_kind, m.created_at AS last_created, m.expires_at AS last_expires, "
+                "EXISTS (SELECT 1 FROM g_messages x WHERE x.group_id = g.id AND x.expires_at > ? "
+                "        AND x.author_login != ? AND x.kind != 'system' AND x.seq > COALESCE("
+                "        (SELECT r.read_seq FROM g_reads r WHERE r.group_id = g.id AND r.login = ?), 0)) AS unread, "
+                "COALESCE(m.created_at, MAX(gm.joined_at, g.created_at)) AS activity "
+                "FROM group_members gm JOIN groups g ON g.id = gm.group_id "
+                "LEFT JOIN g_messages m ON m.seq = (SELECT MAX(y.seq) FROM g_messages y "
+                "                                   WHERE y.group_id = g.id AND y.expires_at > ?) "
+                "WHERE gm.login = ? ORDER BY activity DESC, g.id",
+                (t, login, login, t, login)).fetchall()
+
+    def g_rename(self, group_id: str, name: str, emoji: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE groups SET name = ?, emoji = ? WHERE id = ?", (name, emoji, group_id))
+
+    def g_set_muted(self, group_id: str, login: str, muted: bool) -> bool:
+        with self.tx() as conn:
+            return conn.execute("UPDATE group_members SET muted = ? WHERE group_id = ? AND login = ?",
+                                (1 if muted else 0, group_id, login)).rowcount > 0
+
+    def g_remove_member(self, group_id: str, login: str) -> dict:
+        """Take login out of the group. If they owned it, ownership passes to
+        the longest-standing member; if nobody is left, the group is deleted
+        with everything in it (messages, reactions, votes, reads and invites
+        cascade; the upload sweeper then unlinks its attachments).
+        Returns {"removed", "new_owner", "deleted"}."""
+        out = {"removed": False, "new_owner": None, "deleted": False}
+        with self.tx() as conn:
+            g = conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
+            if g is None or conn.execute("DELETE FROM group_members WHERE group_id = ? AND login = ?",
+                                         (group_id, login)).rowcount == 0:
+                return out
+            out["removed"] = True
+            conn.execute("DELETE FROM g_reads WHERE group_id = ? AND login = ?", (group_id, login))
+            nxt = conn.execute("SELECT login FROM group_members WHERE group_id = ? ORDER BY joined_at, rowid LIMIT 1",
+                               (group_id,)).fetchone()
+            if nxt is None:
+                conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+                out["deleted"] = True
+            elif g["owner_login"] == login:
+                conn.execute("UPDATE groups SET owner_login = ? WHERE id = ?", (nxt[0], group_id))
+                out["new_owner"] = nxt[0]
+        self.dirty = True
+        self.checkpoint()
+        return out
+
+    def g_delete(self, group_id: str) -> bool:
+        with self.tx() as conn:
+            deleted = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,)).rowcount > 0
+        if deleted:
+            self.dirty = True
+            self.checkpoint()
+        return deleted
+
+    # invites
+
+    def g_invite(self, group_id: str, inviter: str, invitee: str, lifetime_s: int,
+                 max_members: int) -> tuple[sqlite3.Row | None, str | None]:
+        t = now_ms()
+        with self.tx() as conn:
+            if conn.execute("SELECT 1 FROM group_members WHERE group_id = ? AND login = ?",
+                            (group_id, invitee)).fetchone():
+                return None, "already_member"
+            conn.execute("DELETE FROM group_invites WHERE group_id = ? AND invitee_login = ? AND expires_at <= ?",
+                         (group_id, invitee, t))
+            if conn.execute("SELECT 1 FROM group_invites WHERE group_id = ? AND invitee_login = ?",
+                            (group_id, invitee)).fetchone():
+                return None, "already_invited"
+            if self._g_size(conn, group_id) >= max_members:
+                return None, "group_full"
+            inv_id = secrets.token_urlsafe(18)
+            conn.execute("INSERT INTO group_invites (id, group_id, inviter_login, invitee_login, created_at, expires_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (inv_id, group_id, inviter, invitee, t, t + lifetime_s * 1000))
+            return conn.execute("SELECT * FROM group_invites WHERE id = ?", (inv_id,)).fetchone(), None
+
+    def g_invites_for(self, login: str) -> list[sqlite3.Row]:
+        """Live invites TO login: only what the invite card shows."""
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT i.id, i.group_id, i.inviter_login, i.created_at, i.expires_at, g.name, g.emoji, "
+                "u.display_name AS i_display_name, u.nickname AS i_nickname, "
+                "(SELECT COUNT(*) FROM group_members x WHERE x.group_id = g.id) AS members "
+                "FROM group_invites i JOIN groups g ON g.id = i.group_id "
+                "LEFT JOIN users u ON u.login = i.inviter_login "
+                "WHERE i.invitee_login = ? AND i.expires_at > ? ORDER BY i.created_at DESC",
+                (login, now_ms())).fetchall()
+
+    def g_pending_invitees(self, group_id: str) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT invitee_login FROM group_invites WHERE group_id = ? AND expires_at > ?", (group_id, now_ms()))}
+
+    def g_accept_invite(self, inv_id: str, login: str, max_members: int,
+                        max_groups: int) -> tuple[sqlite3.Row | None, str | None]:
+        t = now_ms()
+        with self.tx() as conn:
+            inv = conn.execute("SELECT * FROM group_invites WHERE id = ? AND invitee_login = ? AND expires_at > ?",
+                               (inv_id, login, t)).fetchone()
+            if inv is None:
+                return None, "not_found"
+            gid = inv["group_id"]
+            if not conn.execute("SELECT 1 FROM group_members WHERE group_id = ? AND login = ?", (gid, login)).fetchone():
+                if self._g_size(conn, gid) >= max_members:
+                    return None, "group_full"
+                if self._g_count_for(conn, login) >= max_groups:
+                    return None, "too_many_groups"
+                conn.execute("INSERT INTO group_members (group_id, login, joined_at) VALUES (?, ?, ?)", (gid, login, t))
+            conn.execute("DELETE FROM group_invites WHERE id = ?", (inv_id,))
+            return conn.execute("SELECT * FROM groups WHERE id = ?", (gid,)).fetchone(), None
+
+    def g_decline_invite(self, inv_id: str, login: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute("DELETE FROM group_invites WHERE id = ? AND invitee_login = ?",
+                                (inv_id, login)).rowcount > 0
+
+    def g_delete_invites_to(self, login: str) -> int:
+        with self.tx() as conn:
+            return conn.execute("DELETE FROM group_invites WHERE invitee_login = ?", (login,)).rowcount
+
+    # messages
+
+    def g_add_message(self, group_id: str, author: str, body: str, lifetime_s: int,
+                      reply_to: str | None = None, *, kind: str = "text", data: str | None = None,
+                      attachment: dict | None = None) -> sqlite3.Row | None:
+        """Insert a group message. Returns None if reply_to isn't a live
+        message in the SAME group (or the group is gone)."""
+        t = now_ms()
+        expires = t + lifetime_s * 1000
+        with self.tx() as conn:
+            if conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone() is None:
+                return None
+            if reply_to is not None and conn.execute(
+                "SELECT 1 FROM g_messages WHERE id = ? AND group_id = ? AND expires_at > ?", (reply_to, group_id, t),
+            ).fetchone() is None:
+                return None
+            public_id = secrets.token_urlsafe(9)
+            cur = conn.execute(
+                "INSERT INTO g_messages (id, group_id, author_login, body, reply_to, created_at, expires_at, kind, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (public_id, group_id, author, body, reply_to, t, expires, kind, data))
+            seq = cur.lastrowid
+            if attachment is not None:
+                self._insert_attachment(conn, attachment, "g:" + group_id, public_id, author, t, expires)
+            if kind != "system":
+                self._g_mark_read(conn, group_id, author, seq, t)
+            return conn.execute(self._G_SELECT + "WHERE m.seq = ?", (seq,)).fetchone()
+
+    def g_history(self, group_id: str, limit: int) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                self._G_SELECT + "WHERE m.group_id = ? AND m.expires_at > ? ORDER BY m.seq DESC LIMIT ?",
+                (group_id, now_ms(), limit)).fetchall()
+        return list(reversed(rows))
+
+    def g_get_message(self, group_id: str, msg_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute(self._G_SELECT + "WHERE m.id = ? AND m.group_id = ? AND m.expires_at > ?",
+                                (msg_id, group_id, now_ms())).fetchone()
+
+    def g_reactions_for(self, group_id: str) -> dict[str, dict[str, list[str]]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT m.id AS message_id, r.login, r.emoji FROM g_reactions r JOIN g_messages m ON m.seq = r.message_seq "
+                "WHERE m.group_id = ? AND m.expires_at > ? ORDER BY r.created_at", (group_id, now_ms())).fetchall()
+        return _group_reactions(rows)
+
+    def g_toggle_reaction(self, group_id: str, msg_id: str, login: str, emoji: str) -> dict[str, list[str]] | None:
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute("SELECT seq FROM g_messages WHERE id = ? AND group_id = ? AND expires_at > ? "
+                               "AND kind != 'system'", (msg_id, group_id, t)).fetchone()
+            if row is None:
+                return None
+            seq = row[0]
+            if conn.execute("DELETE FROM g_reactions WHERE message_seq = ? AND login = ? AND emoji = ?",
+                            (seq, login, emoji)).rowcount == 0:
+                conn.execute("INSERT INTO g_reactions (message_seq, login, emoji, created_at) VALUES (?, ?, ?, ?)",
+                             (seq, login, emoji, t))
+            rows = conn.execute("SELECT ? AS message_id, login, emoji FROM g_reactions WHERE message_seq = ? "
+                                "ORDER BY created_at", (msg_id, seq)).fetchall()
+        return _group_reactions(rows).get(msg_id, {})
+
+    def g_vote(self, group_id: str, msg_id: str, login: str, check) -> tuple[sqlite3.Row | None, dict, str | None]:
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(self._G_SELECT + "WHERE m.id = ? AND m.group_id = ? AND m.expires_at > ?",
+                               (msg_id, group_id, t)).fetchone()
+            if row is None:
+                return None, {}, "not_found"
+            choice, multi = check(row["kind"], row["data"])
+            self._apply_vote(conn, "g_msg_votes", "message_seq", row["seq"], login, choice, multi, t)
+            rows = conn.execute("SELECT ? AS message_id, login, choice FROM g_msg_votes WHERE message_seq = ? "
+                                "ORDER BY created_at", (msg_id, row["seq"])).fetchall()
+        return row, _group_votes(rows).get(msg_id, {}), None
+
+    def g_votes_for(self, group_id: str) -> dict[str, dict[str, list[str]]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT m.id AS message_id, v.login, v.choice FROM g_msg_votes v JOIN g_messages m ON m.seq = v.message_seq "
+                "WHERE m.group_id = ? AND m.expires_at > ? ORDER BY v.created_at", (group_id, now_ms())).fetchall()
+        return _group_votes(rows)
+
+    def g_set_message_data(self, group_id: str, msg_id: str, data: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE g_messages SET data = ? WHERE id = ? AND group_id = ?", (data, msg_id, group_id))
+
+    @staticmethod
+    def _g_mark_read(conn, group_id: str, login: str, seq: int, t: int) -> int:
+        return conn.execute(
+            "INSERT INTO g_reads (group_id, login, read_seq, read_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(group_id, login) DO UPDATE SET read_seq = excluded.read_seq, read_at = excluded.read_at "
+            "WHERE excluded.read_seq > g_reads.read_seq", (group_id, login, seq, t)).rowcount
+
+    def g_set_read(self, group_id: str, login: str, msg_id: str) -> bool:
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute("SELECT seq FROM g_messages WHERE id = ? AND group_id = ? AND expires_at > ?",
+                               (msg_id, group_id, t)).fetchone()
+            if row is None:
+                return False
+            return self._g_mark_read(conn, group_id, login, row[0], t) > 0
+
+    def g_seen_map(self, group_id: str) -> dict[str, str]:
+        """{member login: id of the newest live message they've read}."""
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT r.login, (SELECT m.id FROM g_messages m WHERE m.group_id = r.group_id AND m.expires_at > ? "
+                "                 AND m.seq <= r.read_seq ORDER BY m.seq DESC LIMIT 1) AS mid "
+                "FROM g_reads r JOIN group_members gm ON gm.group_id = r.group_id AND gm.login = r.login "
+                "WHERE r.group_id = ?", (now_ms(), group_id)).fetchall()
+        return {r["login"]: r["mid"] for r in rows if r["mid"]}
+
+    def g_delete_message(self, msg_id: str) -> str | None:
+        """Delete one group message (admin acting on a report). Returns its group."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT group_id FROM g_messages WHERE id = ?", (msg_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM g_messages WHERE id = ?", (msg_id,))
+        self.dirty = True
+        self.checkpoint()
+        return row[0]
+
+    def g_delete_expired(self) -> tuple[dict[str, list[str]], int]:
+        """Real deletes of expired group messages and invites. Groups persist.
+        Returns ({group: [message ids]}, expired invite count)."""
+        t = now_ms()
+        with self.tx() as conn:
+            gone: dict[str, list[str]] = {}
+            for r in conn.execute("SELECT group_id, id FROM g_messages WHERE expires_at <= ?", (t,)):
+                gone.setdefault(r[0], []).append(r[1])
+            if gone:
+                conn.execute("DELETE FROM g_messages WHERE expires_at <= ?", (t,))
+            invites = conn.execute("DELETE FROM group_invites WHERE expires_at <= ?", (t,)).rowcount
+        if gone or invites:
+            self.dirty = True
+            self.checkpoint()
+        return gone, invites
 
     # ---- maintenance -----------------------------------------------------
 
@@ -1197,7 +1620,8 @@ class Database:
         with self.tx() as conn:
             r = conn.execute("SELECT dm, chat, story FROM push_prefs WHERE login = ?", (login,)).fetchone()
         if r is None:
-            return {"dm": True, "chat": False, "story": False}   # defaults
+            # defaults: groups are invite-only, so their messages notify unless muted
+            return {"dm": True, "chat": True, "story": False}
         return {"dm": bool(r["dm"]), "chat": bool(r["chat"]), "story": bool(r["story"])}
 
     def push_set_prefs(self, login: str, prefs: dict[str, bool]) -> dict[str, bool]:

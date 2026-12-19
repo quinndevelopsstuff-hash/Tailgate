@@ -1,5 +1,5 @@
-// Tailgate DMs tab: conversation list, one open conversation (a second chat
-// view that shares the group chat's bubbles, composer and long-press menu),
+// Orbit DMs tab: conversation list, one open conversation (a chat
+// view that shares the group view's bubbles, composer and long-press menu),
 // new-message picker, block/unblock, report, and the unread badge.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
 (() => {

@@ -1,13 +1,14 @@
 # Orbit
 
-A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. In its last hours a message slowly fades ("cooling embers"), and then it's deleted for real.
+A private, friends-only chat app (invite-only group chats and one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. In its last hours a message slowly fades ("cooling embers"), and then it's deleted for real.
 
 Internally the code, service and config are still named tailgate; that's intentional.
 
 **What it does:**
-- Live group chat with iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
+- **Invite-only group chats:** anyone can start a group (a name and an optional emoji) and invite people from the guest list. Only members see a group; an invitee sees just the invite card until they accept. There's no everyone room. See "Groups and invites" below.
+- iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
 - An iOS "Liquid Glass" look on charcoal: one header row with the online pill (your friends' initials) on the left, the orange title centered and your account button on the right, plus a floating glass composer and tab bar that messages scroll under.
-- **The "+" menu** in the composer (group chat and DMs): **Camera**, **Attach file** (photos, videos or any file, shown inline or as a download card), **View once** (a photo each person can open one time), **Voice message** (up to 2 minutes), **Poll**, **Plan** (In / Maybe / Out), **Short fuse** (the next message burns out in 10 minutes, 1 hour or 6 hours), **Dice & coin** (rolled by the server) and **Doodle** (draw with your finger and send it). See "The + menu" below.
+- **The "+" menu** in the composer (groups and DMs): **Camera**, **Attach file** (photos, videos or any file, shown inline or as a download card), **View once** (a photo each person can open one time), **Voice message** (up to 2 minutes), **Poll**, **Plan** (In / Maybe / Out), **Short fuse** (the next message burns out in 10 minutes, 1 hour or 6 hours), **Dice & coin** (rolled by the server) and **Doodle** (draw with your finger and send it). See "The + menu" below.
 - Emoji reactions: long-press a message, or hover on desktop.
 - Replies: swipe right, or use the reply button. If the original has burned out, the quote says "original message expired".
 - Typing indicators: a gray bubble with three dots.
@@ -16,8 +17,8 @@ Internally the code, service and config are still named tailgate; that's intenti
 - House rules that everyone agrees to on their first visit.
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
-- An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
-- **Notifications:** optional web push for new DMs (on by default once enabled), group messages and stories (off by default). Notifications never contain what was said, who said it, file names or anything else: just "New DM", "New message in the chat" or "New story".
+- An admin page for deleting files and stories, handling reported messages, and managing the guest list. The admin can't read DMs or groups; they only see a message someone reports.
+- **Notifications:** optional web push for DMs and group invites, messages in your groups (both on by default once enabled, and each group can be muted) and stories (off by default). Notifications never contain what was said, who said it, the group's name, file names or anything else: just "New DM", "New group invite", "New message in a group" or "New story".
 - **Home Screen app only:** everyone, the admin included, adds Orbit to their Home Screen and opens it from there. In a normal browser tab they get an "Install Orbit" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
@@ -166,12 +167,12 @@ Notifications need iOS 16.4 or newer and the Home Screen app **added from Safari
 
 1. Open Orbit from the Home Screen.
 2. Tap the person icon, then **Enable notifications**, then **Allow** when iOS asks.
-3. Choose what to be notified about: **Direct messages to me** (on), **Group chat messages** (off) and **New stories** (off).
+3. Choose what to be notified about: **Direct messages and group invites** (on), **Messages in my groups** (on) and **New stories** (off). To silence one noisy group, open it, tap **⋯** and turn on **Mute notifications**.
 4. Tap **Send test notification** and close Orbit. It arrives in about 5 seconds.
 
 Each phone or computer is turned on separately. **Turn off notifications** turns it off for that device only. If iOS never asked, or you tapped Don't Allow, turn it on in the iPhone Settings app under **Notifications**, then **Orbit**.
 
-Notifications are deliberately empty: just "New DM", "New message in the chat" or "New story". Nothing about who wrote what. You don't get one while Orbit is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Orbit on the right tab, and the app then loads the real messages over Tailscale as usual.
+Notifications are deliberately empty: just "New DM", "New group invite", "New message in a group" or "New story". Nothing about who wrote what. You don't get one while Orbit is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Orbit on the right tab, and the app then loads the real messages over Tailscale as usual.
 
 **The Pi must be able to reach Apple's push service.** Notifications go from the Pi to Apple (or Google/Mozilla for other phones), not over Tailscale. Your Pi uses its own Unbound DNS with a blocklist, so check the name resolves:
 
@@ -244,6 +245,22 @@ Everyone sees a full-screen "Welcome to Orbit" card with the rules on their firs
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading from Phase 8 (groups replace the everyone room)
+
+Phase 9 replaces the group-wide chat with **invite-only groups**. No new dependencies. On the first start the database upgrades itself: it adds the group tables and **deletes the old everyone-room messages** (they'd burn out within a day anyway), and their attachments are removed from disk by the next cleanup pass. DMs, Stories, Files and the house rules are untouched, so nobody has to agree again. Pull and restart:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+Then check it started cleanly:
+
+```bash
+sudo journalctl -u tailgate -n 30 --no-pager
+```
+
+Optional: the group limits are in a new `[groups]` section (see Configuration). Without it you get 50 members per group and 50 groups per person. Everyone's notification settings carry over, and "Messages in my groups" is now on by default for anyone who never changed it.
 
 ### Upgrading to the Orbit name
 
@@ -430,9 +447,24 @@ sudo systemctl restart tailgate
 cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo systemctl restart tailgate
 ```
 
+## Groups and invites
+
+There's no everyone room. The **Chats** tab (the first tab) holds your **Invites** at the top, then your groups, newest activity first: emoji, name, the last message, an unread dot and how long the last message has left.
+
+- **Start a group:** tap **New group**, give it a name (up to 40 characters) and, if you like, one emoji, and tick the people to invite. You're its owner.
+- **Invites:** each person you pick gets an invite card: the group's name and emoji, who invited them and how many members it has. Nothing else (no messages, no member list) until they tap **Accept**. **Decline** quietly deletes the invite; nobody is told. An invite expires after 24 hours. You can't invite someone who blocked you or whom you blocked, someone already in the group, or someone already invited.
+- **Inside a group:** the same chat as DMs, with everything from the "+" menu, reactions, replies, typing dots and "Seen by". Tap **⋯** in the group's header for the info sheet: the members, **Invite people** (any member can invite), **Mute notifications** for that group, and **Leave group**.
+- **The owner** also gets **Save name and emoji**, **Remove** next to each member, and **Delete group**, which deletes all its messages, photos and files from the Pi.
+- **Leaving:** anyone can leave. If the owner leaves, the member who has been in the group longest becomes the owner. When the last member leaves, the group is deleted with everything in it.
+- **System lines** like "Sam joined", "Jordan was removed" or "Alex renamed the group" show in the chat and burn out like messages. The group itself stays until it's deleted.
+- **Removed from Orbit:** taking someone off the guest list takes them out of every group and deletes their pending invites.
+- **Limits:** 50 members per group and 50 groups per person (see `[groups]` under Configuration). Invites can outnumber the free seats; accepting only works while there's room.
+
+Online (the pill), Stories and Files are still shared by everyone on Orbit.
+
 ## The + menu
 
-Tap **+** in the composer, in the group chat or in a DM. A menu slides up; tap outside it or press Escape to close it. Everything you post from it burns out after 24 hours like any other message (short fuse sooner), and in a DM only the two of you can see it, vote on it or download it.
+Tap **+** in the composer, in a group or in a DM. A menu slides up; tap outside it or press Escape to close it. Everything you post from it burns out after 24 hours like any other message (short fuse sooner), and only the group's members (or the two of you, in a DM) can see it, vote on it or download it.
 
 | Item | What it does | Limits |
 |---|---|---|
@@ -468,7 +500,7 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 | `chat.vacuum_interval_minutes` | `60` | How often to VACUUM, if anything was deleted |
 | `chat.max_message_length` | `2000` | Characters |
 | `chat.rate_limit_count` / `rate_limit_window_seconds` | `10` / `10` | Per-user message rate limit |
-| `chat.history_limit` | `300` | Messages loaded when the page opens |
+| `chat.history_limit` | `300` | Messages loaded when you open a group or DM |
 | `rules.version` | `3` | Bump to make everyone agree to the rules again |
 | `rules.file` | `rules.md` | The rules text. Falls back to `rules.example.md` if missing |
 | `uploads.dir` | `<data dir>/uploads` | Upload folder. Normally set with `TAILGATE_UPLOAD_DIR` in the systemd unit instead. If set, it must already exist |
@@ -480,9 +512,11 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 | `uploads.story_videos_per_day` | `10` | Story videos per person per rolling 24 hours |
 | `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
 | `app.require_standalone` | `true` | Only run as the installed Home Screen app, for everyone including the admin. A browser tab shows the install page (only `/admin` works there). A UX nudge, not a security control |
+| `groups.max_members` | `50` | Most members in one group (the owner counts). Checked when inviting and when accepting |
+| `groups.max_groups_per_user` | `50` | Most groups one person can be in. Checked when creating a group and when accepting an invite |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
-Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat attachments use the Files tab's limits (`uploads.max_file_mb`, and `uploads.file_quota_mb` covers both together). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
+Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat attachments use the Files tab's limits (`uploads.max_file_mb`, and `uploads.file_quota_mb` covers both together). DMs and groups share one rate limit: messages sent anywhere count toward the same per-person budget.
 
 Environment variables:
 
@@ -496,13 +530,13 @@ Do all of this after setup.
 
 **A. From your phone**
 
-1. Add Orbit to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Orbit** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the large orange **Orbit** title, the **ONLINE** pill with your initials and `1` under it, and the floating tab bar (Chat / DMs / Stories / Files, with only the current tab's name showing).
-2. Send a message. It should appear in a blue bubble, with a timestamp such as `Today 7:42 PM` above it. There's no countdown on bubbles: long-press it and the menu's last line says `Expires in 23h`.
+1. Add Orbit to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Orbit** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the large orange **Orbit** title, the **ONLINE** pill with your initials and `1` under it, and the floating tab bar (Chats / DMs / Stories / Files, with only the current tab's name showing).
+2. Tap **New group**, name it (say "Test"), and create it without inviting anyone. It opens with the line "*You* created the group". Send a message. It should appear in a blue bubble, with a timestamp such as `Today 7:42 PM` above it. There's no countdown on bubbles: long-press it and the menu's last line says `Expires in 23h`.
 3. Tap the **ONLINE** pill to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
 5. Send 11 messages very fast. You should get "Easy there, slow down a sec."
 6. The tab bar should sit just above the home indicator, with no gap at the top or bottom. Section L tests the Home Screen app in detail.
-7. Open it on a second device (a laptop on your tailnet works). Messages should appear live on both.
+7. Open it on a second device (a laptop on your tailnet works), open the same group there, and messages should appear live on both.
 
 **B. Simulate a non-allowlisted user**
 
@@ -535,7 +569,7 @@ To see the same pages on your phone, temporarily lock yourself out:
    sudo systemctl restart tailgate
    ```
 
-3. Reload the phone and send a message. It visibly fades over the next two minutes (down to about half opacity), and its long-press menu says `Expires in 2m`, then `1m`.
+3. Reload the phone and send a message in a group. It visibly fades over the next two minutes (down to about half opacity), and its long-press menu says `Expires in 2m`, then `1m`.
 4. About 2 minutes later it disappears on every open device, without a reload. The log shows `Expired 1 message(s)`:
 
    ```bash
@@ -545,18 +579,18 @@ To see the same pages on your phone, temporarily lock yourself out:
 5. Confirm it's really gone from the database:
 
    ```bash
-   .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select count(*) from messages').fetchone()[0])"
+   .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select count(*) from g_messages').fetchone()[0])"
    ```
 
 6. Set `message_lifetime_minutes = 1440` again and restart. Messages keep the expiry they were created with, so test messages still expire after 2 minutes.
 
 **D. Admin**
 
-Open `/admin`. Delete a message: it vanishes from everyone's chat at once, along with its reactions. Remove a friend: they're disconnected immediately, and on reload they see the not-invited page.
+Open `/admin`. There's no message list: the admin only sees messages someone reported (test plan K step 8 and P step 9). Remove a friend: they're disconnected immediately, and on reload they see the not-invited page.
 
 **E. Reactions, replies, typing, seen**
 
-Use two devices, for example your phone plus a laptop, or a friend.
+Use two devices, for example your phone plus a laptop, or a friend, both in the same group.
 
 1. Long-press a message on the phone (or hover it on the laptop and click the smiley). Pick 🔥. A `🔥 1` chip appears on the bubble's bottom corner on both screens, outlined in blue on yours. Tap the chip to remove your reaction.
 2. Swipe a message to the right on the phone (or click the reply arrow on the laptop). A "Replying to …" bar appears. Send, and the reply bubble shows a quote of the original on top, with a blue bar. Tap the quote to jump to the original.
@@ -565,7 +599,7 @@ Use two devices, for example your phone plus a laptop, or a friend.
 5. Run the 2-minute expiry test (C) with a reply and a reaction in place. When the original burns out, the reply's quote changes to "original message expired". When everything has expired, the reactions and seen data are gone too:
 
    ```bash
-   .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/tailgate.db'); print([c.execute(f'select count(*) from {t}').fetchone()[0] for t in ('messages','reactions','seen')])"
+   .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/tailgate.db'); print([c.execute(f'select count(*) from {t}').fetchone()[0] for t in ('g_messages','g_reactions','g_reads')])"
    ```
 
 **F. House rules**
@@ -652,8 +686,8 @@ Use two devices signed in as two different friends (for example your phone and a
 
 1. **Start a DM.** On device 1 tap the **ONLINE** pill, then tap the other person's name. Or open **DMs**, tap **New message** and pick them. The conversation opens with their name and a back button at the top. Send a message.
 2. **Unread.** On device 2 an orange badge with `1` appears on the **DMs** tab. Open DMs: the conversation shows the sender's name, the message preview, `23h left` and a blue dot. Open it, and the badge and dot go away. Device 1 shows **Seen** under the message.
-3. **Extras.** Long-press a message for reactions, Reply and Copy. On the *other* person's messages there's also **Report**, but not on your own. Swipe to reply, and watch for the typing dots. It all works like the group chat, but only the two of you see it.
-4. **A third person can't see it.** Sign in as a third friend (or ask one). Their DMs tab is empty, there's no badge, and nothing from the DM shows up in the group chat.
+3. **Extras.** Long-press a message for reactions, Reply and Copy. On the *other* person's messages there's also **Report**, but not on your own. Swipe to reply, and watch for the typing dots. It all works like a group, but only the two of you see it.
+4. **A third person can't see it.** Sign in as a third friend (or ask one). Their DMs tab is empty, there's no badge, and nothing from the DM shows up in any group.
 5. **A third person can't get in by forging requests either.** On the Pi, temporarily add a fake login to the guest list (`mallory@example.com`) on the Admin page. Then list the conversation ids:
 
    ```bash
@@ -675,7 +709,7 @@ Use two devices signed in as two different friends (for example your phone and a
 
    That should print `[0, 0, 0, 0, 0]`. Put the lifetime back afterwards.
 7. **Block and unblock.** On device 2 open the conversation, tap **⋯**, then **Block**. The conversation disappears from device 2's list. On device 1, sending now fails with "You can't message …", and the message box is replaced by a note. On device 2, open the menu (person icon). **Blocked people** lists device 1's person. Tap **Unblock**, and the conversation comes back and messages flow again.
-8. **Report.** On device 2 long-press one of device 1's messages and tap **Report**, then confirm. On the Admin page, **Reported DMs** shows that one message, who sent it, when, and who reported it. Nothing else from the conversation appears. **Delete message** removes it from both devices. **Dismiss** just clears the report. Reports disappear after 24 hours on their own.
+8. **Report.** On device 2 long-press one of device 1's messages and tap **Report**, then confirm. On the Admin page, **Reported messages** shows "DM from …" with that one message, who sent it, when, and who reported it. Nothing else from the conversation appears. **Delete message** removes it from both devices. **Dismiss** just clears the report. Reports disappear after 24 hours on their own.
 9. **Removing a user cuts off their DMs.** On the Admin page, remove device 2's person (or delete their line from `allowlist.txt`). Device 2 is disconnected within a few seconds. On device 1 the conversation shows "user removed" and can still be read until it burns out, but the message box is gone. Add them back afterwards if you like.
 
 **L. Home Screen app**
@@ -699,7 +733,7 @@ Use an iPhone on iOS 16.4+ with Orbit added from Safari, signed in as a friend (
 1. **Test notification with the app closed.** On device 2 tap the person icon, then **Enable notifications**, then **Allow**. Tap **Send test notification**, then swipe Orbit away to close it. Within about 5 seconds "Orbit: Test notification" appears.
 2. **A DM arrives with Tailscale off and says nothing.** On device 2, close Orbit and turn **Tailscale off**. From device 1, send device 2 a DM. Device 2 gets a notification that says only **Orbit**, **New DM**: no name, no text. (It comes through Apple, so it doesn't need Tailscale. Tapping it opens Orbit, which needs Tailscale back on to load the message.) Turn Tailscale back on.
 3. **Nothing while the app is open.** Keep Orbit open on screen on device 2 and send it a DM from device 1: no notification. Lock the phone or switch apps and send another: it arrives.
-4. **Group and story toggles.** With **Group chat messages** off, a group message from device 1 gives device 2 no notification. Turn it on, close the app, and send another: "New message in the chat". Do the same with **New stories** and a story: "New story". Send 5 group messages quickly: one notification, not five.
+4. **Group, invite and story toggles.** Invite device 2 to a group from device 1 while device 2 is closed: "New group invite", nothing more. With **Messages in my groups** off, a message in a shared group gives device 2 no notification. Turn it on, close the app, and send another: "New message in a group" (no group name). Turn on **Mute notifications** in that group's info sheet and send again: nothing. Unmute. Do the same with **New stories** and a story: "New story". Send 5 group messages quickly: one notification, not five.
 5. **Blocking.** If device 2 blocks device 1's person, nothing device 1 sends notifies device 2. Unblock afterwards.
 6. **The badge.** With an unread DM, the Orbit icon shows a badge with the number of unread conversations. Read it, and the badge goes away.
 7. **Removing a user stops their pushes.** On the Admin page, remove device 2's person. The log shows `Deleted 1 push subscription(s) of a removed user`, and nothing more is sent to that phone. This counts the subscriptions left for them (should print 0; put their login in place of the example):
@@ -720,8 +754,8 @@ Use an iPhone on iOS 16.4+ with Orbit added from Safari, signed in as a friend (
 
 Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 
-1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Orbit** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
-2. **Glass.** Scroll the chat up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
+1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Orbit** on Chats, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
+2. **Glass.** Open a group with plenty of messages and scroll up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
 3. **Bubbles.** Send three quick messages: they stack 3px apart, and only the last one has the small corner (bottom right for yours, bottom left for friends'). A friend's name shows once above their group. After a 30-minute gap there's a centered timestamp such as `Today 7:42 PM`.
 4. **Composer and tabs.** The **+** button opens the + menu (see test plan O). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
 5. **Reduced motion.** Turn on Settings → Accessibility → Motion → Reduce Motion: the typing dots stop moving but stay visible, and dice don't spin.
@@ -738,8 +772,8 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 5. **Plan.** Make a plan with a time and a place. Device 2 taps **In**, then **Out**: one answer, changed, with names shown.
 6. **Short fuse.** Pick **10 minutes**, type, send. Both phones show a fuse icon and a countdown. It disappears from both at 0:00 and is gone after a reload. (To test faster, set `message_lifetime_minutes = 2`: a 10-minute fuse is then clamped to 2 minutes.)
 7. **Dice & coin.** Roll 2 dice: both phones show the same result, with a short roll animation (none with Reduce Motion).
-8. **In a DM.** Repeat a poll, a plan and a photo in a DM between device 1 and device 2. Device 3 sees none of it. Notifications for all of these still say only "New DM" or "New message in the chat".
-9. **View once.** On device 1 tap **View once** and pick a photo. Device 2 sees "Photo · tap to view" (no picture) and a notification that only says "New message in the chat". Tap it: the photo opens full screen with the screenshot note. Close it: the bubble now says "Photo · opened", and tapping does nothing. Device 1 sees "Opened by Quinn" and can't open it either. Once everyone else has opened it, its file is gone from the `chat/` folder:
+8. **In a DM.** Repeat a poll, a plan and a photo in a DM between device 1 and device 2. Device 3 sees none of it. Notifications for all of these still say only "New DM" or "New message in a group".
+9. **View once.** On device 1 tap **View once** and pick a photo. Device 2 sees "Photo · tap to view" (no picture) and a notification that only says "New message in a group". Tap it: the photo opens full screen with the screenshot note. Close it: the bubble now says "Photo · opened", and tapping does nothing. Device 1 sees "Opened by Quinn" and can't open it either. Once everyone else has opened it, its file is gone from the `chat/` folder:
 
    ```bash
    ls -la /mnt/hdd/tailgate-uploads/chat
@@ -750,6 +784,45 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 12. **New icon.** Delete Orbit from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
 13. **House rules.** With `version = 3`, everyone sees the rules once more, with "View-once photos can still be screenshotted." at the end.
 14. **Automated checks.** `tests/test_part_b.py` covers view once (exactly one fetch per recipient, HEAD and Range refused, no fetch for the sender or anyone outside the DM, the file deleted once everyone has opened it), voice length checks (over 2 minutes is refused, also for files without a duration header) and doodle checks (decompression bombs, oversized and non-PNG images refused). `tests/test_plus_menu.py` covers validation, one vote per person, creator-only close, server-made dice, fuse clamping and on-time deletion, metadata stripping, the decompression-bomb guard, and forged requests from someone outside a DM (history, vote, answer, close, post, upload, download with GET, HEAD and Range):
+
+   ```bash
+   .venv/bin/python -m unittest discover -s tests -v
+   ```
+
+**P. Groups and invites**
+
+Use three devices signed in as three friends: Sam (device 1), Quinn (device 2) and Alex (device 3). Device 3 stays out of the group until step 7.
+
+1. **Create.** On device 1 open **Chats**, tap **New group**, name it "Grill crew", pick 🔥, tick Quinn and tap **Create**. The group opens with "Sam created the group" and **1 member**.
+2. **The invite card.** Device 2 gets a `1` badge on **Chats** and an **Invites** card: 🔥 Grill crew, "Sam invited you · 1 member", **Decline** and **Accept**. Nothing else: no messages, no members. Tap **Accept**: the group opens with "Quinn joined", and device 1 shows **2 members**.
+3. **Chatting.** Send text, a photo, a poll and a voice message between devices 1 and 2. Reactions, replies, typing dots and "Seen by Quinn" all work. On the Chats list the group shows its emoji, the last message, an unread dot and `23h left`, and the newest group is on top.
+4. **Info sheet.** Tap **⋯** in the group's header. Device 2 (a member) sees the members, **Invite people**, **Mute notifications** and **Leave group**. Device 1 (the owner) also sees the name and emoji fields, **Remove** next to Quinn, and **Delete group**. Rename it to "Grill crew 🍔": device 2's header changes at once, and the chat shows "Sam renamed the group to “Grill crew 🍔”".
+5. **Decline and expiry.** From device 2, invite Alex, and have Alex tap **Decline**: the card disappears and nobody else hears about it. Invite Alex again, and don't answer: after 24 hours the card is gone (to test faster, it's covered by `tests/test_groups.py`).
+6. **Who can be invited.** In **Invite people** the list leaves out people already in the group, people already invited, and anyone with a block either way.
+7. **Remove.** Have Alex accept an invite. On device 1 tap **Remove** next to Alex. Device 3 drops out of the group at once with "You're no longer in Grill crew 🍔", the group leaves its list, and the chat shows "Alex was removed". Alex's old photo links stop working.
+8. **Owner leaves, last member leaves.** On device 1 tap **Leave group**: the chat shows "Sam left" and "Quinn is now the owner", and device 2's info sheet now has the owner controls. On device 2 tap **Leave group** too: it's the last member, so the group is deleted with all its messages and files. Check that nothing is left (prints zeros, apart from other groups you made):
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/tailgate.db'); print([c.execute(f'select count(*) from {t}').fetchone()[0] for t in ('groups','group_members','group_invites','g_messages')])"
+   ```
+
+9. **Report.** In a group, long-press a friend's message and tap **Report**. On the Admin page **Reported messages** shows "Group message from …" with just that message: no group name, no other messages. **Delete message** removes it from the group on every device.
+10. **Removing someone from Orbit.** On the Admin page, remove Quinn (or delete their line from `allowlist.txt`). They disappear from every group's member list, the chats show "Quinn was removed", and their pending invites are deleted.
+11. **Forged requests.** On the Pi, temporarily add `mallory@example.com` to the guest list on the Admin page. List the group ids:
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; [print(r[0], r[1]) for r in sqlite3.connect('data/tailgate.db').execute('select id, name from groups')]"
+   ```
+
+   Then, pretending to be Mallory, ask for a group's history. Replace `PASTE_ID` with an id from the list (this is all one line):
+
+   ```bash
+   GID=PASTE_ID; L=mallory@example.com; U="http://127.0.0.1:8710/socket.io/?EIO=4&transport=polling"; SID=$(curl -s -H "Tailscale-User-Login: $L" "$U" | sed 's/.*"sid":"\([^"]*\)".*/\1/'); U="$U&sid=$SID"; curl -s -H "Tailscale-User-Login: $L" -d 40 "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" -d "421[\"g_history\",{\"group\":\"$GID\"}]" "$U" >/dev/null; curl -s -H "Tailscale-User-Login: $L" "$U"; echo
+   ```
+
+   The answer must be `431[{"ok":false,"error":"not_found"}]`, exactly what a made-up id gets. Try `g_send` with `{\"group\":\"$GID\",\"body\":\"hi\"}`, and `g_info`: same answer. As a control, put a member's login in `L=` and you get `"ok":true`. Remove Mallory afterwards.
+12. **The everyone room is gone.** The old group-wide chat no longer exists, and its old messages and attachments were deleted on the first start after the upgrade. Old-style events get `{"ok": false, "error": "gone"}`.
+13. **Automated checks.** `tests/test_groups.py` has a non-member, an invitee who hasn't accepted, a removed member and the server admin each try every group event (history, info, send, reply, post, vote, close a poll, react, typing, seen, view once, report, mute, invite, rename, remove, leave, delete) plus uploading, downloading and the view-once link. Each gets `not_found` (or a 404), the same as for a group that doesn't exist, and none of them receives a single group event. It also covers invite expiry, a full group, the per-person group limit, owner handoff, the last member leaving (files gone from disk), the owner deleting the group, allowlist removal (from the Admin page and by editing the file), the startup migration, unread and seen, and push payloads:
 
    ```bash
    .venv/bin/python -m unittest discover -s tests -v
@@ -774,16 +847,21 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 - **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
 - View counts and the list of viewers are only ever sent to the story's poster.
 - **The + menu's messages are built by the server.** Polls, plans and dice are validated (lengths, 2–6 distinct options, a strict date/time format) and stored as server-made JSON; nothing in them is ever rendered as HTML. Dice and coin results come from Python's `secrets` module, and there's no event that edits a message, so a roll can't be redone quietly. Votes are stored one row per person per choice, so one person can't vote twice. Only a poll's creator can close it. Short-fuse times are clamped between 1 minute and the normal lifetime, and the server, not the browser, sets `expires_at`. The sweeper wakes up for the next expiry, so a short-fuse message is deleted within seconds of its time.
-- **Chat attachments use the Files tab's upload path**: the same streaming, `X-Tailgate`/Origin check, size limit, quota reservation and disk-space check. Photos and videos get the stories' metadata stripping; everything else is stored untouched and served only as an `application/octet-stream` download with a sandbox CSP. Attachment ids are random. A DM attachment is checked against that DM's participants on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted.
-- **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation, marks the photo opened for that person and serves it with `Cache-Control: no-store`. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
+- **Chat attachments use the Files tab's upload path**: the same streaming, `X-Tailgate`/Origin check, size limit, quota reservation and disk-space check. Photos and videos get the stories' metadata stripping; everything else is stored untouched and served only as an `application/octet-stream` download with a sandbox CSP. Attachment ids are random. A DM attachment is checked against that DM's participants, and a group attachment against the group's current members, on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted.
+- **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation or group membership, marks the photo opened for that person and serves it with `Cache-Control: no-store`. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
 - **Voice and doodles are checked server side.** Voice uploads are probed with `ffprobe` and refused over 2 minutes (if the file has no duration header, the audio is copied first and the copy is measured), then stream-copied without metadata. Doodles must be PNG, at most 2048 × 2048 and 4 MB, and are decoded by Pillow with the decompression-bomb guard on and re-encoded. The microphone is allowed for this origin only (`Permissions-Policy: microphone=(self)`), and recording starts only from a tap.
 - **DM extras follow the DM rules.** `dm_post`, `dm_vote`, `dm_poll_close`, `dm_viewonce_open` and DM uploads all go through the same participant check as a text DM, and their updates go only to that conversation's room.
 - **DMs are checked on every request.** Every DM event (history, send, react, reply, typing, seen, report) loads the conversation and checks that the current login, re-checked against the allowlist, is one of its two people. Ids from the browser are never trusted on their own. A conversation you're not in gets the same `not_found` as one that doesn't exist, so ids can't be probed. Message, reaction, reply and read lookups are all scoped to that one conversation, so an id from another conversation does nothing.
 - **DM ids aren't guessable.** Conversation ids are random 144-bit tokens, and message ids are random too. The internal sequence number is never sent to browsers, so ids don't even reveal how many DMs exist.
-- **DMs are never broadcast.** Each conversation has its own Socket.IO room, which a socket joins only after the participant check. DM events go only to that room, or to the acting user's own sockets. DMs live in separate database tables, so the group chat's events and admin tools (`message`, `messages_removed`, `reactions`, `seen`, `typing`, admin delete) can't see or touch them, even with a guessed id. Every existing broadcast was audited: none carries DM content or metadata.
+- **DMs are never broadcast.** Each conversation has its own Socket.IO room, which a socket joins only after the participant check. DM events go only to that room, or to the acting user's own sockets. DMs live in separate database tables, so group events can't see or touch them, even with a guessed id. Every existing broadcast was audited: none carries DM content or metadata.
 - **Removal is immediate.** Before anything goes to a DM room, both people are re-checked against the allowlist, and a removed person's sockets are disconnected first. The 3-second watchdog does the same for everyone connected.
-- **The admin can't read DMs.** The admin page only shows messages someone reported: a copy of that one message (text, sender, time, reporter), with no conversation id, so it can't be used to browse a conversation. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
-- DM sends share the group chat's per-person rate limit, so DMs can't be used to get around it.
+- **Groups are checked on every request.** Every group event (history, info, send, post, vote, poll close, react, typing, seen, view once, report, mute, invite, rename, remove, leave, delete) and every group upload (`X-Group` header), download and view-once fetch looks up the login's **current** membership in that group first. A group id from the browser is never trusted on its own. Non-members, invitees who haven't accepted, removed members and the server admin get the same `not_found` (or 404) as for a group that doesn't exist. Owner-only actions are also checked on the server.
+- **Group ids aren't guessable,** and group message ids are random too: group ids are random 144-bit tokens, like DM conversation ids, and nothing sequential ever reaches a browser.
+- **Group events only go to the group's room.** Each group has its own Socket.IO room. A socket joins it only after the membership check (on connect, on accepting an invite, on opening the group). On leaving or removal, all of that person's open sockets leave the room *before* anything else happens, so they don't receive the system line about it. Before anything is sent to a room, members no longer on the allowlist are taken out. The only things sent outside a room are to a person's own sockets: a content-free "your invites changed" nudge, and "you're out of this group".
+- **Invitees see only the invite card:** the group's name and emoji, who invited them, the member count, and the invite's id and expiry. Not the group id, not the members, not messages. Declining tells nobody.
+- **View-once recipients in a group** are the people who were members when it was sent (and still are). Someone who joins later can't open it.
+- **The admin can't read DMs or groups.** The admin page only shows messages someone reported: a copy of that one message (text, sender, time, reporter, and whether it came from a DM or a group), with no conversation or group id or name, so it can't be used to browse one. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
+- DMs and groups share one per-person rate limit, so one can't be used to get around the other.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
 - **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
 - **Logins never reach other people's browsers.** Everywhere a user shows up (presence, the hello `users` map, messages, replies, reactions, seen-by, typing, DM lists and contacts, block lists, files, stories) the browser gets an opaque user id plus the display name. The id is an HMAC of the login with a secret key in `data/user_id.key`, so it's stable but can't be turned back into an email address, not even by guessing. Ids sent by a browser (to start a DM, block or unblock) only resolve to people on the guest list. Removed users aren't sent to clients. Only the admin page shows logins.
@@ -806,17 +884,18 @@ tailgate/
   identity.py      Tailscale header parsing (incl. RFC 2047 names)
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
+  groups.py        invite-only groups: membership checks, per-group rooms, invites, owner controls, system lines, expiry
   extras.py        the + menu's polls, plans, dice and short fuse: validation, server-side rolls
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
   uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
   media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
-  templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, files.js, stories.js, plus.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
+  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, groups.js, files.js, stories.js, plus.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: push payloads never contain user content; the + menu (incl. forged DM requests); view once, voice and doodle limits
+tests/             unit tests: push payloads never contain user content; groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
 ```
 

@@ -31,6 +31,12 @@ rate_limit_window_seconds = 10
 # Messages loaded when the page opens.
 history_limit = 300
 
+[groups]
+# Invite-only group chats. Most people in one group (the owner included),
+# and most groups one person can be in (counting ones they own).
+max_members = 50
+max_groups_per_user = 50
+
 [rules]
 # House rules shown on each person's first visit. Edit the text in rules.md
 # (copy it from rules.example.md); changes show up without a restart.

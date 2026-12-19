@@ -182,6 +182,7 @@ def install(socketio, cfg, db, allow, h):
         for conv in db.dm_conversations_of(login):
             socketio.emit("dm_user_removed", {"conv": conv["id"], "uid": h.uid(login)},
                           to=room_of(conv["id"]), skip_sid=sids or None)
+        h.also_removed(login)   # out of every group, pending invites deleted
 
     def watchdog() -> None:
         while True:
@@ -517,6 +518,7 @@ def install(socketio, cfg, db, allow, h):
             "id": r["id"],
             "sender": r["sender_login"], "sender_name": h.display_name(r["sender_login"], r["s_display_name"], r["s_nickname"]),
             "reporter_name": h.display_name(r["reporter"], r["r_display_name"], r["r_nickname"]),
+            "source": r["source"],   # "dm" or "group"; never which conversation or group
             "body": r["body"], "message_created_at": r["message_created_at"],
             "created_at": r["created_at"], "expires_at": r["expires_at"], "message_alive": bool(r["alive"]),
         } for r in db.dm_reports()]}
@@ -536,14 +538,19 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("admin_report_delete_message")
     def on_admin_report_delete_message(data):
-        """Delete the ONE reported message from its conversation. The admin
-        never learns which conversation that is."""
+        """Delete the ONE reported message from its conversation or group.
+        The admin never learns which one that is."""
         if not h.require_admin():
             return {"ok": False, "error": "forbidden"}
         rid = report_id_arg(data)
         report = db.dm_get_report(rid) if rid is not None else None
         if report is None:
             return {"ok": False, "error": "not_found"}
+        if report["source"] == "group":
+            h.group_delete_message(report["message_id"])
+            db.dm_delete_report(rid)
+            h.wake_sweeper()
+            return {"ok": True}
         conv_id = db.dm_delete_message(report["message_id"])
         db.dm_delete_report(rid)
         if conv_id:
