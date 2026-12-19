@@ -1,0 +1,373 @@
+"""Tailgate: a private, friends-only group chat behind Tailscale."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from collections import defaultdict, deque
+
+from flask import Flask, abort, g, render_template, request
+from flask_socketio import SocketIO, disconnect, emit
+
+from . import identity
+from .allowlist import Allowlist, normalize
+from .config import Config
+from .db import Database, now_ms
+
+log = logging.getLogger("tailgate")
+
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_EXCESS_NEWLINES = re.compile(r"\n{4,}")
+_WS = re.compile(r"\s+")
+
+
+def clean_body(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _CTRL.sub("", text)
+    text = _EXCESS_NEWLINES.sub("\n\n\n", text)
+    return text.strip()
+
+
+def clean_nickname(text: str, max_len: int) -> str:
+    text = _CTRL.sub("", text)
+    text = _WS.sub(" ", text).strip()
+    return text[:max_len]
+
+
+class Presence:
+    """Who is connected, by Socket.IO session id."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.sid_login: dict[str, str] = {}
+        self.login_sids: dict[str, set[str]] = defaultdict(set)
+
+    def add(self, sid: str, login: str) -> None:
+        with self._lock:
+            self.sid_login[sid] = login
+            self.login_sids[login].add(sid)
+
+    def remove(self, sid: str) -> None:
+        with self._lock:
+            login = self.sid_login.pop(sid, None)
+            if login:
+                self.login_sids[login].discard(sid)
+                if not self.login_sids[login]:
+                    del self.login_sids[login]
+
+    def login_for(self, sid: str) -> str | None:
+        with self._lock:
+            return self.sid_login.get(sid)
+
+    def sids_for(self, login: str) -> list[str]:
+        with self._lock:
+            return list(self.login_sids.get(login, ()))
+
+    def online_logins(self) -> list[str]:
+        with self._lock:
+            return sorted(self.login_sids)
+
+
+class RateLimiter:
+    def __init__(self, count: int, window: float):
+        self.count, self.window = count, window
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        t = time.monotonic()
+        with self._lock:
+            q = self._hits[key]
+            while q and t - q[0] > self.window:
+                q.popleft()
+            if len(q) >= self.count:
+                return False
+            q.append(t)
+            return True
+
+
+def create_app(cfg: Config):
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # Phase 2 uploads will get their own route/limit
+    app.config["TEMPLATES_AUTO_RELOAD"] = False
+
+    db = Database(cfg.db_path)
+    allow = Allowlist(cfg.allowlist_file, cfg.admin_login)
+    presence = Presence()
+    limiter = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window_seconds)
+
+    if not cfg.admin_login:
+        log.warning("No admin_login configured; the admin page is disabled.")
+    if not cfg.public_origins:
+        log.warning(
+            "No public_origin configured; falling back to Socket.IO's same-origin check. "
+            "Set [server] public_origin to your https://<host>.ts.net:10443 URL."
+        )
+
+    socketio = SocketIO(
+        app,
+        async_mode="threading",
+        cors_allowed_origins=cfg.public_origins or None,
+        max_http_buffer_size=64 * 1024,
+        logger=False,
+        engineio_logger=False,
+    )
+
+    # ---- helpers --------------------------------------------------------
+
+    def display_name(login: str, name: str | None, nickname: str | None) -> str:
+        return nickname or name or login.split("@", 1)[0]
+
+    def msg_payload(row) -> dict:
+        return {
+            "id": row["id"],
+            "author": row["author_login"],
+            "name": display_name(row["author_login"], row["display_name"], row["nickname"]),
+            "kind": row["kind"],
+            "body": row["body"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def presence_payload() -> dict:
+        names = []
+        for login in presence.online_logins():
+            u = db.get_user(login)
+            names.append(display_name(login, u["display_name"] if u else "", u["nickname"] if u else None))
+        return {"count": len(names), "names": sorted(names, key=str.lower)}
+
+    def broadcast_presence() -> None:
+        socketio.emit("presence", presence_payload())
+
+    def is_admin(login: str | None) -> bool:
+        return bool(cfg.admin_login) and login == cfg.admin_login
+
+    # ---- HTTP -----------------------------------------------------------
+
+    @app.before_request
+    def gate():
+        if request.path.startswith("/static/") or request.path in ("/healthz", "/favicon.ico"):
+            return None
+        if request.path.startswith("/socket.io"):
+            return None  # checked in the Socket.IO connect handler
+        ident = identity.from_headers(request.headers)
+        if ident is None:
+            return (
+                render_template("gate.html", kind="missing", headers=identity.header_names(request.headers)),
+                401,
+            )
+        if not allow.is_allowed(ident.login):
+            return render_template("gate.html", kind="not_invited", login=ident.login), 403
+        g.ident = ident
+        return None
+
+    @app.after_request
+    def security_headers(resp):
+        connect_src = ["'self'"]
+        origins = cfg.public_origins or [f"https://{request.host}"]
+        for o in origins:
+            if o.startswith("https://"):
+                connect_src.append("wss://" + o[len("https://"):])
+            elif o.startswith("http://"):
+                connect_src.append("ws://" + o[len("http://"):])
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; "
+            "script-src 'self'; "
+            "style-src 'self'; "
+            "img-src 'self' data:; "
+            "font-src 'self'; "
+            "manifest-src 'self'; "
+            f"connect-src {' '.join(connect_src)}; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+        resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        if not request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/")
+    def index():
+        return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login))
+
+    @app.get("/admin")
+    def admin():
+        if not is_admin(g.ident.login):
+            abort(403)
+        return render_template("admin.html", me=g.ident)
+
+    @app.get("/healthz")
+    def healthz():
+        return "ok\n", 200, {"Content-Type": "text/plain"}
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return app.send_static_file("icons/icon-192.png")
+
+    @app.errorhandler(403)
+    def forbidden(_e):
+        return render_template("gate.html", kind="forbidden"), 403
+
+    # ---- Socket.IO ------------------------------------------------------
+
+    def current_login() -> str | None:
+        """Login for this socket, re-checked against the allowlist on every
+        event so removals take effect immediately."""
+        login = presence.login_for(request.sid)
+        if not login or not allow.is_allowed(login):
+            disconnect()
+            return None
+        return login
+
+    @socketio.on("connect")
+    def on_connect(auth=None):
+        ident = identity.from_headers(request.headers)
+        if ident is None:
+            raise ConnectionRefusedError("no_identity")
+        if not allow.is_allowed(ident.login):
+            raise ConnectionRefusedError("not_invited")
+        db.touch_user(ident.login, ident.name)
+        presence.add(request.sid, ident.login)
+        u = db.get_user(ident.login)
+        emit("hello", {
+            "me": {
+                "login": ident.login,
+                "name": display_name(ident.login, u["display_name"], u["nickname"]),
+                "tailscale_name": ident.fallback_name,
+                "nickname": u["nickname"] or "",
+                "is_admin": is_admin(ident.login),
+            },
+            "server_now": now_ms(),
+            "lifetime_ms": cfg.message_lifetime_seconds * 1000,
+            "max_length": cfg.max_message_length,
+            "max_nickname": cfg.max_nickname_length,
+            "messages": [msg_payload(r) for r in db.recent_messages(cfg.history_limit)],
+            # included here because a socket isn't in the broadcast room
+            # until its connect handler returns
+            "presence": presence_payload(),
+        })
+        broadcast_presence()
+
+    @socketio.on("disconnect")
+    def on_disconnect(*_args):
+        presence.remove(request.sid)
+        broadcast_presence()
+
+    @socketio.on("send")
+    def on_send(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        body = data.get("body") if isinstance(data, dict) else None
+        if not isinstance(body, str):
+            return {"ok": False, "error": "bad_request"}
+        body = clean_body(body)
+        if not body:
+            return {"ok": False, "error": "empty"}
+        if len(body) > cfg.max_message_length:
+            return {"ok": False, "error": "too_long"}
+        if not limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        row = db.add_message(login, body, cfg.message_lifetime_seconds)
+        socketio.emit("message", msg_payload(row))
+        return {"ok": True, "id": row["id"]}
+
+    @socketio.on("set_nickname")
+    def on_set_nickname(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        raw = data.get("nickname") if isinstance(data, dict) else None
+        if not isinstance(raw, str):
+            return {"ok": False, "error": "bad_request"}
+        nick = clean_nickname(raw, cfg.max_nickname_length) or None
+        db.set_nickname(login, nick)
+        u = db.get_user(login)
+        name = display_name(login, u["display_name"], u["nickname"])
+        socketio.emit("user_updated", {"login": login, "name": name})
+        broadcast_presence()
+        return {"ok": True, "name": name, "nickname": nick or ""}
+
+    # ---- admin events ----
+
+    def require_admin() -> str | None:
+        login = current_login()
+        return login if is_admin(login) else None
+
+    @socketio.on("admin_state")
+    def on_admin_state(*_args):
+        if not require_admin():
+            return {"ok": False, "error": "forbidden"}
+        online = set(presence.online_logins())
+        return {
+            "ok": True,
+            "admin": cfg.admin_login,
+            "allowlist": [{"login": lg, "online": lg in online} for lg in allow.logins()],
+            "messages": [msg_payload(r) for r in db.recent_messages(cfg.history_limit)],
+        }
+
+    @socketio.on("admin_delete")
+    def on_admin_delete(data):
+        if not require_admin():
+            return {"ok": False, "error": "forbidden"}
+        try:
+            msg_id = int(data.get("id"))
+        except (AttributeError, TypeError, ValueError):
+            return {"ok": False, "error": "bad_request"}
+        if not db.delete_message(msg_id):
+            return {"ok": False, "error": "not_found"}
+        socketio.emit("messages_removed", {"ids": [msg_id], "reason": "deleted"})
+        return {"ok": True}
+
+    @socketio.on("admin_remove_user")
+    def on_admin_remove_user(data):
+        if not require_admin():
+            return {"ok": False, "error": "forbidden"}
+        login = normalize(str(data.get("login", ""))) if isinstance(data, dict) else ""
+        if not login or login == cfg.admin_login:
+            return {"ok": False, "error": "bad_request"}
+        if not allow.remove(login):
+            return {"ok": False, "error": "not_found"}
+        for sid in presence.sids_for(login):
+            socketio.emit("removed", {}, to=sid)
+            disconnect(sid=sid, namespace="/")
+        return {"ok": True}
+
+    @socketio.on("admin_add_user")
+    def on_admin_add_user(data):
+        if not require_admin():
+            return {"ok": False, "error": "forbidden"}
+        login = str(data.get("login", "")) if isinstance(data, dict) else ""
+        if not allow.add(login):
+            return {"ok": False, "error": "invalid_or_exists"}
+        return {"ok": True}
+
+    # ---- expiry sweeper -------------------------------------------------
+
+    def sweeper():
+        last_vacuum = time.monotonic()
+        log.info("Sweeper running every %ss; messages live %ss",
+                 cfg.effective_sweep_seconds, cfg.message_lifetime_seconds)
+        while True:
+            try:
+                ids = db.delete_expired()
+                if ids:
+                    log.info("Expired %d message(s)", len(ids))
+                    socketio.emit("messages_removed", {"ids": ids, "reason": "expired"})
+                if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
+                    db.vacuum()
+                    last_vacuum = time.monotonic()
+                    log.info("VACUUM complete")
+            except Exception:
+                log.exception("Sweeper error")
+            socketio.sleep(cfg.effective_sweep_seconds)
+
+    db.vacuum()  # start each run from a compact file
+    socketio.start_background_task(sweeper)
+
+    return app, socketio

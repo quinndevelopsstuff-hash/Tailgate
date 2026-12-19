@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block body_class %}gate{% endblock %}
+{% block body %}
+<main class="gate-card">
+  <div class="gate-flame">{% include "_flame.html" %}</div>
+  <h1>Tailgate</h1>
+  {% if kind == "not_invited" %}
+    <p class="gate-lead">You're not on the guest list yet.</p>
+    <p>Send this login to whoever runs Tailgate so they can add you:</p>
+    <p class="gate-login"><code>{{ login }}</code></p>
+  {% elif kind == "missing" %}
+    <p class="gate-lead">No Tailscale identity came through.</p>
+    <p>Tailgate expected a <code>Tailscale-User-Login</code> header from <code>tailscale serve</code>, but it wasn't there.
+       This happens when the app is reached directly instead of through <code>tailscale serve</code>,
+       or when the request comes from a tagged device (Tailscale sends no user identity for those).</p>
+    <p>Headers that arrived (names only):</p>
+    <ul class="gate-headers">
+      {% for h in headers %}<li><code>{{ h }}</code></li>{% else %}<li><em>none</em></li>{% endfor %}
+    </ul>
+  {% else %}
+    <p class="gate-lead">That page is only for the host.</p>
+    <p><a href="/">Back to the chat</a></p>
+  {% endif %}
+</main>
+{% endblock %}

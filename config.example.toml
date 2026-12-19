@@ -1,0 +1,32 @@
+# Tailgate configuration. Copy to config.toml (gitignored) and edit.
+# The app always binds to 127.0.0.1; that is not configurable on purpose.
+
+[server]
+# Local port that `tailscale serve` proxies to.
+port = 8710
+# The exact URL friends open, as shown by `tailscale serve status`.
+# Socket.IO only accepts connections whose Origin matches this.
+# A list is also accepted: ["https://a...", "https://b..."]
+public_origin = "https://fivepi.your-tailnet.ts.net:10443"
+# Log every HTTP request to the journal (noisy). Message text is never logged.
+log_requests = false
+
+[access]
+# Your Tailscale login. Always allowed in, and the only one who sees /admin.
+admin_login = "you@example.com"
+# One permitted login per line. Re-read automatically when it changes.
+allowlist_file = "allowlist.txt"
+
+[chat]
+# How long messages live. 1440 = 24 hours. Set to 2 to test expiry.
+message_lifetime_minutes = 1440
+# How often the cleanup job runs (automatically faster for short lifetimes).
+sweep_interval_seconds = 120
+# How often to VACUUM the database (only if something was deleted).
+vacuum_interval_minutes = 60
+max_message_length = 2000
+# At most rate_limit_count messages per rate_limit_window_seconds, per user.
+rate_limit_count = 10
+rate_limit_window_seconds = 10
+# Messages loaded when the page opens.
+history_limit = 300

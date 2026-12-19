@@ -1,0 +1,42 @@
+# Template: __USER__ and __DIR__ are filled in by the install command in README.md.
+[Unit]
+Description=Tailgate private chat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+Environment=PYTHONUNBUFFERED=1
+Environment=TAILGATE_CONFIG=__DIR__/config.toml
+Environment=TAILGATE_DATA_DIR=__DIR__/data
+ExecStart=__DIR__/.venv/bin/python -m tailgate
+Restart=on-failure
+RestartSec=3
+
+# Stay light next to Jellyfin/Nextcloud
+MemoryHigh=150M
+MemoryMax=250M
+CPUWeight=50
+Nice=5
+
+# Hardening: read-only system and home, except the data dir and allowlist
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__DIR__/data -__DIR__/allowlist.txt
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

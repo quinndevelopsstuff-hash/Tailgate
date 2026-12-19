@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block body_class %}app{% endblock %}
+{% block body %}
+<div id="app" class="shell">
+  <header class="topbar">
+    <h1 class="brand">Tailgate</h1>
+    <div class="topbar-right">
+      <button id="settings-btn" class="icon-btn" type="button" aria-label="Settings">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+      <button id="online-btn" class="online" type="button" aria-label="Who's online" aria-expanded="false">
+        {% include "_flame.html" %}<span id="online-count">0</span>
+      </button>
+    </div>
+    <div id="online-pop" class="popover" hidden>
+      <p class="popover-title">Around the fire</p>
+      <ul id="online-list"></ul>
+    </div>
+  </header>
+
+  <main class="panes">
+    <section id="pane-chat" class="pane pane-chat" aria-label="Chat">
+      <div id="status" class="status" hidden></div>
+      <div id="scroller" class="scroller">
+        <p class="intro">Everything here burns out after <span id="lifetime-label">24 hours</span>.</p>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
+      </div>
+      <form id="composer" class="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="Say something…" aria-label="Message" enterkeyhint="send"></textarea>
+        <button id="send" class="send" type="submit" aria-label="Send" disabled>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </form>
+    </section>
+    <section id="pane-stories" class="pane pane-soon" aria-label="Stories" hidden>
+      <div class="soon">{% include "_flame.html" %}<h2>Stories</h2><p>Coming soon. 24-hour stories are on the way.</p></div>
+    </section>
+    <section id="pane-files" class="pane pane-soon" aria-label="Files" hidden>
+      <div class="soon">{% include "_flame.html" %}<h2>Files</h2><p>Coming soon. Share photos and files that burn out in 24 hours.</p></div>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="Sections">
+    <button class="tab active" data-pane="pane-chat" type="button" aria-current="page">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <span>Chat</span>
+    </button>
+    <button class="tab" data-pane="pane-stories" type="button">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2.5"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+      <span>Stories</span>
+    </button>
+    <button class="tab" data-pane="pane-files" type="button">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <span>Files</span>
+    </button>
+  </nav>
+</div>
+
+<dialog id="settings" class="sheet">
+  <form id="settings-form" method="dialog">
+    <h2>You</h2>
+    <p class="muted">Signed in via Tailscale as <code>{{ me.login }}</code></p>
+    <label for="nickname">Nickname</label>
+    <input id="nickname" name="nickname" type="text" autocomplete="off" placeholder="{{ me.fallback_name }}">
+    <p class="muted small">Leave empty to use your Tailscale name.</p>
+    <p id="settings-error" class="error" hidden></p>
+    <div class="sheet-actions">
+      {% if is_admin %}<a class="btn ghost" href="/admin">Admin</a>{% endif %}
+      <button type="button" class="btn ghost" id="settings-cancel">Close</button>
+      <button type="submit" class="btn primary" id="settings-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% endblock %}

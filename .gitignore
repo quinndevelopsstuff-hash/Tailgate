@@ -1,0 +1,13 @@
+# local config and secrets
+config.toml
+allowlist.txt
+.env
+
+# runtime data (messages database)
+data/
+
+# python
+.venv/
+venv/
+__pycache__/
+*.pyc

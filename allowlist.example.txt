@@ -1,0 +1,6 @@
+# Tailgate guest list: one Tailscale login per line (see the "not invited"
+# page for a friend's exact login). Lines starting with # are ignored.
+# The admin_login from config.toml is always allowed and needn't be listed.
+#
+# friend@gmail.com
+# someone@github

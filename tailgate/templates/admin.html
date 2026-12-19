@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Tailgate · Admin{% endblock %}
+{% block body_class %}admin{% endblock %}
+{% block body %}
+<div class="admin-wrap">
+  <header class="topbar static">
+    <h1 class="brand">Tailgate <span class="tag">admin</span></h1>
+    <a class="btn ghost" href="/">Back to chat</a>
+  </header>
+  <p id="admin-status" class="status" hidden></p>
+
+  <section class="card">
+    <h2>Guest list</h2>
+    <p class="muted small">Admin (<code id="admin-login"></code>) is always allowed. Removing someone disconnects them immediately.</p>
+    <ul id="allowlist" class="rows"></ul>
+    <form id="add-form" class="inline-form" autocomplete="off">
+      <input id="add-login" type="text" placeholder="friend@example.com or name@github" aria-label="Login to add" autocapitalize="off" spellcheck="false">
+      <button class="btn primary" type="submit">Add</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Messages</h2>
+    <p class="muted small">Deleting is instant and permanent for everyone.</p>
+    <ul id="admin-messages" class="rows"></ul>
+  </section>
+</div>
+<script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/admin.js') }}"></script>
+{% endblock %}
