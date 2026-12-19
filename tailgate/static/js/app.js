@@ -855,20 +855,49 @@
     });
   });
 
-  // ---------- iPhone keyboard / visual viewport ----------
+  // ---------- iPhone keyboard ----------
+  // The layout itself is pure CSS (the "vh-root" fix in app.css): nothing
+  // here measures or sets heights while the keyboard is closed. iOS doesn't
+  // shrink the layout viewport for the keyboard, so a fixed shell would sit
+  // behind it. Only while a text field is focused AND the keyboard is up,
+  // pin the shell to the visual viewport; on close, remove every inline
+  // style so the CSS layout is back exactly as it was.
   const vv = window.visualViewport;
-  function fitViewport() {
+  const shell = $("app");
+  let kbOpen = false;
+  function typingField() {
+    const a = document.activeElement;
+    return !!a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && a.type === "text")) && shell.contains(a);
+  }
+  function keyboardCheck() {
     if (!vv) return;
+    // vv.scale > 1 means pinch-zoom, not the keyboard: leave that alone.
+    const open = typingField() && vv.scale < 1.01 && window.innerHeight - vv.height > 100;
     const v = activeView();
     const stick = v ? v.nearBottom() : false;
-    document.documentElement.style.setProperty("--app-h", vv.height + "px");
-    document.body.classList.toggle("kb-open", window.innerHeight - vv.height > 120);
-    window.scrollTo(0, 0);
+    if (open) {
+      if (window.scrollY) window.scrollTo(0, 0);
+      shell.style.top = vv.offsetTop + "px";
+      shell.style.bottom = "auto";
+      shell.style.height = vv.height + "px";
+      if (!kbOpen) document.body.classList.add("kb-open");
+      kbOpen = true;
+    } else if (kbOpen) {
+      shell.style.removeProperty("top");
+      shell.style.removeProperty("bottom");
+      shell.style.removeProperty("height");
+      document.body.classList.remove("kb-open");
+      kbOpen = false;
+      if (window.scrollY) window.scrollTo(0, 0);
+    } else {
+      return;
+    }
     if (v && stick) v.scrollToBottom();
   }
   if (vv) {
-    vv.addEventListener("resize", fitViewport);
-    vv.addEventListener("scroll", fitViewport);
-    fitViewport();
+    vv.addEventListener("resize", keyboardCheck);
+    vv.addEventListener("scroll", keyboardCheck);
+    document.addEventListener("focusin", () => setTimeout(keyboardCheck, 50));
+    document.addEventListener("focusout", () => setTimeout(keyboardCheck, 50));
   }
 })();

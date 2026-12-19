@@ -23,7 +23,9 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); }
 body { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; line-height: 1.4; }
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
+/* iPhone zooms in on focus for any field under 16px. Never let that happen. */
+input, textarea, select { font-size: max(16px, 1em); }
 button { cursor: pointer; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .92em; color: var(--glow); word-break: break-all; }
 a { color: var(--glow); }
@@ -35,11 +37,30 @@ a { color: var(--glow); }
 /* ---------- app shell ---------- */
 
 body.app { overflow: hidden; overscroll-behavior: none; }
+/* Until gate.js decides (Home Screen app or install page), show nothing. */
+body.gating .shell, body.gating .welcome, body.install-mode .shell, body.install-mode .welcome { display: none !important; }
+
+/* Normal browser tab (admin testing): regular layout. */
 .shell {
   position: fixed; left: 0; right: 0; top: 0;
-  height: var(--app-h, 100dvh);
+  height: 100dvh;
   display: flex; flex-direction: column;
   padding-left: var(--safe-left); padding-right: var(--safe-right);
+  touch-action: manipulation; /* no double-tap zoom; pinch-zoom still works */
+}
+
+/* Installed Home Screen app: the "vh-root" fix.
+   In iOS standalone mode 100dvh / innerHeight / visualViewport.height can
+   come up short by the status-bar height (seen: 812px vs 874px real), which
+   leaves a dead band or clips the bottom. 100vh on html/body plus a fixed,
+   inset:0 shell fills the real screen. No JS measures heights for this; the
+   keyboard handler in app.js only adds inline styles while the keyboard is
+   open and removes them when it closes. Safe-area: the topbar pads the top,
+   the tab bar pads the bottom (exactly once; nothing else adds it). */
+@media (display-mode: standalone) {
+  /* Only the chat page: /admin opened inside the app must still scroll. */
+  html:has(> body.app), body.app { height: 100vh; margin: 0; overflow: hidden; }
+  .shell { position: fixed; inset: 0; height: auto; display: flex; flex-direction: column; }
 }
 
 .topbar {
@@ -98,7 +119,7 @@ body.app { overflow: hidden; overscroll-behavior: none; }
 .intro { margin: auto 0 14px; text-align: center; color: var(--ash); font-size: .8rem; }
 .messages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 
-.msg { --heat: 1; position: relative; display: flex; flex-direction: column; align-items: flex-start; max-width: 100%; touch-action: pan-y; }
+.msg { --heat: 1; position: relative; display: flex; flex-direction: column; align-items: flex-start; max-width: 100%; touch-action: pan-y pinch-zoom; }
 .msg.mine { align-items: flex-end; }
 .msg.group-start { margin-top: 10px; }
 .msg .author { font-size: .74rem; color: var(--ash); margin: 0 12px 3px; }
@@ -377,7 +398,7 @@ ul.rules-list li::before { content: ""; width: 8px; height: 8px; top: 18px; left
 
 /* ---------- shared: meters, uploads, empty states ---------- */
 
-.pane-body { padding: 0 12px calc(12px + var(--safe-bottom)); }
+.pane-body { padding: 0 12px 12px; }
 .pane-body.scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
 .empty-state { color: var(--ash); text-align: center; font-size: .92rem; max-width: 320px; margin: 28px auto 0; line-height: 1.45; }
 .empty-state strong { color: var(--text); }
@@ -540,7 +561,7 @@ body.viewing { overflow: hidden; }
 .dm-sub:empty { display: none; }
 .dm-seen { font-size: .72rem; color: var(--ash); margin: 3px 10px 0; }
 .dm-banner {
-  flex: 0 0 auto; margin: 0; padding: 12px 16px calc(12px + var(--safe-bottom));
+  flex: 0 0 auto; margin: 0; padding: 12px 16px;
   background: var(--surface); color: var(--ash); font-size: .86rem; text-align: center;
   border-top: 1px solid var(--line);
 }
@@ -575,3 +596,46 @@ body.viewing { overflow: hidden; }
   .bubble, .row, .typing { transition: none; }
   .msg.flash .bubble { animation: none; }
 }
+
+/* ---------- install page (browser tab, not the Home Screen app) ---------- */
+
+.install {
+  position: fixed; inset: 0; z-index: 40; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  background: radial-gradient(120% 80% at 50% 0%, #2A221D 0%, #1C1714 60%);
+  padding: calc(var(--safe-top) + 28px) 20px calc(var(--safe-bottom) + 28px);
+  display: flex; align-items: center; justify-content: center;
+}
+.install-card { width: 100%; max-width: 440px; margin: auto; text-align: center; }
+.install-flame .flame { width: 64px; height: 64px; }
+.install-title { font-size: 2.2rem; margin: 6px 0 8px; }
+.install-lead { font-size: 1.1rem; margin: 0 0 22px; color: var(--text); }
+.install-steps { text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 16px; margin: 0; }
+.install-steps p { margin: 0 0 14px; }
+ol.install-steps, .install-steps ol { list-style: none; padding: 0; margin: 0; }
+.install-steps ol { margin-top: 14px; }
+.install-steps li { display: flex; gap: 12px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
+.install-steps li:first-child { border-top: 0; }
+.step-n {
+  flex: 0 0 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--surface-2); color: var(--glow); font-weight: 700; font-size: .95rem;
+}
+.inline-ico { vertical-align: -5px; color: var(--mine); margin: 0 2px; }
+.install-url { display: block; width: 100%; margin-top: 12px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); }
+.install-foot { margin-top: 18px; }
+.btn.wide + ol { margin-top: 14px; }
+
+/* ---------- hidden debug panel (5 taps on the wordmark) ---------- */
+
+.debug-panel {
+  position: fixed; left: 12px; right: 12px; top: calc(var(--safe-top) + 12px); z-index: 90;
+  background: rgba(20, 16, 14, .97); border: 1px solid rgba(255, 210, 122, .25); border-radius: 14px;
+  padding: 12px 14px; font: 13px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--text);
+}
+.debug-panel dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0 0 10px; }
+.debug-panel dt { color: var(--ash); }
+.debug-panel dd { margin: 0; text-align: right; color: var(--glow); }
+.debug-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* iOS only sends click events for "clickable" elements: make the wordmark one. */
+.brand { cursor: pointer; -webkit-user-select: none; user-select: none; }
+.install { touch-action: manipulation; }
+.install-flame { display: flex; justify-content: center; }

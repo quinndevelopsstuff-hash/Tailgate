@@ -239,7 +239,9 @@ def create_app(cfg: Config):
         u = db.get_user(g.ident.login)
         needs_rules = not u or u["rules_version"] < cfg.rules_version
         return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login),
-                               rules=rules.blocks(), needs_rules=needs_rules)
+                               rules=rules.blocks(), needs_rules=needs_rules,
+                               require_standalone=cfg.require_standalone,
+                               admin_browser_ok=cfg.admin_browser_ok)
 
     @app.get("/admin")
     def admin():

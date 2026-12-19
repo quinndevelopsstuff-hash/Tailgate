@@ -13,6 +13,7 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
+- **Home Screen app only:** friends add Tailgate to their Home Screen and open it from there. In a normal browser tab they get an "Install Tailgate" page with steps for their phone or computer, and no chat loads.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
@@ -133,7 +134,26 @@ Then restart:
 sudo systemctl restart tailgate
 ```
 
-Reload on your phone and you're in. To get the home screen icon, tap Share, then **Add to Home Screen**.
+Reload on your phone. Because you're the admin, the app works in a normal Safari tab too (`admin_browser_ok`), but add it to your Home Screen like everyone else; see the next section.
+
+### Add Tailgate to your Home Screen (everyone)
+
+Tailgate only runs as a Home Screen app. Opened in a normal browser tab, it shows an **Install Tailgate** page instead of the chat. Send friends these steps along with the link.
+
+**iPhone or iPad:**
+
+1. Open the link in **Safari**. Other iPhone browsers (Chrome, Firefox, the Google app, in-app browsers) can't install it; the install page offers a **Copy link** button to paste into Safari.
+2. Tap the **Share** button (the square with an arrow pointing up). On iPhone it's in the bottom toolbar; tap **⋯** first if you don't see it.
+3. Scroll down and tap **Add to Home Screen**, then **Add**.
+4. Close Safari and open **Tailgate** from the Home Screen. Use that icon from now on.
+
+**Android:** open the link in Chrome and tap **Install Tailgate** on the install page. If there's no button, open Chrome's **⋮** menu, tap **Install app** (or **Add to Home screen**), then open Tailgate from the Home Screen.
+
+**Computer:** open the link in Chrome or Edge and click the install icon at the right end of the address bar (or the browser menu, then **Install Tailgate**). It opens in its own window.
+
+If a gap ever shows up at the top or bottom of the app on an iPhone, tap the **Tailgate** wordmark 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
+
+The install page is a convenience, not a lock. Who gets in is still decided only by Tailscale and the guest list.
 
 ### Inviting friends
 
@@ -163,6 +183,24 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading from Phase 4 (Home Screen app only)
+
+No database changes and no new dependencies. Run these one at a time:
+
+```bash
+cd ~/tailgate && git pull
+```
+
+```bash
+sudo systemctl restart tailgate
+```
+
+From now on everyone has to open Tailgate from their Home Screen; a browser tab shows the install page. Tell friends before you restart, and send them the steps in "Add Tailgate to your Home Screen". Anyone who already added it should delete the old icon and add it again, so it picks up the new icons and settings. The new `[app]` settings default to on; to turn the requirement off, add this section to `config.toml`:
+
+```bash
+printf '\n[app]\nrequire_standalone = false\n' >> config.toml && sudo systemctl restart tailgate
+```
 
 ### Upgrading from Phase 3 (adding DMs)
 
@@ -281,6 +319,8 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `uploads.story_video_max_seconds` | `15` | Longest story video |
 | `uploads.story_videos_per_day` | `10` | Story videos per person per rolling 24 hours |
 | `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
+| `app.require_standalone` | `true` | Only run as the installed Home Screen app. A browser tab shows the install page. A UX nudge, not a security control |
+| `app.admin_browser_ok` | `true` | Let the admin login use a normal browser tab anyway (testing, the admin page) |
 
 Files, stories, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`). DMs share the group chat's rate limit: messages sent anywhere count toward the same per-person budget.
 
@@ -296,12 +336,12 @@ Do all of this after setup.
 
 **A. From your phone**
 
-1. Open `https://fivepi.<tailnet>.ts.net:10443`. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / DMs / Stories / Files tabs.
+1. Add Tailgate to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / DMs / Stories / Files tabs.
 2. Send a message. It should appear in a blue bubble labeled `23h left`.
 3. Tap the flame to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
 5. Send 11 messages very fast. You should get "Easy there, slow down a sec."
-6. Add the app to your home screen and open it from there. The message bar should sit above the home indicator.
+6. The tab bar should sit just above the home indicator, with no gap at the top or bottom. Section L tests the Home Screen app in detail.
 7. Open it on a second device (a laptop on your tailnet works). Messages should appear live on both.
 
 **B. Simulate a non-allowlisted user**
@@ -478,6 +518,19 @@ Use two devices signed in as two different friends (for example your phone and a
 8. **Report.** On device 2 long-press one of device 1's messages and tap **Report**, then confirm. On the Admin page, **Reported DMs** shows that one message, who sent it, when, and who reported it. Nothing else from the conversation appears. **Delete message** removes it from both devices. **Dismiss** just clears the report. Reports disappear after 24 hours on their own.
 9. **Removing a user cuts off their DMs.** On the Admin page, remove device 2's person (or delete their line from `allowlist.txt`). Device 2 is disconnected within a few seconds. On device 1 the conversation shows "user removed" and can still be read until it burns out, but the message box is gone. Add them back afterwards if you like.
 
+**L. Home Screen app**
+
+Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed in as a friend, not the admin. For step 1 the admin login doesn't work, because the admin may use a browser tab; borrow a friend's phone or set `admin_browser_ok = false` under `[app]` for the test.
+
+1. **Install page, no chat.** Open the link in Safari. You get the **Install Tailgate** page with the orange flame and the Share → Add to Home Screen steps. No messages, names or online count appear anywhere. Optional: open it in Chrome on the iPhone and you get "Open this link in Safari" with **Copy link**.
+2. **The app works.** Add it to the Home Screen and open it from the icon. You get the rules card (if you haven't agreed yet) and then the chat. Send a message, react, open DMs, Stories and Files.
+3. **No gaps.** The charcoal header runs up under the status bar and the Dynamic Island, with the wordmark just below it. There's no dead band at the top and the bottom isn't cut off. If it looks wrong, tap the wordmark 5 times and note the numbers: `100vh` should equal `screen.height`.
+4. **Tab bar.** The tab bar sits just above the home indicator, with nothing below it but its own padding.
+5. **Keyboard.** Tap the message box. The keyboard opens, the message bar stays visible just above it, the tab bar hides, and the messages above can still be scrolled. Close the keyboard: the tab bar comes back and nothing is shifted or gapped. Do the same in a DM.
+6. **No accidental zoom.** Double-tap a message or the header: nothing zooms. Tap the message box: the page doesn't zoom in.
+7. **Pinch-zoom still works.** Pinch out on the chat: it zooms. Pinch back in.
+8. **Admin in Safari.** As the admin, open the link in a normal Safari tab: the app loads (with `admin_browser_ok = true`). Open the person icon, then **Admin**: the admin page works and scrolls. The admin page also works when opened from inside the Home Screen app.
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -503,6 +556,7 @@ Use two devices signed in as two different friends (for example your phone and a
 - **The admin can't read DMs.** The admin page only shows messages someone reported: a copy of that one message (text, sender, time, reporter), with no conversation id, so it can't be used to browse a conversation. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
 - DM sends share the group chat's per-person rate limit, so DMs can't be used to get around it.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
+- **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies to four. You'll see a "development server" notice in the log.
 
 ## Project layout
@@ -521,11 +575,12 @@ tailgate/
   uploads_api.py   upload/download routes and Socket.IO events for files and stories
   media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
   templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (app.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg is the source), vendored socket.io
+  static/          css, js (gate.js, app.js, dms.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+                   gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
 tailgate.service   systemd unit template
 ```
 
 ## Icons
 
-`tailgate/static/icons/icon.svg` (an orange flame on charcoal) is the source for the app icon. The PNGs (`apple-touch-icon.png` at 180px, `icon-192.png`, `icon-512.png`) were rendered from it with a headless browser. If you change the SVG, re-export those three sizes with any SVG tool (Inkscape, a browser, etc.).
+`tailgate/static/icons/icon.svg` (an orange flame on charcoal) is the source for the app icon. The PNGs (`apple-touch-icon.png` at 180px, `icon-192.png`, `icon-512.png`) were rendered from it with a headless browser. `icon-maskable.svg` is the same flame, smaller and full-bleed, for Android's adaptive icons; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).

@@ -54,3 +54,11 @@ story_video_max_seconds = 15
 story_videos_per_day = 10
 # Refuse uploads when the upload disk has less free space than this.
 min_free_disk_mb = 2048
+
+[app]
+# Only let people use Tailgate as the installed Home Screen app. In a normal
+# browser tab they get an "Install Tailgate" page instead. This is a UX
+# nudge, not a security boundary: identity still comes from Tailscale.
+require_standalone = true
+# Let the admin login use a normal browser tab anyway (testing, /admin).
+admin_browser_ok = true

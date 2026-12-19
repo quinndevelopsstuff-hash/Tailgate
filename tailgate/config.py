@@ -50,6 +50,10 @@ class Config:
 
     data_dir: Path = PROJECT_DIR / "data"
 
+    # Home Screen app gate (client-side UX only, see static/js/gate.js).
+    require_standalone: bool = True
+    admin_browser_ok: bool = True
+
     # Uploads (files tab + stories). upload_dir_explicit means it came from
     # TAILGATE_UPLOAD_DIR or config: then it must already exist (so an
     # unmounted HDD never silently fills the SD card).
@@ -88,6 +92,7 @@ def load_config() -> Config:
     chat = raw.get("chat", {})
     rules = raw.get("rules", {})
     uploads = raw.get("uploads", {})
+    app_sec = raw.get("app", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -114,6 +119,9 @@ def load_config() -> Config:
 
     c.rules_version = int(rules.get("version", c.rules_version))
     c.rules_file = _resolve(str(rules.get("file", "rules.md")))
+
+    c.require_standalone = bool(app_sec.get("require_standalone", c.require_standalone))
+    c.admin_browser_ok = bool(app_sec.get("admin_browser_ok", c.admin_browser_ok))
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
 
