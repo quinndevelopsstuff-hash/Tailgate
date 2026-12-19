@@ -18,12 +18,13 @@ Internally the code, service and config are still named tailgate; that's intenti
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting files and stories, handling reported messages, and managing the guest list. The admin can't read DMs or groups; they only see a message someone reports.
-- **Notifications:** optional web push for DMs and group invites, messages in your groups (both on by default once enabled, and each group can be muted) and stories (off by default). Notifications never contain what was said, who said it, the group's name, file names or anything else: just "New DM", "New group invite", "New message in a group" or "New story".
+- **Voice calls:** 1:1 audio calls in DMs (tap the phone button). Audio is relayed through a TURN server (coturn) on the Pi over Tailscale, never phone to phone, so nobody learns anyone's home IP. Each call leaves a line in the DM ("Missed call", "Declined" or "Voice call · 4:12") that burns out like a message. See "Voice calls" below.
+- **Notifications:** optional web push for DMs and group invites, messages in your groups (both on by default once enabled, and each group can be muted) and stories (off by default). Notifications never contain what was said, who said it, the group's name, file names or anything else: just "New DM", "New group invite", "New message in a group", "New story" or "Incoming call".
 - **Home Screen app only:** everyone, the admin included, adds Orbit to their Home Screen and opens it from there. In a normal browser tab they get an "Install Orbit" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
-- **Footprint:** one Python process, usually about 40–60 MB RAM. systemd caps it at 250 MB. Uploads stream straight to disk, so even a 1 GB file doesn't use more memory.
+- **Footprint:** one Python process (plus coturn if you turn on calls, a few MB), usually about 40–60 MB RAM. systemd caps it at 250 MB. Uploads stream straight to disk, so even a 1 GB file doesn't use more memory.
 
 ## How access works
 
@@ -172,7 +173,7 @@ Notifications need iOS 16.4 or newer and the Home Screen app **added from Safari
 
 Each phone or computer is turned on separately. **Turn off notifications** turns it off for that device only. If iOS never asked, or you tapped Don't Allow, turn it on in the iPhone Settings app under **Notifications**, then **Orbit**.
 
-Notifications are deliberately empty: just "New DM", "New group invite", "New message in a group" or "New story". Nothing about who wrote what. You don't get one while Orbit is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Orbit on the right tab, and the app then loads the real messages over Tailscale as usual.
+Notifications are deliberately empty: just "New DM", "New group invite", "New message in a group", "New story" or "Incoming call". Nothing about who wrote what, or who's calling. You don't get one while Orbit is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Orbit on the right tab, and the app then loads the real messages over Tailscale as usual.
 
 **The Pi must be able to reach Apple's push service.** Notifications go from the Pi to Apple (or Google/Mozilla for other phones), not over Tailscale. Your Pi uses its own Unbound DNS with a blocklist, so check the name resolves:
 
@@ -225,6 +226,70 @@ Then tap **Send test notification** and close the app.
 
 If a friend gets the **"No Tailscale identity"** page instead, `tailscale serve` isn't passing their identity through. Send yourself the list of header names it shows. That tells you exactly what arrived.
 
+### Voice calls (coturn)
+
+Calls are off until you do this once. Friends' phones can't reach each other directly (each only shares the `fivepi` node), so all call audio goes through coturn, a small TURN relay, on fivepi. It listens **only on fivepi's Tailscale IP** and refuses to relay anywhere except back to itself, so it can't be used to reach your LAN, the tailnet or the internet. `tailscale serve` can't carry UDP, so phones reach coturn directly at that IP. Run these from `~/tailgate`, one line at a time.
+
+**1. Install coturn.** Debian enables and starts it with an empty config; the next steps replace that.
+
+```bash
+sudo apt install -y coturn
+```
+
+**2. Generate the shared secret** into a file only root and coturn can read. Orbit uses it to mint 1-hour call credentials, so it never hands a fixed password to anyone.
+
+```bash
+sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/turnserver-secret' && sudo chown root:turnserver /etc/turnserver-secret && sudo chmod 0640 /etc/turnserver-secret
+```
+
+**3. Put the secret and your Tailscale IP in Orbit's config,** and make the config readable by you only. The first line adds an empty `[calls]` section if your `config.toml` doesn't have one yet.
+
+```bash
+grep -q '^\[calls\]' config.toml || printf '\n[calls]\nturn_host = ""\nturn_secret = ""\n' >> config.toml
+```
+
+```bash
+chmod 600 config.toml && sed -i -e "s|^turn_host = .*|turn_host = \"$(tailscale ip -4)\"|" -e "s|^turn_secret = .*|turn_secret = \"$(sudo cat /etc/turnserver-secret)\"|" config.toml
+```
+
+**4. Install the coturn config** with your Tailscale IP and the secret filled in. coturn can't read the secret from a separate file, so the installed `/etc/turnserver.conf` holds it too and gets the same `root:turnserver 0640`.
+
+```bash
+sudo sh -c 'sed -e "s/__TAILSCALE_IP__/$(tailscale ip -4)/g" -e "s/__TURN_SECRET__/$(cat /etc/turnserver-secret)/" deploy/coturn.conf > /etc/turnserver.conf' && sudo chown root:turnserver /etc/turnserver.conf && sudo chmod 0640 /etc/turnserver.conf
+```
+
+**5. Enable and start coturn, then restart Orbit.** If Tailscale isn't up yet at boot, coturn keeps retrying and binds once the Tailscale IP appears.
+
+```bash
+sudo systemctl enable coturn && sudo systemctl restart coturn && sudo systemctl restart tailgate
+```
+
+**6. Check it.** This makes two test clients relay packets to each other through coturn. It should print `Total lost packets 0 (0.000000%)`:
+
+```bash
+turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-test -y -n 3 -m 1 -c "$(tailscale ip -4)" 2>&1 | grep "Total lost"
+```
+
+And this checks coturn refuses to relay anywhere else (here, the Pi's own SSH port). It should print `error 403 (Forbidden IP)`:
+
+```bash
+turnutils_uclient -W "$(sudo cat /etc/turnserver-secret)" -u orbit-test -e 127.0.0.1 -r 22 -n 1 -m 1 "$(tailscale ip -4)" 2>&1 | grep -m1 "Forbidden"
+```
+
+If the first test prints nothing, look at `sudo journalctl -u coturn -n 30`. coturn logs to syslog; it never logs passwords, and the usernames in its log are random per call, so they don't say who called.
+
+**7. Let friends reach it.** In the Tailscale admin console's access controls, add the coturn ports to the existing rule that shares fivepi's IP with your friends, so its `ip` list reads:
+
+```json
+"ip": ["tcp:10443", "udp:3478", "tcp:3478", "udp:49160-49200"]
+```
+
+`3478` is coturn itself (UDP, with TCP as a fallback) and `49160-49200` are the relay ports. Nothing else on fivepi becomes reachable, and coturn isn't listening on your LAN or the internet at all.
+
+**Using calls.** Open a DM and tap the phone button in its header (it's hidden if either of you blocked the other). The other phone rings with **Accept** and **Decline**; if Orbit isn't open on screen there, they get an "Incoming call" notification instead (when DM notifications are on), and tapping it opens Orbit on the ringing call. A call rings for 30 seconds, then it's a missed call. One call at a time per person: anyone already on a call is "busy".
+
+**Keep Orbit open during a call.** iPhone pauses a web app's microphone when you switch apps or lock the screen, so Orbit keeps the screen on during calls and, if you leave and come back, shows a reminder and reconnects the audio. If the connection drops, the call waits 15 seconds for the phone to come back before it ends. Speaker selection only appears where the browser really supports choosing an audio output (not on iPhone, where you use the phone's own audio controls).
+
 ### House rules
 
 Everyone sees a full-screen "Welcome to Orbit" card with the rules on their first visit. They have to tap **I agree** before they can post or react. Anyone can re-read the rules later: tap the person icon, then **House rules**.
@@ -261,6 +326,16 @@ sudo journalctl -u tailgate -n 30 --no-pager
 ```
 
 Optional: the group limits are in a new `[groups]` section (see Configuration). Without it you get 50 members per group and 50 groups per person. Everyone's notification settings carry over, and "Messages in my groups" is now on by default for anyone who never changed it.
+
+### Upgrading from Phase 9 (voice calls)
+
+Phase 10 adds 1:1 voice calls in DMs. No new Python dependencies; calls need coturn (a Debian package) and stay off until you set it up. Pull and restart:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+Then follow "Voice calls (coturn)" above, including the Tailscale grant for your friends. Also in this update: when someone is removed from the guest list, the group invites they **sent** are deleted too, not just the ones sent to them. And group notifications ("New message in a group", "New group invite") now show their real text on iPhone; before, the service worker didn't know them and showed a generic "New activity".
 
 ### Upgrading to the Orbit name
 
@@ -514,6 +589,9 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 | `app.require_standalone` | `true` | Only run as the installed Home Screen app, for everyone including the admin. A browser tab shows the install page (only `/admin` works there). A UX nudge, not a security control |
 | `groups.max_members` | `50` | Most members in one group (the owner counts). Checked when inviting and when accepting |
 | `groups.max_groups_per_user` | `50` | Most groups one person can be in. Checked when creating a group and when accepting an invite |
+| `calls.turn_host` | – | fivepi's Tailscale IPv4 address (`tailscale ip -4`). Must be in `100.64.0.0/10`. Calls are off unless this and `turn_secret` are set |
+| `calls.turn_port` | `3478` | coturn's port |
+| `calls.turn_secret` | – | The same secret as `/etc/turnserver-secret`. Keep `config.toml` at `chmod 600` |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
 Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat attachments use the Files tab's limits (`uploads.max_file_mb`, and `uploads.file_quota_mb` covers both together). DMs and groups share one rate limit: messages sent anywhere count toward the same per-person budget.
@@ -828,6 +906,22 @@ Use three devices signed in as three friends: Sam (device 1), Quinn (device 2) a
    .venv/bin/python -m unittest discover -s tests -v
    ```
 
+**Q. Voice calls (two iPhones)**
+
+You need two people with Orbit on their Home Screens, both with the Tailscale grant from "Voice calls (coturn)". Put one phone on **cellular** (Wi-Fi off) and the other on Wi-Fi, so the call really crosses networks.
+
+1. **A call.** In a DM, tap the phone button. The caller sees the other person's name, "Calling…" and **Cancel**. The other phone shows a full-screen card with **Accept** (green) and **Decline** (red) and plays the ringtone (unless its silent switch is on). Accept: within a few seconds both sides show a running timer and can hear each other.
+2. **Mute.** Tap **Mute** on one phone: the other stops hearing it. Tap again to unmute.
+3. **End from each side.** End one call from the caller and another from the callee. Both cards close on both phones, and the DM gets a line like "Voice call · 0:42" on both.
+4. **Missed call.** Call and let it ring for 30 seconds (or cancel before it's answered). The callee's card says "Missed call" and the DM gets a "Missed call" line, which shows as unread for the callee. There's no extra notification for it.
+5. **Decline.** Call and tap **Decline**: the caller sees "Declined", and the DM gets a "Declined" line.
+6. **Busy.** While two people are on a call, have a third person call either of them: they get "… is on another call."
+7. **Notification.** Close Orbit on the callee's phone and call it. A notification says only "Orbit / Incoming call", with no name. Tap it within 30 seconds: Orbit opens that DM with the ringing card.
+8. **Block mid-ring.** Call, and while it rings, block the caller from the callee's DM menu. The ringing stops at once and the caller sees "Call ended". The phone button is gone from that DM for both until it's unblocked.
+9. **Lock the screen mid-call.** Expect the locked phone's microphone to pause (the other side hears silence; that's iOS, not a bug). Unlock and return to Orbit: a banner says "Keep Orbit open during calls; iPhone pauses the microphone when you leave the app." and the audio comes back within a few seconds.
+10. **coturn stopped.** On the Pi, run `sudo systemctl stop coturn`, then call and accept. Within about 20 seconds both phones show "Call couldn't connect". Run `sudo systemctl start coturn` afterwards.
+11. **Automated checks.** `tests/test_calls.py` has an outsider try to start a call in someone else's DM and to accept, decline, cancel, hang up, signal, resume and fetch TURN credentials for a call they're not in (all `not_found`), and checks they never receive a call event. It also covers blocked users (both ways), block mid-ring, busy, the call rate limit, TURN credentials going only to the two participants of an active call and expiring after an hour, signals going only to the device that answered, signal shapes and the 16 KB cap, ring timeout, the reconnect grace, the DM log lines, and the call push carrying nothing about the caller.
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -870,6 +964,10 @@ Use three devices signed in as three friends: Sam (device 1), Quinn (device 2) a
 - **Push subscriptions can only point at real push services** (`web.push.apple.com`, `fcm.googleapis.com`, Mozilla, Windows) over HTTPS, so a subscription can't make the Pi call an internal or arbitrary URL. Endpoints and keys stay server-side and are never logged; on a 403 only the push service's reason code is logged. Sending runs on a background worker with a 5-second timeout, so a slow push service never holds up chat.
 - **VAPID keys** are generated once into `data/vapid_private.pem` (`0600`) and reused across restarts. Each push's token has a configurable `sub` contact and expires 6 hours ahead.
 - The service worker is served from `/sw.js` (scope `/`, `Cache-Control: no-cache`) and only handles pushes and notification taps. The CSP gains `worker-src 'self'` and nothing else.
+- **Calls: the server is the referee.** `call_start` runs the DM participant check (the other person still on the guest list, no block either way), allows one call per person ("busy") and at most 5 call starts a minute per person. Every other call event names a random call id and is refused with `not_found` unless the sender is one of that call's two people. Call events are only ever sent to the two participants' own sockets, never to a room or everyone. Once a call is answered, SDP and ICE are relayed only between the caller's socket and the **one** callee device that answered (the callee's other devices stop ringing). Signals are shape-checked and capped at 16 KB. The caller always makes the offers. A dropped socket can rejoin its call within 15 seconds only with a per-call token that was given to that device alone. A block or a removal ends a call immediately.
+- **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
+- **No fixed TURN password.** coturn uses `use-auth-secret`: Orbit mints credentials as username `<unix expiry>:<random id>` and password `base64(HMAC-SHA1(secret, username))`, valid for 1 hour. They're sent only in socket events to the two participants of an answered call (never in the page HTML or the hello payload), and the random id means coturn's log doesn't say who called. The secret lives in `/etc/turnserver-secret`, `/etc/turnserver.conf` (both `root:turnserver 0640`) and `config.toml` (`0600`), never in the repo. `turn_host` must be a Tailscale address (`100.64.0.0/10`) or Orbit refuses to start.
+- **Calls use the microphone only after a tap** on Call or Accept, and every way a call ends stops the microphone and closes the connection. Remote audio plays through a plain `<audio>` element. The page's CSP and `Permissions-Policy` are unchanged (WebRTC isn't governed by `connect-src`, and `microphone=(self)` was already there for voice messages).
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
 
 ## Project layout
@@ -885,6 +983,7 @@ tailgate/
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
   groups.py        invite-only groups: membership checks, per-group rooms, invites, owner controls, system lines, expiry
+  calls.py         1:1 voice calls: call state, signaling relay, TURN credentials, ring timeout, reconnect grace, DM log lines
   extras.py        the + menu's polls, plans, dice and short fuse: validation, server-side rolls
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
@@ -892,11 +991,12 @@ tailgate/
   uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
   media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, groups.js, files.js, stories.js, plus.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: push payloads never contain user content; groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
+tests/             unit tests: push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
+deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 ```
 
 ## Icons

@@ -17,7 +17,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import Database, now_ms
 from .rules import Rules
-from . import dms, extras, groups as groupsmod, push as pushmod, uploads_api
+from . import calls as callsmod, dms, extras, groups as groupsmod, push as pushmod, uploads_api
 from .keys import UserIds
 
 log = logging.getLogger("tailgate")
@@ -282,6 +282,7 @@ def create_app(cfg: Config):
         push.socket_connected(request.sid)
         dm.on_connect(ident.login, request.sid)    # rooms of this user's own conversations
         grp.on_connect(ident.login, request.sid)   # rooms of this user's current groups
+        calls.on_connect(ident.login, request.sid)  # still ringing? this socket rings too
         u = db.get_user(ident.login)
         allowed = known_logins()
         emit("hello", {
@@ -293,6 +294,7 @@ def create_app(cfg: Config):
                 "is_admin": is_admin(ident.login),
                 "rules_ok": u["rules_version"] >= cfg.rules_version,
             },
+            "calls": cfg.calls_enabled,   # a flag only: TURN details come during a call
             "rules_version": cfg.rules_version,
             "reactions": REACTIONS,
             "users": {uid(r["login"]): display_name(r["login"], r["display_name"], r["nickname"])
@@ -309,6 +311,7 @@ def create_app(cfg: Config):
 
     @socketio.on("disconnect")
     def on_disconnect(*_args):
+        calls.on_disconnect(presence.login_for(request.sid), request.sid)   # starts the reconnect grace
         presence.remove(request.sid)
         push.socket_gone(request.sid)
         broadcast_presence()
@@ -514,6 +517,8 @@ def create_app(cfg: Config):
         also_removed=lambda login: grp.on_user_removed(login),
         group_delete_message=lambda msg_id: grp.delete_reported(msg_id),
         admin_nudge=admin_nudge,
+        call_blocked=lambda a, b: calls.on_block(a, b),
+        end_call=lambda login: calls.end_for_user(login, "removed"),
     ))
 
     # ---- invite-only groups -----------------------------------------------
@@ -527,6 +532,17 @@ def create_app(cfg: Config):
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
         admin_nudge=admin_nudge,
+    ))
+
+    # ---- 1:1 voice calls ---------------------------------------------------
+
+    def name_of(login: str) -> str:
+        u = db.get_user(login)
+        return display_name(login, u["display_name"] if u else None, u["nickname"] if u else None)
+
+    calls = callsmod.install(socketio, cfg, db, allow, SimpleNamespace(
+        current_login=current_login, presence=presence, uid=uid, name_of=name_of,
+        dm=dm, notify=push.notify,
     ))
 
     # ---- expiry sweeper -------------------------------------------------

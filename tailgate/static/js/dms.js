@@ -12,7 +12,7 @@
   const ui = {
     pane: $("pane-dms"), home: $("dm-home"), list: $("dm-list"), empty: $("dm-empty"), newBtn: $("dm-new-btn"),
     convo: $("dm-convo"), back: $("dm-back"), avatar: $("dm-avatar"), name: $("dm-name"), sub: $("dm-sub"),
-    more: $("dm-more"), banner: $("dm-banner"), composer: $("dm-composer"), input: $("dm-input"),
+    more: $("dm-more"), call: $("dm-call"), banner: $("dm-banner"), composer: $("dm-composer"), input: $("dm-input"),
     badge: $("dm-badge"), welcome: $("welcome"),
     newDialog: $("dm-new"), contacts: $("dm-contacts"), contactsEmpty: $("dm-contacts-empty"), newClose: $("dm-new-close"),
     options: $("dm-options"), optionsTitle: $("dm-options-title"), optionsClose: $("dm-options-close"), blockBtn: $("dm-block-btn"),
@@ -104,7 +104,7 @@
     const d = c.data;
     c.nm.textContent = d.other_name;
     c.sub.hidden = !d.removed;
-    c.preview.textContent = (d.last.author === me() ? "You: " : "") + d.last.body.replace(/\s+/g, " ");
+    c.preview.textContent = (d.last.author === me() && d.last.kind !== "system" ? "You: " : "") + d.last.body.replace(/\s+/g, " ");
     c.dot.hidden = !d.unread;
     c.li.classList.toggle("unread", !!d.unread);
     T.applyEmber(c.li, c.label, d.last.created_at, d.last.expires_at, T.now());
@@ -151,6 +151,8 @@
     ui.banner.hidden = !banner;
     ui.composer.hidden = !!banner;
     view.canSend = !banner;
+    // the phone button: only where you could message them (never across a block)
+    ui.call.hidden = !!banner || !state.calls || !T.startCall;
     if (banner) view.setFuse(null);
     view.updateSendState();
   }
@@ -220,6 +222,8 @@
     });
   }
   T.openDM = openDM;
+  T.currentDM = () => current;
+  ui.call.addEventListener("click", () => { if (current && T.startCall) T.startCall(current); });
 
   // ---------- new message picker ----------
   ui.newBtn.addEventListener("click", () => {
@@ -336,8 +340,10 @@
     }
     const c = convs.get(m.conv);
     if (!c) { refreshList(); return; }
-    c.data.last = { id: m.id, author: m.author, body: m.body.slice(0, 120), created_at: m.created_at, expires_at: m.expires_at };
-    c.data.unread = c.data.unread || (!mine && !openAndVisible(m.conv));
+    c.data.last = { id: m.id, author: m.author, body: m.body.slice(0, 120), kind: m.kind, created_at: m.created_at, expires_at: m.expires_at };
+    // a call log line is only "unread" when it's a missed call
+    const counts = m.kind !== "system" || (m.data && m.data.call === "missed");
+    c.data.unread = c.data.unread || (!mine && counts && !openAndVisible(m.conv));
     fillRow(c);
     ui.list.prepend(c.li);
     renderBadge();

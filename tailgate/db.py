@@ -932,7 +932,7 @@ class Database:
             return conn.execute(
                 "SELECT c.id, CASE WHEN c.user_a = ? THEN c.user_b ELSE c.user_a END AS other, "
                 "m.id AS last_id, substr(m.body, 1, 121) AS last_body, m.author_login AS last_author, "
-                "m.created_at AS last_created, m.expires_at AS last_expires, "
+                "m.kind AS last_kind, m.created_at AS last_created, m.expires_at AS last_expires, "
                 "EXISTS (SELECT 1 FROM dm_messages x WHERE x.conversation_id = c.id AND x.expires_at > ? "
                 "        AND x.author_login != ? AND x.seq > COALESCE((SELECT r.read_seq FROM dm_reads r "
                 "        WHERE r.conversation_id = c.id AND r.login = ?), 0)) AS unread "
@@ -946,9 +946,10 @@ class Database:
 
     def dm_add_message(self, conv_id: str, author: str, body: str, lifetime_s: int,
                        reply_to: str | None = None, *, kind: str = "text", data: str | None = None,
-                       attachment: dict | None = None) -> sqlite3.Row | None:
+                       attachment: dict | None = None, read_by: tuple[str, ...] = ()) -> sqlite3.Row | None:
         """Insert a DM. Returns None if reply_to isn't a live message in the
-        SAME conversation. The author's read pointer moves to the new message."""
+        SAME conversation. The author's read pointer moves to the new message
+        (and those of read_by: a call log line both people already saw)."""
         t = now_ms()
         expires = t + lifetime_s * 1000
         with self.tx() as conn:
@@ -967,7 +968,8 @@ class Database:
             if attachment is not None:
                 self._insert_attachment(conn, attachment, conv_id, public_id, author, t, expires)
             conn.execute("UPDATE dm_conversations SET expires_at = MAX(expires_at, ?) WHERE id = ?", (expires, conv_id))
-            self._dm_mark_read(conn, conv_id, author, seq, t)
+            for lg in {author, *read_by}:
+                self._dm_mark_read(conn, conv_id, lg, seq, t)
             return conn.execute(self._DM_SELECT + "WHERE m.seq = ?", (seq,)).fetchone()
 
     def dm_history(self, conv_id: str, limit: int) -> list[sqlite3.Row]:
@@ -1026,7 +1028,8 @@ class Database:
         t = now_ms()
         with self.tx() as conn:
             row = conn.execute(
-                "SELECT seq FROM dm_messages WHERE id = ? AND conversation_id = ? AND expires_at > ?",
+                "SELECT seq FROM dm_messages WHERE id = ? AND conversation_id = ? AND expires_at > ? "
+                "AND kind != 'system'",
                 (msg_id, conv_id, t),
             ).fetchone()
             if row is None:

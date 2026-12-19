@@ -1,4 +1,4 @@
-/* Tailgate service worker: web push only (no caching, no fetch handler).
+/* Orbit service worker: web push only (no caching, no fetch handler).
  *
  * Rules:
  * - EVERY push shows a notification. Safari revokes subscriptions that get
@@ -10,8 +10,8 @@
 "use strict";
 
 const TITLE = "Orbit";
-const BODIES = ["New DM", "New message in the chat", "New story", "Test notification"];
-const TAGS = ["tg-dm", "tg-chat", "tg-story", "tg-test"];
+const BODIES = ["New DM", "New message in a group", "New group invite", "New story", "Incoming call", "Test notification"];
+const TAGS = ["tg-dm", "tg-chat", "tg-invite", "tg-story", "tg-call", "tg-test"];
 const URLS = ["/#dms", "/#chat", "/#stories"];
 const ICON = "/static/icons/icon-192.png";
 

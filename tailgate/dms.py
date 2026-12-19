@@ -177,6 +177,7 @@ def install(socketio, cfg, db, allow, h):
     def on_user_removed(login: str) -> None:
         """Cut a removed user off and tell their DM partners."""
         sids = h.presence.sids_for(login)
+        h.end_call(login)   # their call ends before they're cut off
         kick(login)
         h.forget_push(login)
         for conv in db.dm_conversations_of(login):
@@ -213,7 +214,7 @@ def install(socketio, cfg, db, allow, h):
             out.append({
                 "id": r["id"], "other": h.uid(r["other"]), "other_name": name_of(r["other"]),
                 "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
-                "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body,
+                "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body, "kind": r["last_kind"],
                          "created_at": r["last_created"], "expires_at": r["last_expires"]},
             })
         return {"ok": True, "conversations": out}
@@ -315,6 +316,18 @@ def install(socketio, cfg, db, allow, h):
         emit_conv(conv, "dm_message", msg_payload(row))   # room-only, like text DMs
         h.notify_dm(login, other)   # zero-content push
         return row
+
+    def system_line(conv_id: str, author: str, text: str, read_by: tuple[str, ...] = (), data=None) -> None:
+        """A centered line in the DM ("Missed call", "Voice call · 4:12"),
+        written by the server. It expires like any other message and gets no
+        push of its own."""
+        conv = db.dm_get_conversation(conv_id)
+        if conv is None or author not in (conv["user_a"], conv["user_b"]):
+            return
+        row = db.dm_add_message(conv_id, author, text, cfg.message_lifetime_seconds, kind="system",
+                                data=extras.dumps(data) if data else None, read_by=read_by)
+        if row is not None:
+            emit_conv(conv, "dm_message", msg_payload(row))
 
     def post_attachment(login: str, conv_id: str, kind: str, body: str, data: dict, attachment: dict):
         """Called by uploads_api after the bytes are stored. Re-checks the
@@ -454,7 +467,7 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": err}
         msg_id = msg_id_arg(data)
         msg = db.dm_get_message(conv["id"], msg_id) if msg_id else None
-        if msg is None:
+        if msg is None or msg["kind"] == "system":
             return {"ok": False, "error": "not_found"}
         if msg["author_login"] == login:
             return {"ok": False, "error": "own_message"}
@@ -479,6 +492,7 @@ def install(socketio, cfg, db, allow, h):
         if target == login:
             return {"ok": False, "error": "self"}
         db.dm_block(login, target)
+        h.call_blocked(login, target)   # a call between them (even one ringing) ends now
         conv = db.dm_conversation_between(login, target)
         if conv is not None:
             leave(login, conv["id"])   # the blocker stops receiving anything from it
@@ -586,4 +600,6 @@ def install(socketio, cfg, db, allow, h):
         "sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
         "post_attachment": staticmethod(post_attachment), "can_read": staticmethod(can_read),
         "can_write": staticmethod(can_write), "viewonce_opened": staticmethod(viewonce_opened),
+        "system_line": staticmethod(system_line), "check_participant": staticmethod(check_participant),
+        "kick": staticmethod(kick),
     })()

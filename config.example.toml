@@ -37,6 +37,16 @@ history_limit = 300
 max_members = 50
 max_groups_per_user = 50
 
+[calls]
+# 1:1 voice calls in DMs. Audio is relayed by coturn on fivepi (see the
+# README, "Voice calls"). Leave either value empty to turn calls off.
+# fivepi's Tailscale IPv4 address, from: tailscale ip -4
+turn_host = ""
+turn_port = 3478
+# The same secret as /etc/turnserver-secret (openssl rand -hex 32). Keep this
+# file chmod 600: anyone with the secret can mint TURN credentials.
+turn_secret = ""
+
 [rules]
 # House rules shown on each person's first visit. Edit the text in rules.md
 # (copy it from rules.example.md); changes show up without a restart.

@@ -1303,6 +1303,7 @@
     state.reactionSet = h.reactions;
     state.rulesOk = h.me.rules_ok;
     state.rulesVersion = h.rules_version;
+    state.calls = h.calls === true;   // a flag only; TURN details arrive during a call
     state.blocked = false;
     state.users = new Map(Object.entries(h.users));
     for (const v of views) v.o.input.maxLength = h.max_length;

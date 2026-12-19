@@ -7,6 +7,7 @@ Uses the stdlib tomllib parser (Python 3.11+), so no extra dependency.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 import tomllib
@@ -62,6 +63,16 @@ class Config:
     # pushes whose JWT lacks a valid one.
     push_subject: str = "mailto:admin@example.invalid"
 
+    # 1:1 voice calls (Phase 10). Audio is relayed through coturn on fivepi's
+    # Tailscale IP; calls are off unless both turn_host and turn_secret are set.
+    turn_host: str = ""
+    turn_port: int = 3478
+    turn_secret: str = ""
+
+    @property
+    def calls_enabled(self) -> bool:
+        return bool(self.turn_host and self.turn_secret)
+
     # Uploads (files tab + stories). upload_dir_explicit means it came from
     # TAILGATE_UPLOAD_DIR or config: then it must already exist (so an
     # unmounted HDD never silently fills the SD card).
@@ -103,6 +114,7 @@ def load_config() -> Config:
     app_sec = raw.get("app", {})
     push_sec = raw.get("push", {})
     groups_sec = raw.get("groups", {})
+    calls_sec = raw.get("calls", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -140,6 +152,23 @@ def load_config() -> Config:
     c.push_subject = str(push_sec.get("subject", c.push_subject)).strip()
     if not (c.push_subject.startswith("mailto:") and "@" in c.push_subject) and not c.push_subject.startswith("https://"):
         raise SystemExit("[tailgate] [push] subject must be a mailto: address or an https:// URL")
+
+    c.turn_host = str(calls_sec.get("turn_host", "")).strip()
+    c.turn_port = int(calls_sec.get("turn_port", c.turn_port))
+    c.turn_secret = str(calls_sec.get("turn_secret", "")).strip()
+    if c.turn_host:
+        # Only a Tailscale address (100.64.0.0/10): coturn must never be
+        # handed out on a LAN or public address.
+        try:
+            ip = ipaddress.ip_address(c.turn_host)
+        except ValueError:
+            raise SystemExit("[tailgate] [calls] turn_host must be fivepi's Tailscale IPv4 address (tailscale ip -4)")
+        if ip.version != 4 or ip not in ipaddress.ip_network("100.64.0.0/10"):
+            raise SystemExit("[tailgate] [calls] turn_host must be a Tailscale address (100.64.0.0/10)")
+    if not 1 <= c.turn_port <= 65535:
+        raise SystemExit("[tailgate] [calls] turn_port must be a port number")
+    if c.turn_secret and len(c.turn_secret) < 32:
+        raise SystemExit("[tailgate] [calls] turn_secret is too short; generate it with: openssl rand -hex 32")
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
 

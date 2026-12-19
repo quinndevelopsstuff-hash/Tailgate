@@ -141,6 +141,9 @@
           </button>
           <span id="dm-avatar" class="avatar big"></span>
           <span class="dm-who"><span id="dm-name" class="dm-name"></span><span id="dm-sub" class="dm-sub"></span></span>
+          <button id="dm-call" class="round-btn" type="button" aria-label="Voice call" hidden>
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg>
+          </button>
           <button id="dm-more" class="round-btn" type="button" aria-label="Conversation options">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
           </button>
@@ -522,7 +525,51 @@
   </div>
 </div>
 
+{# Voice calls (calls.js). A modal dialog so it sits above any open sheet. #}
+<dialog id="call-screen" class="call-screen" aria-labelledby="call-name">
+  <div class="call-card">
+    <span id="call-avatar" class="avatar call-avatar" aria-hidden="true"></span>
+    <h2 id="call-name" class="call-name"></h2>
+    <p id="call-status" class="call-status" role="status" aria-live="polite"></p>
+    <div class="call-actions">
+      <span id="call-mute-wrap" class="call-action" hidden>
+        <button id="call-mute" class="call-btn" type="button" aria-pressed="false" aria-label="Mute">
+          <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button><span class="call-label">Mute</span>
+      </span>
+      <span id="call-speaker-wrap" class="call-action" hidden>
+        <button id="call-speaker" class="call-btn" type="button" aria-label="Speaker">
+          <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button><span id="call-speaker-label" class="call-label">Speaker</span>
+      </span>
+      <span id="call-decline-wrap" class="call-action" hidden>
+        <button id="call-decline" class="call-btn end" type="button" aria-label="Decline">
+          <span class="call-hang"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg></span>
+        </button><span class="call-label">Decline</span>
+      </span>
+      <span id="call-accept-wrap" class="call-action" hidden>
+        <button id="call-accept" class="call-btn accept" type="button" aria-label="Accept">
+          <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg>
+        </button><span class="call-label">Accept</span>
+      </span>
+      <span id="call-end-wrap" class="call-action" hidden>
+        <button id="call-end" class="call-btn end" type="button" aria-label="End call">
+          <span class="call-hang"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg></span>
+        </button><span id="call-end-label" class="call-label">End</span>
+      </span>
+    </div>
+  </div>
+  <audio id="call-remote" autoplay playsinline></audio>
+  <audio id="call-ring" src="{{ url_for('static', filename='sounds/ring.wav') }}" loop preload="auto" playsinline></audio>
+</dialog>
+<div id="call-banner" class="call-banner" role="status" hidden>
+  <span>Keep Orbit open during calls; iPhone pauses the microphone when you leave the app.</span>
+  <button id="call-banner-close" class="round-btn" type="button" aria-label="Dismiss">
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+  </button>
+</div>
+
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
 {% endblock %}

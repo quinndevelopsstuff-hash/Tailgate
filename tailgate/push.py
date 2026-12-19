@@ -45,13 +45,16 @@ PAYLOADS = {
     "chat":  {"title": "Orbit", "body": "New message in a group",  "tag": "tg-chat",  "url": "/#chat"},
     "invite": {"title": "Orbit", "body": "New group invite",       "tag": "tg-invite", "url": "/#chat"},
     "story": {"title": "Orbit", "body": "New story",               "tag": "tg-story", "url": "/#stories"},
+    "call":  {"title": "Orbit", "body": "Incoming call",           "tag": "tg-call",  "url": "/#dms"},
     "test":  {"title": "Orbit", "body": "Test notification",       "tag": "tg-test",  "url": "/#chat"},
 }
-URGENCY = {"dm": "high", "chat": "normal", "invite": "normal", "story": "normal", "test": "high"}
+URGENCY = {"dm": "high", "chat": "normal", "invite": "normal", "story": "normal", "call": "high", "test": "high"}
+# A call rings for 30 seconds: a push that arrives later is useless, so it dies sooner.
+TTL_FOR = {"call": 30}
 # Which settings toggle decides each kind: invites ride on "Direct messages
 # and group invites"; group messages are also skipped for a muted group (the
 # caller leaves those people out).
-PREF_FOR = {"dm": "dm", "invite": "dm", "chat": "chat", "story": "story"}
+PREF_FOR = {"dm": "dm", "invite": "dm", "call": "dm", "chat": "chat", "story": "story"}
 
 # Push services real browsers use. Anything else is refused, so a
 # subscription can't point the Pi at an arbitrary (e.g. internal) URL.
@@ -69,7 +72,7 @@ LAST_INSTANCE = None
 def build_payload(kind: str) -> str:
     """The complete push body. Constants plus a timestamp, nothing else."""
     p = dict(PAYLOADS[kind])
-    p["expires_at"] = int(time.time() * 1000) + TTL_SECONDS * 1000
+    p["expires_at"] = int(time.time() * 1000) + TTL_FOR.get(kind, TTL_SECONDS) * 1000
     return json.dumps(p, separators=(",", ":"))
 
 
@@ -153,6 +156,11 @@ class Push:
         with self._lock:
             return bool(sids) and all(self._visible.get(s, False) for s in sids)
 
+    def _any_visible(self, login: str) -> bool:
+        sids = self.presence.sids_for(login)
+        with self._lock:
+            return any(self._visible.get(s, False) for s in sids)
+
     # ---- deciding who gets a push (all server-side) --------------------------
 
     def notify(self, kind: str, actor: str, recipients) -> None:
@@ -173,10 +181,12 @@ class Push:
             a, b = self.db.dm_block_state(login, actor)
             if a or b:
                 continue
-            if self._all_visible(login):
+            # a call rings on screen if ANY of their devices has Orbit open and visible
+            if self._any_visible(login) if kind == "call" else self._all_visible(login):
                 continue
             with self._lock:
-                if now - self._last.get((login, kind), -1e9) < COLLAPSE_SECONDS:
+                # calls aren't collapsed (a quick redial must ring); call_start is rate-limited instead
+                if kind != "call" and now - self._last.get((login, kind), -1e9) < COLLAPSE_SECONDS:
                     continue
                 self._last[(login, kind)] = now
             self._enqueue(login, kind)
@@ -247,7 +257,7 @@ class Push:
             sub, data=payload, vapid_private_key=self._vapid,
             # a fresh dict every time: pywebpush caches "aud" into it
             vapid_claims={"sub": self.cfg.push_subject, "exp": int(time.time()) + JWT_LIFETIME_SECONDS},
-            ttl=TTL_SECONDS, headers={"Urgency": URGENCY[kind]},
+            ttl=TTL_FOR.get(kind, TTL_SECONDS), headers={"Urgency": URGENCY[kind]},
             timeout=SEND_TIMEOUT_SECONDS, requests_session=session,
         )
 
