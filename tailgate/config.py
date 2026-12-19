@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
+MB = 1024 * 1024
 
 # The app only ever binds here. Not configurable on purpose: the only way in
 # must be through `tailscale serve`, so nobody on the LAN can forge the
@@ -49,6 +50,19 @@ class Config:
 
     data_dir: Path = PROJECT_DIR / "data"
 
+    # Uploads (files tab + stories). upload_dir_explicit means it came from
+    # TAILGATE_UPLOAD_DIR or config: then it must already exist (so an
+    # unmounted HDD never silently fills the SD card).
+    upload_dir: Path = PROJECT_DIR / "data" / "uploads"
+    upload_dir_explicit: bool = False
+    max_file_bytes: int = 1024 * MB
+    file_quota_bytes: int = 1536 * MB
+    story_max_bytes: int = 300 * MB
+    story_quota_bytes: int = 1024 * MB
+    story_video_max_seconds: float = 15.0
+    story_videos_per_day: int = 10
+    min_free_disk_bytes: int = 2048 * MB
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "tailgate.db"
@@ -73,6 +87,7 @@ def load_config() -> Config:
     access = raw.get("access", {})
     chat = raw.get("chat", {})
     rules = raw.get("rules", {})
+    uploads = raw.get("uploads", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -101,4 +116,18 @@ def load_config() -> Config:
     c.rules_file = _resolve(str(rules.get("file", "rules.md")))
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
+
+    up = os.environ.get("TAILGATE_UPLOAD_DIR") or str(uploads.get("dir", "")).strip()
+    if up:
+        c.upload_dir, c.upload_dir_explicit = _resolve(up), True
+    else:
+        c.upload_dir = c.data_dir / "uploads"
+    mb = lambda key, default: int(float(uploads.get(key, default)) * MB)
+    c.max_file_bytes = mb("max_file_mb", 1024)
+    c.file_quota_bytes = mb("file_quota_mb", 1536)
+    c.story_max_bytes = mb("story_max_mb", 300)
+    c.story_quota_bytes = mb("story_quota_mb", 1024)
+    c.min_free_disk_bytes = mb("min_free_disk_mb", 2048)
+    c.story_video_max_seconds = float(uploads.get("story_video_max_seconds", 15))
+    c.story_videos_per_day = int(uploads.get("story_videos_per_day", 10))
     return c

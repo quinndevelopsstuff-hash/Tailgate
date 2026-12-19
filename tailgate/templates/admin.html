@@ -24,6 +24,19 @@
     <p class="muted small">Deleting is instant and permanent for everyone.</p>
     <ul id="admin-messages" class="rows"></ul>
   </section>
+
+  <section class="card">
+    <h2>Files</h2>
+    <p id="uploads-error" class="status" hidden></p>
+    <p class="muted small">Deleting removes the file from disk right away.</p>
+    <ul id="admin-files" class="rows"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Stories</h2>
+    <p class="muted small">Deleting removes the story from disk right away.</p>
+    <ul id="admin-stories" class="rows"></ul>
+  </section>
 </div>
 <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/admin.js') }}"></script>

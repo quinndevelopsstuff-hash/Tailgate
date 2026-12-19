@@ -257,22 +257,34 @@
   }
 
   // ---------- cooling embers ----------
-  function updateHeat(e, t) {
-    const remaining = e.data.expires_at - t;
-    const lifetime = Math.max(1, e.data.expires_at - e.data.created_at) || state.lifetime;
+  // Shared by chat, files and stories: how "hot" something is and its label.
+  function emberOf(created, expires, t) {
+    const remaining = expires - t;
+    const lifetime = Math.max(1, expires - created) || state.lifetime;
     const heat = Math.max(0, Math.min(1, remaining / lifetime));
-    // ease so messages stay warm for a while, then cool faster near the end
-    const eased = Math.pow(heat, 0.7);
-    e.li.style.setProperty("--heat", eased.toFixed(3));
     const ember = remaining <= HOUR;
-    e.li.classList.toggle("ember", ember);
-    e.meta.textContent = ember
-      ? "ember, " + Math.max(1, Math.ceil(remaining / MIN)) + "m"
-      : Math.min(23, Math.floor(remaining / HOUR)) + "h left";
+    return {
+      heat: Math.pow(heat, 0.7),   // stay warm for a while, then cool faster near the end
+      ember,
+      label: ember ? "ember, " + Math.max(1, Math.ceil(remaining / MIN)) + "m"
+                   : Math.min(23, Math.floor(remaining / HOUR)) + "h left",
+      expired: remaining <= 0,
+    };
+  }
+  function applyEmber(node, labelNode, created, expires, t) {
+    const e = emberOf(created, expires, t);
+    node.style.setProperty("--heat", e.heat.toFixed(3));
+    node.classList.toggle("ember", e.ember);
+    labelNode.textContent = e.label;
+    return e;
+  }
+  function updateHeat(e, t) {
+    applyEmber(e.li, e.meta, e.data.created_at, e.data.expires_at, t);
   }
 
   function tick() {
     const t = now();
+    document.dispatchEvent(new CustomEvent("tailgate:tick", { detail: { now: t } }));
     const expired = [];
     for (const [id, e] of state.msgs) {
       if (e.data.expires_at <= t) expired.push(id);
@@ -364,6 +376,17 @@
   });
   els.scroller.addEventListener("scroll", () => { if (state.menuFor) closeMenu(); }, { passive: true });
 
+  // ---------- no page text selection outside text fields (iOS long-press) ----------
+  const asEl = (t) => (t && t.nodeType === 3 ? t.parentElement : t);  // text nodes -> element
+  const isField = (t) => { t = asEl(t); return !!(t && t.closest && t.closest("input, textarea, [contenteditable]")); };
+  document.addEventListener("selectstart", (ev) => {
+    const t = asEl(ev.target);
+    if (!isField(t) && !(t && t.closest && t.closest(".sheet, .welcome"))) ev.preventDefault();
+  });
+  els.messages.addEventListener("contextmenu", (ev) => {
+    if (!isField(ev.target)) ev.preventDefault();  // no system menu over messages
+  });
+
   // ---------- touch: long-press for menu, swipe right to reply ----------
   function attachTouch(entry) {
     let x0 = 0, y0 = 0, dx = 0, mode = null, timer = null;
@@ -380,6 +403,8 @@
       timer = setTimeout(() => {
         if (mode !== "pending") return;
         mode = "menu";
+        const sel = window.getSelection && window.getSelection();
+        if (sel && !isField(document.activeElement)) sel.removeAllRanges();
         if (navigator.vibrate) navigator.vibrate(10);
         openMenu(entry);
       }, LONG_PRESS_MS);
@@ -556,6 +581,12 @@
   // ---------- socket ----------
   const socket = io({ reconnectionDelayMax: 10000 });
 
+  // Small shared surface for files.js / stories.js (loaded after this file).
+  window.Tailgate = {
+    socket, state, el, now, nameOf, showStatus, emberOf, applyEmber, initials, colorFor,
+    rulesOk: () => state.rulesOk, showRules: () => showRules(true),
+  };
+
   socket.on("hello", (h) => {
     state.me = h.me;
     state.offset = h.server_now - Date.now();
@@ -722,6 +753,7 @@
       }
       closeMenu();
       if (tab.dataset.pane === "pane-chat") { scrollToBottom(); maybeMarkSeen(); }
+      document.dispatchEvent(new CustomEvent("tailgate:tab", { detail: { pane: tab.dataset.pane } }));
     });
   }
 

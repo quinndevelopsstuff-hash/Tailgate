@@ -2,3 +2,5 @@
 Flask>=3.1,<4
 Flask-SocketIO>=5.5,<6
 simple-websocket>=1.1,<2
+# Stories: strips EXIF/GPS from photos (keeps decompression-bomb protection on)
+Pillow>=10,<14

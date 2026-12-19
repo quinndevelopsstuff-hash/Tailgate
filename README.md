@@ -9,11 +9,13 @@ A private, friends-only group chat that runs on a Raspberry Pi and is reachable 
 - "Sam is typing…" indicators.
 - Seen-by avatars under the latest message.
 - House rules that everyone agrees to on their first visit.
-- An admin page for deleting messages and managing the guest list.
+- **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
+- **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
+- An admin page for deleting messages, files and stories, and for managing the guest list.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
-- **Footprint:** one Python process, usually about 40–60 MB RAM. systemd caps it at 250 MB.
+- **Footprint:** one Python process, usually about 40–60 MB RAM. systemd caps it at 250 MB. Uploads stream straight to disk, so even a 1 GB file doesn't use more memory.
 
 ## How access works
 
@@ -31,10 +33,10 @@ iPhone ──tailnet──▶ tailscale serve (:10443, HTTPS) ──▶ 127.0.0.
 
 Every command below is one line. Run them over SSH, in order.
 
-**1. Install prerequisites.** Raspberry Pi OS Bookworm or newer ships Python 3.11+, which this needs.
+**1. Install prerequisites.** Raspberry Pi OS Bookworm or newer ships Python 3.11+, which this needs. `ffmpeg` provides `ffprobe`, which checks story video length, and `ffmpeg`, which strips video metadata. Neither one ever re-encodes anything.
 
 ```bash
-sudo apt update && sudo apt install -y git python3-venv
+sudo apt update && sudo apt install -y git python3-venv ffmpeg
 ```
 
 **2. Get the code.** The repo is private, so use your usual GitHub auth (for example `gh auth login`, or a deploy key).
@@ -43,7 +45,7 @@ sudo apt update && sudo apt install -y git python3-venv
 cd ~ && git clone https://github.com/quinndevelopsstuff-hash/tailgate.git && cd tailgate
 ```
 
-**3. Create a virtualenv and install the three dependencies.**
+**3. Create a virtualenv and install the dependencies** (Flask, Flask-SocketIO, simple-websocket, and Pillow for stripping photo metadata).
 
 ```bash
 python3 -m venv .venv
@@ -71,10 +73,24 @@ cp rules.example.md rules.md
 mkdir -p data && chmod 700 data
 ```
 
-**5. Install and start the systemd service.** This fills in your username and the folder path.
+**5. Make the upload folder on the HDD.** Files and stories can be big, so they go on the hard drive, **not the SD card**. Use a folder of their own. Don't put it inside the Jellyfin library or Nextcloud's data folder. First find where the HDD is mounted:
 
 ```bash
-sed -e "s|__USER__|$USER|g" -e "s|__DIR__|$PWD|g" tailgate.service | sudo tee /etc/systemd/system/tailgate.service > /dev/null
+findmnt -o TARGET,SOURCE,FSTYPE,SIZE -t ext4,xfs,btrfs,exfat,ntfs,ntfs3,vfat
+```
+
+The examples below use `/mnt/hdd`. Replace it with your mount point everywhere, including in step 6.
+
+```bash
+sudo mkdir -p /mnt/hdd/tailgate-uploads && sudo chown $USER: /mnt/hdd/tailgate-uploads && chmod 700 /mnt/hdd/tailgate-uploads
+```
+
+An ext4 drive works best. On exFAT or NTFS, `chown` and `chmod` have no effect, so the drive's mount options decide who can write to it. Make sure your user can.
+
+**6. Install and start the systemd service.** This fills in your username, the code folder and the upload folder. The service has a read-only filesystem except for `data/`, `allowlist.txt` and the upload folder (`ReadWritePaths`), and it waits for the HDD to be mounted before it starts (`RequiresMountsFor`).
+
+```bash
+sed -e "s|__USER__|$USER|g" -e "s|__DIR__|$PWD|g" -e "s|__UPLOAD_DIR__|/mnt/hdd/tailgate-uploads|g" tailgate.service | sudo tee /etc/systemd/system/tailgate.service > /dev/null
 ```
 
 ```bash
@@ -85,9 +101,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now tailgate
 curl -s http://127.0.0.1:8710/healthz
 ```
 
-That last command should print `ok`.
+That last command should print `ok`. If the log (`journalctl -u tailgate -n 20`) says uploads are disabled, the upload folder doesn't exist or isn't writable. Fix that and restart.
 
-**6. Expose it on your tailnet.**
+**7. Expose it on your tailnet.**
 
 ```bash
 sudo tailscale serve --bg --https=10443 http://127.0.0.1:8710
@@ -99,7 +115,7 @@ tailscale serve status
 
 The status output shows the URL, which looks like `https://fivepi.<your-tailnet>.ts.net:10443`.
 
-**7. Tell Tailgate who you are.** Open that URL on your phone. You'll get the "not on the guest list" page, and it shows your exact Tailscale login. Then edit the config:
+**8. Tell Tailgate who you are.** Open that URL on your phone. You'll get the "not on the guest list" page, and it shows your exact Tailscale login. Then edit the config:
 
 ```bash
 nano config.toml
@@ -107,7 +123,7 @@ nano config.toml
 
 Set these two values:
 
-- `public_origin` to the URL from step 6 (no trailing slash).
+- `public_origin` to the URL from step 7 (no trailing slash).
 - `admin_login` to the login the page showed you.
 
 Then restart:
@@ -147,6 +163,40 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   sudo systemctl restart tailgate
   ```
 
+### Upgrading from Phase 2 (adding files and stories)
+
+The database upgrades itself on startup. Run these one at a time. First install ffmpeg and pull the new code and dependencies (Pillow is new):
+
+```bash
+sudo apt install -y ffmpeg
+```
+
+```bash
+cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt
+```
+
+Make the upload folder on the HDD (see step 5 above, and use your own mount point instead of `/mnt/hdd`):
+
+```bash
+sudo mkdir -p /mnt/hdd/tailgate-uploads && sudo chown $USER: /mnt/hdd/tailgate-uploads && chmod 700 /mnt/hdd/tailgate-uploads
+```
+
+Reinstall the systemd unit, because it now has the upload folder in it:
+
+```bash
+sed -e "s|__USER__|$USER|g" -e "s|__DIR__|$PWD|g" -e "s|__UPLOAD_DIR__|/mnt/hdd/tailgate-uploads|g" tailgate.service | sudo tee /etc/systemd/system/tailgate.service > /dev/null
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl restart tailgate
+```
+
+```bash
+journalctl -u tailgate -n 20
+```
+
+The log shouldn't say uploads are disabled. Optionally, copy the new `[uploads]` section from `config.example.toml` into `config.toml` to change the limits.
+
 ### Upgrading from Phase 1
 
 The database upgrades itself on startup. Your existing messages are kept, and new tables and columns are added. Pull, copy the rules file, and restart:
@@ -155,7 +205,7 @@ The database upgrades itself on startup. Your existing messages are kept, and ne
 cd ~/tailgate && git pull && cp -n rules.example.md rules.md && sudo systemctl restart tailgate
 ```
 
-Everyone, including you, will see the house rules once.
+Everyone, including you, will see the house rules once. Then follow "Upgrading from Phase 2" above.
 
 ### Everyday commands
 
@@ -190,11 +240,22 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt && sudo s
 | `chat.history_limit` | `300` | Messages loaded when the page opens |
 | `rules.version` | `1` | Bump to make everyone agree to the rules again |
 | `rules.file` | `rules.md` | The rules text. Falls back to `rules.example.md` if missing |
+| `uploads.dir` | `<data dir>/uploads` | Upload folder. Normally set with `TAILGATE_UPLOAD_DIR` in the systemd unit instead. If set, it must already exist |
+| `uploads.max_file_mb` | `1024` | Biggest single file in the Files tab |
+| `uploads.file_quota_mb` | `1536` | Each person's total in the Files tab (non-expired files) |
+| `uploads.story_max_mb` | `300` | Biggest single story upload |
+| `uploads.story_quota_mb` | `1024` | Each person's total story storage |
+| `uploads.story_video_max_seconds` | `15` | Longest story video |
+| `uploads.story_videos_per_day` | `10` | Story videos per person per rolling 24 hours |
+| `uploads.min_free_disk_mb` | `2048` | Uploads are refused when the upload disk has less free space than this |
+
+Files and stories use the same lifetime as messages (`chat.message_lifetime_minutes`).
 
 Environment variables:
 
 - `TAILGATE_DATA_DIR`: where the database lives. The default is `./data`, which is gitignored.
 - `TAILGATE_CONFIG`: path to `config.toml`.
+- `TAILGATE_UPLOAD_DIR`: the upload folder on the HDD. Overrides `uploads.dir`. The folder must already exist, otherwise uploads are disabled (chat keeps working). Tailgate creates `files/`, `stories/` and `tmp/` inside it.
 
 ## Test plan
 
@@ -204,7 +265,7 @@ Do all of this after setup.
 
 1. Open `https://fivepi.<tailnet>.ts.net:10443`. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / Stories / Files tabs.
 2. Send a message. It should appear in a blue bubble labeled `23h left`.
-3. Tap the flame to see who's online. Tap **Stories** and **Files**: both should say "coming soon".
+3. Tap the flame to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
 5. Send 11 messages very fast. You should get "Easy there, slow down a sec."
 6. Add the app to your home screen and open it from there. The message bar should sit above the home indicator.
@@ -280,6 +341,78 @@ Use two devices, for example your phone plus a laptop, or a friend.
 2. Edit a line in `rules.md` and reload. The new text shows up, and you aren't asked to agree again.
 3. Set `version = 2` under `[rules]` in `config.toml` and run `sudo systemctl restart tailgate`. Everyone gets the welcome card again on their next load.
 
+**G. Long-press on iPhone**
+
+1. Long-press a message bubble. Only Tailgate's reaction menu should appear. The page shouldn't turn blue with a text selection, and there shouldn't be an iOS Copy/Look Up callout or a gray tap flash.
+2. Long-press the header, the tab bar and empty space in the chat. Nothing should get selected.
+3. Tap the message box, type something, then long-press inside it. You should get the normal iOS cursor and Select/Paste menu. Paste some text and send it.
+
+**H. Files**
+
+1. Open **Files**. The meter says `0 / 1.5 GB used`.
+2. Tap **Upload** and pick a photo and a big video from your phone. Each one shows a progress bar, then appears in the list with its name, size, your name, and `23h left`. The photo gets a thumbnail. The meter goes up.
+3. On the second device the files appear live. Tap the download button. The file downloads with its original name, and opens as a download, not in the browser.
+4. Your files have a trash button. Other people's files don't, except on the admin's screen and the Admin page. Delete one, and it disappears everywhere.
+5. Check the response headers from the Pi (use your own login and a file number from the list):
+
+   ```bash
+   curl -sI -H "Tailscale-User-Login: you@example.com" http://127.0.0.1:8710/files/1/download
+   ```
+
+   You should see `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
+6. Upload something until you're near 1.5 GB, then try one more file. You get an "over your limit" message right away, before any of the file is sent.
+7. Check that files on disk have random names:
+
+   ```bash
+   ls -l /mnt/hdd/tailgate-uploads/files
+   ```
+
+8. Watch memory while a big file uploads. It should stay roughly flat:
+
+   ```bash
+   systemctl status tailgate --no-pager | grep Memory
+   ```
+
+**I. Stories**
+
+1. Open **Stories** and tap **Add**. Pick a photo taken with location on. Your ring appears. Then add a short video.
+2. On the second device your ring has an orange border. Tap it. The photo shows full screen with two progress segments at the top. It moves on after 5 seconds, or when you tap the right side. Tap the left side to go back. Press and hold to pause. Close it, and the ring is now gray.
+3. Back on the first device, open your story. The eye button shows `1`. Tap it to see who viewed. Nobody else sees view counts.
+4. Try a video longer than 15 seconds. You get "Videos can be at most 15 seconds. This one is N seconds."
+5. Check that location data is gone. Download a story photo (the number comes from the Admin page's **View** link) and inspect it:
+
+   ```bash
+   curl -s -H "Tailscale-User-Login: you@example.com" -o /tmp/story.jpg http://127.0.0.1:8710/stories/1/media
+   ```
+
+   ```bash
+   .venv/bin/python -c "from PIL import Image; print(dict(Image.open('/tmp/story.jpg').getexif()) or 'no EXIF')"
+   ```
+
+   For a video, there should be no `location` or `creation_time` tags:
+
+   ```bash
+   curl -s -H "Tailscale-User-Login: you@example.com" -o /tmp/story.mp4 http://127.0.0.1:8710/stories/2/media && ffprobe -v error -show_entries format_tags:stream_tags -of compact /tmp/story.mp4
+   ```
+
+6. On the Admin page, delete someone's story. It disappears for everyone.
+
+**J. Upload expiry and cleanup**
+
+1. Set `message_lifetime_minutes = 2`, restart, and upload a file and a story.
+2. About 2 minutes later they vanish on every device without a reload. The log says `Expired 1 files` and `Expired 1 stories`.
+3. The bytes are gone from the HDD, and so are the rows:
+
+   ```bash
+   ls /mnt/hdd/tailgate-uploads/files /mnt/hdd/tailgate-uploads/stories
+   ```
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/tailgate.db'); print([c.execute(f'select count(*) from {t}').fetchone()[0] for t in ('files','stories','story_views')])"
+   ```
+
+4. Put `message_lifetime_minutes = 1440` back and restart.
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -290,8 +423,16 @@ Use two devices, for example your phone plus a laptop, or a friend.
 - Reactions and seen receipts are tied to their message with `ON DELETE CASCADE`, so expiry and admin deletes remove them too. A reply's quote is built when it's displayed, by looking up the original. The original's text is never copied into the reply.
 - Typing pings are throttled on both sides: the client sends at most one every 2s, and the server drops anything faster than 1 per second. Reactions are rate-limited (30 per 10s) and only the fixed emoji set is accepted.
 - Deletes are real `DELETE`s. SQLite runs with `secure_delete=ON` (freed pages are zeroed), the WAL is checkpointed and truncated after each delete, and `VACUUM` runs periodically and at startup.
-- The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/` and `allowlist.txt`. Files are created with `UMask=0077`.
-- The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps dependencies at three. You'll see a "development server" notice in the log.
+- **Uploads stream to disk.** The upload routes take the raw request body (not a multipart form) and write it to disk in 1 MB chunks, so a 1 GB file never sits in memory. Only the upload routes accept big bodies. Everything else keeps the 64 KB limit.
+- **Limits are checked twice.** The file size, the per-person quota and the video count are checked from `Content-Length` before any of the body is accepted. They're enforced again while streaming, so a missing or false length doesn't help. Quota space is reserved for uploads in progress, so parallel uploads can't overshoot it. Each person gets at most 3 uploads at a time, and uploads stop when the disk is nearly full.
+- **Uploaded files are never processed.** No unzipping, decompressing, thumbnailing or scanning. Files are stored under random `uuid4` names in a `0700` folder. The original filename lives only in the database, cleaned of paths and control characters.
+- **Downloads are always attachments**, served as `application/octet-stream` with `X-Content-Type-Options: nosniff` and a `default-src 'none'; sandbox` CSP. The only inline content is image previews. Those are only for files whose first bytes really are JPEG, PNG, GIF or WebP (never SVG), with an image-only sandbox CSP.
+- **Upload requests can't be forged** from another website: they need a custom `X-Tailgate: 1` header (which a cross-site form can't send) and an `Origin` matching `public_origin`.
+- **Stories have their metadata stripped.** Photos are decoded by Pillow with its decompression-bomb limit kept on, and anything it refuses is rejected. They're rotated upright, then re-saved as a new JPEG with no EXIF, GPS, XMP or comments. Only the color profile is kept. Videos are checked with `ffprobe` (metadata only) and stream-copied with `ffmpeg -map_metadata -1 -c copy`, so there's no re-encode. Container, stream and chapter metadata are dropped. Both tools only read local MP4/MOV/WebM files (`-protocol_whitelist file`, `-format_whitelist`), so a disguised playlist can't make them fetch URLs or read other files. The original upload is deleted as soon as it's processed. HEIC photos are refused with a hint to use "Most Compatible".
+- **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
+- View counts and the list of viewers are only ever sent to the story's poster.
+- The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
+- The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies to four. You'll see a "development server" notice in the log.
 
 ## Project layout
 
@@ -304,18 +445,14 @@ tailgate/
   rules.py         house rules: tiny, safe Markdown → plain-text blocks
   identity.py      Tailscale header parsing (incl. RFC 2047 names)
   db.py            SQLite schema + queries
-  templates/       index (chat + rules card), admin, gate (not invited / no identity)
-  static/          css, js (app.js, admin.js), PWA manifest, icons (icon.svg is the source), vendored socket.io
+  uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
+  uploads_api.py   upload/download routes and Socket.IO events for files and stories
+  media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
+  templates/       index (chat, stories, files, rules card), admin, gate (not invited / no identity)
+  static/          css, js (app.js, files.js, stories.js, admin.js), PWA manifest, icons (icon.svg is the source), vendored socket.io
 rules.example.md   default house rules (copy to rules.md)
 tailgate.service   systemd unit template
 ```
-
-## Later phases
-
-The data model already leaves room for these:
-
-- **Files and images (1 GB).** Add an `attachments` table (`message_id → messages ON DELETE CASCADE`, `storage_name`, `mime`, `size_bytes`, `expires_at`) and `kind = 'file'` messages. Uploads get their own streaming HTTP route with its own size limit. The sweeper also unlinks expired files from `data/files/`.
-- **24h stories.** Add a `stories` table with its own `expires_at`, reusing `attachments` (`story_id`). The sweeper loops over every table that has `expires_at`.
 
 ## Icons
 

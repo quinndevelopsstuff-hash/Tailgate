@@ -43,11 +43,32 @@
         </button>
       </form>
     </section>
-    <section id="pane-stories" class="pane pane-soon" aria-label="Stories" hidden>
-      <div class="soon">{% include "_flame.html" %}<h2>Stories</h2><p>Coming soon. 24-hour stories are on the way.</p></div>
+    <section id="pane-stories" class="pane pane-stories" aria-label="Stories" hidden>
+      <div id="stories-rings" class="stories-rings" role="list"></div>
+      <div id="stories-uploads" class="uploads"></div>
+      <div class="pane-body">
+        <p id="stories-empty" class="empty-state">No stories right now. Tap <strong>Add</strong> to share a photo or a video of up to 15 seconds. Stories burn out after 24 hours.</p>
+        <p id="stories-limits" class="limits muted small"></p>
+      </div>
+      <input id="stories-input" type="file" accept="image/*,video/*" hidden>
     </section>
-    <section id="pane-files" class="pane pane-soon" aria-label="Files" hidden>
-      <div class="soon">{% include "_flame.html" %}<h2>Files</h2><p>Coming soon. Share photos and files that burn out in 24 hours.</p></div>
+    <section id="pane-files" class="pane pane-files" aria-label="Files" hidden>
+      <div class="files-head">
+        <div class="quota">
+          <div class="quota-text"><span id="files-quota-text">0 / 1.5 GB used</span></div>
+          <div class="meter" role="progressbar" aria-label="Storage used" aria-valuemin="0" aria-valuemax="100" id="files-meter"><div id="files-quota-bar" class="meter-fill"></div></div>
+        </div>
+        <button id="files-upload-btn" class="btn primary" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6M5 20h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Upload</span>
+        </button>
+        <input id="files-input" type="file" multiple hidden>
+      </div>
+      <div id="files-uploads" class="uploads"></div>
+      <div class="pane-body scroll">
+        <ul id="files-list" class="files-list"></ul>
+        <p id="files-empty" class="empty-state">No files yet. Anything up to 1 GB, any type. Files burn out after 24 hours.</p>
+      </div>
     </section>
   </main>
 
@@ -111,6 +132,35 @@
   </div>
 </div>
 
+<div id="story-viewer" class="story-viewer" role="dialog" aria-modal="true" aria-label="Story" hidden>
+  <div id="sv-bars" class="sv-bars"></div>
+  <div class="sv-head">
+    <span id="sv-avatar" class="avatar big"></span>
+    <span class="sv-who"><span id="sv-name" class="sv-name"></span><span id="sv-time" class="sv-time"></span></span>
+    <button id="sv-close" class="sv-close" type="button" aria-label="Close">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div id="sv-stage" class="sv-stage">
+    <img id="sv-img" class="sv-media" alt="" hidden>
+    <video id="sv-video" class="sv-media" playsinline webkit-playsinline preload="auto" hidden></video>
+    <div id="sv-loading" class="sv-loading" hidden>Loading…</div>
+  </div>
+  <div class="sv-foot">
+    <button id="sv-views" class="sv-pill" type="button" hidden>
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+      <span id="sv-views-count">0</span>
+    </button>
+    <button id="sv-delete" class="sv-pill danger" type="button" hidden>Delete</button>
+  </div>
+  <div id="sv-viewers" class="sv-viewers" hidden>
+    <p class="popover-title">Seen by</p>
+    <ul id="sv-viewers-list"></ul>
+  </div>
+</div>
+
 <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/files.js') }}"></script>
+<script src="{{ url_for('static', filename='js/stories.js') }}"></script>
 {% endblock %}

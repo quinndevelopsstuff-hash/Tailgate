@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
+from types import SimpleNamespace
 
 from flask import Flask, abort, g, render_template, request
 from flask_socketio import SocketIO, disconnect, emit
@@ -16,6 +17,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import REPLY_SNIPPET, Database, now_ms
 from .rules import Rules
+from . import uploads_api
 
 log = logging.getLogger("tailgate")
 
@@ -207,16 +209,18 @@ def create_app(cfg: Config):
                 connect_src.append("wss://" + o[len("https://"):])
             elif o.startswith("http://"):
                 connect_src.append("ws://" + o[len("http://"):])
-        resp.headers["Content-Security-Policy"] = (
+        # Upload responses set their own, stricter CSP (with sandbox).
+        resp.headers.setdefault("Content-Security-Policy", (
             "default-src 'none'; "
             "script-src 'self'; "
             "style-src 'self'; "
             "img-src 'self' data:; "
+            "media-src 'self'; "
             "font-src 'self'; "
             "manifest-src 'self'; "
             f"connect-src {' '.join(connect_src)}; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        )
+        ))
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -422,6 +426,7 @@ def create_app(cfg: Config):
             "admin": cfg.admin_login,
             "allowlist": [{"login": lg, "online": lg in online} for lg in allow.logins()],
             "messages": recent_payloads(),
+            **up.admin_payload(),
         }
 
     @socketio.on("admin_delete")
@@ -460,6 +465,13 @@ def create_app(cfg: Config):
             return {"ok": False, "error": "invalid_or_exists"}
         return {"ok": True}
 
+    # ---- files + stories ------------------------------------------------
+
+    up = uploads_api.install(app, socketio, cfg, db, SimpleNamespace(
+        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
+        current_login=current_login, presence=presence,
+    ))
+
     # ---- expiry sweeper -------------------------------------------------
 
     def sweeper():
@@ -472,6 +484,7 @@ def create_app(cfg: Config):
                 if ids:
                     log.info("Expired %d message(s)", len(ids))
                     socketio.emit("messages_removed", {"ids": ids, "reason": "expired"})
+                up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
                 if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
                     db.vacuum()
                     last_vacuum = time.monotonic()

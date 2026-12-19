@@ -71,6 +71,58 @@
     }));
   }
 
+  function fmtSize(n) {
+    const MB = 1024 * 1024, GB = MB * 1024;
+    if (n >= GB) return (n / GB).toFixed(1).replace(/\.0$/, "") + " GB";
+    if (n >= MB) return (n / MB).toFixed(1).replace(/\.0$/, "") + " MB";
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+
+  function renderUploads(state) {
+    const errEl = $("uploads-error");
+    errEl.hidden = state.uploads_enabled;
+    errEl.textContent = state.uploads_enabled ? "" : "Uploads are off: " + (state.uploads_error || "upload folder unavailable");
+
+    const filesEl = $("admin-files");
+    if (!state.files.length) empty(filesEl, "No live files.");
+    else filesEl.replaceChildren(...state.files.map((f) => {
+      const li = el("li");
+      const body = el("div", "grow");
+      body.append(el("div", "sub", f.owner_name + " · " + fmtTime(f.created_at) + " · " + fmtSize(f.size)), el("div", "text", f.name));
+      const btn = el("button", "btn danger", "Delete");
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        if (!confirm("Delete this file for everyone?")) return;
+        btn.disabled = true;
+        call("file_delete", { id: f.id }, "File deleted");
+      });
+      li.append(body, btn);
+      return li;
+    }));
+
+    const storiesEl = $("admin-stories");
+    if (!state.stories.length) empty(storiesEl, "No live stories.");
+    else storiesEl.replaceChildren(...state.stories.slice().reverse().map((s) => {
+      const li = el("li");
+      const body = el("div", "grow");
+      const kind = s.kind === "video" ? "Video, " + Math.round((s.duration_ms || 0) / 1000) + "s" : "Photo";
+      body.append(el("div", "sub", s.owner_name + " · " + fmtTime(s.created_at)), el("div", "text", kind));
+      const view = el("a", "btn ghost", "View");
+      view.href = "/stories/" + s.id + "/media";
+      view.target = "_blank";
+      view.rel = "noopener noreferrer";
+      const btn = el("button", "btn danger", "Delete");
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        if (!confirm("Delete this story?")) return;
+        btn.disabled = true;
+        call("story_delete", { id: s.id }, "Story deleted");
+      });
+      li.append(body, view, btn);
+      return li;
+    }));
+  }
+
   const socket = io({ reconnectionDelayMax: 10000 });
 
   function refresh() {
@@ -78,6 +130,7 @@
       if (err || !res.ok) return status("Couldn't load admin data.");
       renderAllowlist(res);
       renderMessages(res);
+      renderUploads(res);
     });
   }
 
@@ -102,6 +155,7 @@
   socket.on("message", refresh);
   socket.on("messages_removed", refresh);
   socket.on("presence", refresh);
+  for (const ev of ["file_added", "files_removed", "story_added", "stories_removed"]) socket.on(ev, refresh);
   socket.on("connect_error", (e) => status("Connection problem: " + (e && e.message)));
   socket.on("disconnect", () => status("Disconnected. Reconnecting…"));
 })();

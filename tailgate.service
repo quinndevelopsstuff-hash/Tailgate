@@ -1,8 +1,10 @@
-# Template: __USER__ and __DIR__ are filled in by the install command in README.md.
+# Template: __USER__, __DIR__ and __UPLOAD_DIR__ are filled in by the install command in README.md.
 [Unit]
 Description=Tailgate private chat
 After=network-online.target
 Wants=network-online.target
+# Wait for the HDD that holds uploads to be mounted
+RequiresMountsFor=__UPLOAD_DIR__
 
 [Service]
 Type=simple
@@ -11,6 +13,7 @@ WorkingDirectory=__DIR__
 Environment=PYTHONUNBUFFERED=1
 Environment=TAILGATE_CONFIG=__DIR__/config.toml
 Environment=TAILGATE_DATA_DIR=__DIR__/data
+Environment=TAILGATE_UPLOAD_DIR=__UPLOAD_DIR__
 ExecStart=__DIR__/.venv/bin/python -m tailgate
 Restart=on-failure
 RestartSec=3
@@ -21,13 +24,14 @@ MemoryMax=250M
 CPUWeight=50
 Nice=5
 
-# Hardening: read-only system and home, except the data dir and allowlist
+# Hardening: read-only system and home, except the data dir, the upload
+# folder on the HDD, and the allowlist
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=__DIR__/data -__DIR__/allowlist.txt
+ReadWritePaths=__DIR__/data __UPLOAD_DIR__ -__DIR__/allowlist.txt
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

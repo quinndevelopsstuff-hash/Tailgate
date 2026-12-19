@@ -37,3 +37,20 @@ history_limit = 300
 # Bump this number to make everyone read and agree again (then restart).
 version = 1
 file = "rules.md"
+
+[uploads]
+# Folder for uploaded files and stories. Put it on the HDD, NOT the SD card
+# and NOT inside the Jellyfin library. It must already exist. The
+# TAILGATE_UPLOAD_DIR environment variable (set in tailgate.service)
+# overrides this. If neither is set, uploads go in <data dir>/uploads.
+# dir = "/mnt/hdd/tailgate-uploads"
+# Files tab: biggest single file, and each person's total (non-expired).
+max_file_mb = 1024
+file_quota_mb = 1536
+# Stories: biggest single upload, each person's total, and video limits.
+story_max_mb = 300
+story_quota_mb = 1024
+story_video_max_seconds = 15
+story_videos_per_day = 10
+# Refuse uploads when the upload disk has less free space than this.
+min_free_disk_mb = 2048

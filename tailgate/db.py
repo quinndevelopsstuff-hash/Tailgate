@@ -12,11 +12,19 @@ Data model (tables that exist now marked *, later ones sketched):
   * seen(login PK, message_id -> messages ON DELETE CASCADE, seen_at)
       Reactions and seen receipts hang off their message, so the normal
       expiry DELETE on messages removes them too (foreign_keys=ON).
-    attachments(id, message_id -> messages ON DELETE CASCADE,
-                story_id -> stories ON DELETE CASCADE,
-                storage_name, original_name, mime, size_bytes,
-                created_at, expires_at)                       -- file uploads
-    stories(id, author_login, caption, created_at, expires_at) -- stories
+  * files(id, owner_login, storage_name, original_name, size_bytes,
+          preview_mime, created_at, expires_at)
+      storage_name is a random uuid4 hex; the bytes live at
+      <upload_dir>/files/<storage_name>. original_name is display-only and
+      never touches the filesystem. preview_mime is set only for JPEG/PNG/
+      GIF/WebP detected by magic bytes (never SVG).
+  * stories(id, owner_login, kind 'photo'|'video', storage_name, mime,
+            size_bytes, duration_ms, created_at, expires_at)
+      Media at <upload_dir>/stories/<storage_name>, already metadata-stripped.
+  * story_views(story_id -> stories ON DELETE CASCADE, login, viewed_at)
+  * upload_events(login, kind, created_at)
+      Timestamps only, for "max 10 videos per rolling 24h" (so deleting a
+      story early doesn't give the slot back). Pruned after 24h.
 
 Every expiring row either carries its own `expires_at` or cascades from a
 row that does, so the sweeper stays "DELETE ... WHERE expires_at <= now".
@@ -34,7 +42,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -82,6 +90,47 @@ CREATE TABLE IF NOT EXISTS seen (
     seen_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_seen_message ON seen(message_id);
+
+CREATE TABLE IF NOT EXISTS files (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_login   TEXT    NOT NULL,
+    storage_name  TEXT    NOT NULL UNIQUE,
+    original_name TEXT    NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    preview_mime  TEXT,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_login);
+
+CREATE TABLE IF NOT EXISTS stories (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_login  TEXT    NOT NULL,
+    kind         TEXT    NOT NULL,
+    storage_name TEXT    NOT NULL UNIQUE,
+    mime         TEXT    NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    duration_ms  INTEGER,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
+CREATE INDEX IF NOT EXISTS idx_stories_owner ON stories(owner_login);
+
+CREATE TABLE IF NOT EXISTS story_views (
+    story_id  INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    login     TEXT    NOT NULL,
+    viewed_at INTEGER NOT NULL,
+    PRIMARY KEY (story_id, login)
+);
+
+CREATE TABLE IF NOT EXISTS upload_events (
+    login      TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_upload_events ON upload_events(login, kind, created_at);
 """
 
 REPLY_SNIPPET = 140
@@ -260,6 +309,144 @@ class Database:
     def all_seen(self) -> dict[str, int]:
         with self.tx() as conn:
             return {r["login"]: r["message_id"] for r in conn.execute("SELECT login, message_id FROM seen")}
+
+    # ---- files ------------------------------------------------------------
+
+    _FILE_SELECT = (
+        "SELECT f.id, f.owner_login, f.storage_name, f.original_name, f.size_bytes, f.preview_mime, "
+        "f.created_at, f.expires_at, u.display_name, u.nickname "
+        "FROM files f LEFT JOIN users u ON u.login = f.owner_login "
+    )
+
+    def file_usage(self, login: str) -> int:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?",
+                (login, now_ms()),
+            ).fetchone()[0]
+
+    def add_file(self, login: str, storage_name: str, name: str, size: int,
+                 preview_mime: str | None, lifetime_s: int) -> sqlite3.Row:
+        t = now_ms()
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO files (owner_login, storage_name, original_name, size_bytes, preview_mime, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (login, storage_name, name, size, preview_mime, t, t + lifetime_s * 1000),
+            )
+            return conn.execute(self._FILE_SELECT + "WHERE f.id = ?", (cur.lastrowid,)).fetchone()
+
+    def list_files(self) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(self._FILE_SELECT + "WHERE f.expires_at > ? ORDER BY f.id DESC", (now_ms(),)).fetchall()
+
+    def get_file(self, file_id: int) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute(self._FILE_SELECT + "WHERE f.id = ? AND f.expires_at > ?", (file_id, now_ms())).fetchone()
+
+    # ---- stories ----------------------------------------------------------
+
+    _STORY_SELECT = (
+        "SELECT s.id, s.owner_login, s.kind, s.storage_name, s.mime, s.size_bytes, s.duration_ms, "
+        "s.created_at, s.expires_at, u.display_name, u.nickname, "
+        "(SELECT COUNT(*) FROM story_views v WHERE v.story_id = s.id) AS view_count "
+        "FROM stories s LEFT JOIN users u ON u.login = s.owner_login "
+    )
+
+    def story_usage(self, login: str) -> int:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM stories WHERE owner_login = ? AND expires_at > ?",
+                (login, now_ms()),
+            ).fetchone()[0]
+
+    def videos_last_24h(self, login: str) -> int:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM upload_events WHERE login = ? AND kind = 'story_video' AND created_at > ?",
+                (login, now_ms() - 24 * 3600 * 1000),
+            ).fetchone()[0]
+
+    def add_story(self, login: str, kind: str, storage_name: str, mime: str, size: int,
+                  duration_ms: int | None, lifetime_s: int) -> sqlite3.Row:
+        t = now_ms()
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO stories (owner_login, kind, storage_name, mime, size_bytes, duration_ms, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (login, kind, storage_name, mime, size, duration_ms, t, t + lifetime_s * 1000),
+            )
+            if kind == "video":
+                conn.execute("INSERT INTO upload_events (login, kind, created_at) VALUES (?, 'story_video', ?)", (login, t))
+            return conn.execute(self._STORY_SELECT + "WHERE s.id = ?", (cur.lastrowid,)).fetchone()
+
+    def list_stories(self) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(self._STORY_SELECT + "WHERE s.expires_at > ? ORDER BY s.id", (now_ms(),)).fetchall()
+
+    def get_story(self, story_id: int) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute(self._STORY_SELECT + "WHERE s.id = ? AND s.expires_at > ?", (story_id, now_ms())).fetchone()
+
+    def stories_seen_by(self, login: str) -> set[int]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT story_id FROM story_views WHERE login = ?", (login,))}
+
+    def add_story_view(self, story_id: int, login: str) -> bool:
+        """Record a view. Returns True if it's a new viewer."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT owner_login FROM stories WHERE id = ? AND expires_at > ?", (story_id, now_ms())).fetchone()
+            if row is None or row[0] == login:
+                return False
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO story_views (story_id, login, viewed_at) VALUES (?, ?, ?)", (story_id, login, now_ms())
+            )
+            return cur.rowcount > 0
+
+    def story_viewers(self, story_id: int) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute(
+                "SELECT v.login, v.viewed_at, u.display_name, u.nickname FROM story_views v "
+                "LEFT JOIN users u ON u.login = v.login WHERE v.story_id = ? ORDER BY v.viewed_at DESC",
+                (story_id,),
+            ).fetchall()
+
+    # ---- upload removal (files and stories share the shape) ----------------
+    # Callers unlink the files on disk FIRST, then delete the rows, so a crash
+    # in between leaves a row pointing at nothing (retried next sweep) rather
+    # than an unreferenced file full of someone's data.
+
+    _UPLOAD_TABLES = ("files", "stories")
+
+    def expired_uploads(self, table: str) -> list[sqlite3.Row]:
+        assert table in self._UPLOAD_TABLES
+        with self.tx() as conn:
+            return conn.execute(f"SELECT id, storage_name FROM {table} WHERE expires_at <= ?", (now_ms(),)).fetchall()
+
+    def upload_row(self, table: str, row_id: int) -> sqlite3.Row | None:
+        assert table in self._UPLOAD_TABLES
+        with self.tx() as conn:
+            return conn.execute(f"SELECT id, owner_login, storage_name FROM {table} WHERE id = ?", (row_id,)).fetchone()
+
+    def delete_upload_rows(self, table: str, ids: list[int]) -> None:
+        assert table in self._UPLOAD_TABLES
+        if not ids:
+            return
+        with self.tx() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                conn.execute(f"DELETE FROM {table} WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        self.dirty = True
+        self.checkpoint()
+
+    def all_storage_names(self, table: str) -> set[str]:
+        assert table in self._UPLOAD_TABLES
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute(f"SELECT storage_name FROM {table}")}
+
+    def prune_upload_events(self) -> None:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM upload_events WHERE created_at <= ?", (now_ms() - 24 * 3600 * 1000,))
 
     def delete_message(self, msg_id: int) -> bool:
         with self.tx() as conn:
