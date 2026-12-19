@@ -12,8 +12,9 @@
   "use strict";
   const T = window.Tailgate;
   const E = window.OrbitE2EE;
+  const KW = window.OrbitKeyWatch;
   const D = T && T.e2ee;
-  if (!T || !E || !D) return;
+  if (!T || !E || !D || !KW) return;
   const { socket, el, state } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -187,25 +188,23 @@
     const on = e2eeActive();
     ui.label.hidden = !on;
     ui.headLock.hidden = !on;
-    const changed = !!current && store.get("orbit-keychange:" + current.id) === "1";
-    ui.keychange.textContent = changed ? current.other_name + "'s security code changed" : "";
-    ui.keychange.hidden = !changed;
+    const changed = current ? store.get(KW.keys.change(current.id)) : null;
+    ui.keychange.textContent = changed === "other" ? current.other_name + "'s security code changed"
+      : changed ? "Your security code changed: a device was added to or removed from your account" : "";
+    ui.keychange.hidden = !ui.keychange.textContent;
     setHeader(current, true);
   }
 
-  // Compare the other person's active device keys with what this device saw
-  // last time: a difference means a new phone, a reinstall or a removed
-  // device. Show the notice and drop "verified"; chatting goes on.
+  // Compare BOTH people's active device keys (what the safety code covers)
+  // with what this device saw last time: a new phone, a reinstall or a
+  // removed device on either account. Show the notice and drop "verified";
+  // chatting goes on. (keywatch.js; tested in tests/js/keywatch.test.js)
   function checkKeyChange(conv, keys) {
-    const fp = D.fingerprint(keys.other);
-    if (!fp) return;
-    const prev = store.get("orbit-peer:" + conv);
-    if (prev && prev !== fp) {
-      store.set("orbit-keychange:" + conv, "1");
-      store.del("orbit-verified:" + conv);
-      if (isOpen(conv)) T.showStatus(current.other_name + "'s security code changed. You can verify it in the conversation options.", 4000);
+    const changed = KW.checkChat(store, conv, keys);
+    if (changed && isOpen(conv)) {
+      T.showStatus((changed === "other" ? current.other_name + "'s security code changed." : "Your security code changed.")
+        + " You can verify it in the conversation options.", 4000);
     }
-    store.set("orbit-peer:" + conv, fp);
   }
 
   async function refreshE2EE() {
@@ -249,7 +248,7 @@
   async function openVerify() {
     if (!current) return;
     const conv = current.id, name = current.other_name;
-    store.del("orbit-keychange:" + conv);
+    store.del(KW.keys.change(conv));
     renderE2EE();
     ui.verifyCode.replaceChildren();
     ui.verifyState.textContent = "";

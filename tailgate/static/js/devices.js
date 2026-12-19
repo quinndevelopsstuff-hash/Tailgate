@@ -86,7 +86,7 @@
         res = await emitAck("device_register", rec.bundle);
       }
       D.device = Object.assign({}, rec, { xPub: rec.bundle.x25519_pub, edPub: rec.bundle.ed25519_pub });
-      if (res.ok) setStatus("ready");
+      if (res.ok) { setStatus("ready"); watchAccount(); }
       else if (res.error === "too_many_devices") { D.max = res.max || 5; setStatus("too_many"); }
       else if (D.status === "loading" || res.error !== "timeout") setStatus("error");
     } catch (_e) {
@@ -126,6 +126,7 @@
   });
   socket.on("devices_changed", () => {
     D.invalidate();
+    watchAccount();
     document.dispatchEvent(new CustomEvent("orbit:keys", { detail: { conv: null } }));
     // this device may have been removed from another one: re-register
     if (!registering) registering = register().finally(() => { registering = null; });
@@ -133,9 +134,26 @@
     loadDeviceList();
   });
 
-  // Fingerprint of a person's ACTIVE device keys (what the safety code and
-  // the "security code changed" notice are about).
-  D.fingerprint = (bundles) => bundles.filter((b) => !b.removed).map((b) => b.ed25519_pub).sort().join(".");
+  // ---------- new devices on MY account ----------
+  // Compare this account's devices with the list this device saw last time
+  // (keywatch.js). The first look on a fresh device only records the list.
+  const store = {
+    get: (k) => { try { return localStorage.getItem(k); } catch (_e) { return null; } },
+    set: (k, val) => { try { localStorage.setItem(k, val); } catch (_e) { /* private mode */ } },
+    del: (k) => { try { localStorage.removeItem(k); } catch (_e) { /* ignore */ } },
+  };
+  function watchAccount() {
+    if (!window.OrbitKeyWatch) return;
+    socket.timeout(8000).emit("device_list", (err, res) => {
+      if (err || !res || !res.ok || !D.device) return;
+      const fresh = window.OrbitKeyWatch.checkAccount(store, res.devices.map((d) => d.device_id), D.device.deviceId);
+      if (fresh.length) {
+        T.showStatus("A new device was added to your account. If this wasn't you, remove it in Settings → Encryption devices.", 10000);
+      }
+    });
+  }
+
+  // The safety code: both people's ACTIVE device keys.
   D.safetyCode = (keys) => E.safetyCode(keys.me.concat(keys.other).filter((b) => !b.removed).map((b) => b.ed25519_pub));
 
   // ---------- Settings: Encryption devices ----------

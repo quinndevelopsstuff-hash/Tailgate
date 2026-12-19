@@ -13,8 +13,8 @@ allowlist deletes their devices; reports of encrypted messages carry the
 reporter's copy, flagged as such; and nothing from an envelope is logged.
 
 The crypto itself (round trip, tampering, wrong device, replays) is in
-tests/js/e2ee.test.js, run with Node; test_js_crypto_suite below runs it
-too when `node` is installed.
+tests/js/e2ee.test.js (and the key-change notices in tests/js/keywatch.test.js),
+run with Node; test_js_crypto_suite below runs them too when `node` is installed.
 """
 
 from __future__ import annotations
@@ -366,8 +366,8 @@ class E2EETest(unittest.TestCase):
     def test_js_crypto_suite(self):
         node = shutil.which("node")
         if not node:
-            self.skipTest("node is not installed; run: node --test tests/js/e2ee.test.js")
-        r = subprocess.run([node, "--test", str(REPO / "tests" / "js" / "e2ee.test.js")], capture_output=True, text=True, timeout=120)
+            self.skipTest("node is not installed; run: node --test tests/js/e2ee.test.js tests/js/keywatch.test.js")
+        r = subprocess.run([node, "--test", str(REPO / "tests" / "js" / "e2ee.test.js"), str(REPO / "tests" / "js" / "keywatch.test.js")], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
 
 

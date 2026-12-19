@@ -660,7 +660,9 @@ DM text is encrypted on the sender's phone and decrypted on the receiver's. The 
 
 **The label.** A small lock with "end-to-end encrypted" sits at the top of a DM, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, the other person has theirs, and everything in the chat is encrypted. While keys are loading, if the other person hasn't set up yet, if anything failed to decrypt, or while a plaintext item (a poll, a photo, …) is in the chat, there's no label. Group chats never show it: they aren't encrypted yet. Plaintext items in DMs say "not encrypted yet".
 
-**Verifying.** Tap the label, or **⋯ → Verify encryption** in a DM, to see a safety code: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones. **Mark as verified** remembers it on that phone. If the other person's devices change (a new phone, a reinstall, a removed device), the DM shows "<Name>'s security code changed" above the label and the verified mark is cleared. You can keep chatting; compare the new code when you can.
+**Verifying.** Tap the label, or **⋯ → Verify encryption** in a DM, to see a safety code: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones. **Mark as verified** remembers it on that phone. The code covers both people's devices, so if either person's devices change (a new phone, a reinstall, a removed device), the DM shows "<Name>'s security code changed" (or "Your security code changed" when it was your account) above the label and the verified mark is cleared. You can keep chatting; compare the new code when you can.
+
+**New devices on your account.** Each phone remembers which devices your account had the last time it looked. When one it hasn't seen before shows up, it says "A new device was added to your account. If this wasn't you, remove it in Settings → Encryption devices." (A brand-new phone just records the list the first time.) That matters because a new device on your account can read your new DMs.
 
 **Reports.** Reporting an encrypted message sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text.
 
@@ -1051,16 +1053,16 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
    .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select kind, substr(body,1,160) from dm_messages order by seq desc limit 1').fetchone())"
    ```
 4. **Safety code.** Tap the label on both phones: the same 12 groups of 5 digits. Tap **Mark as verified** on one.
-5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label, and the verified mark is gone. The new device can read new messages; older ones there say "Couldn't decrypt this message".
+5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label, and the verified mark is gone. That person's first phone shows "A new device was added to your account…" and, in the DM, "Your security code changed". The new device can read new messages; older ones there say "Couldn't decrypt this message".
 6. **Plaintext items.** Roll a die in the DM: it says "not encrypted yet", and the label disappears until it burns out.
 7. **Groups.** No group chat shows the label.
 8. **Reports.** Report an encrypted message from the other phone. The admin page shows it with "Provided by the reporter".
 9. **Too many devices.** With 5 devices, a 6th says it can't send encrypted messages; removing one under **Encryption devices** and reopening fixes it.
 10. **Old iOS.** On a phone older than iOS 17 Orbit shows "Update iOS to use Orbit" and nothing else.
-11. **Automated checks.** `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) is tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed):
+11. **Automated checks.** `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) and the key-change notices (a device added to your account or theirs) are tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed):
 
    ```bash
-   node --test tests/js/e2ee.test.js
+   node --test tests/js/e2ee.test.js tests/js/keywatch.test.js
    ```
 
 ## Security notes
@@ -1137,7 +1139,7 @@ tailgate/
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
   static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, devices.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, WebCrypto check ("Update iOS"), debug panel; it loads the chat scripts only in the app
-                   e2ee.js is the DM encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache
+                   e2ee.js is the DM encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache, keywatch.js spots key changes
 rules.example.md   default house rules (copy to rules.md)
 tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, migration, logs; tests/js/e2ee.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
