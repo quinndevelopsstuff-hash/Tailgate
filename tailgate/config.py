@@ -44,6 +44,9 @@ class Config:
     history_limit: int = 300
     max_nickname_length: int = 32
 
+    rules_version: int = 1
+    rules_file: Path = PROJECT_DIR / "rules.md"
+
     data_dir: Path = PROJECT_DIR / "data"
 
     @property
@@ -69,6 +72,7 @@ def load_config() -> Config:
     server = raw.get("server", {})
     access = raw.get("access", {})
     chat = raw.get("chat", {})
+    rules = raw.get("rules", {})
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -92,6 +96,9 @@ def load_config() -> Config:
     c.rate_limit_count = int(chat.get("rate_limit_count", c.rate_limit_count))
     c.rate_limit_window_seconds = float(chat.get("rate_limit_window_seconds", c.rate_limit_window_seconds))
     c.history_limit = int(chat.get("history_limit", c.history_limit))
+
+    c.rules_version = int(rules.get("version", c.rules_version))
+    c.rules_file = _resolve(str(rules.get("file", "rules.md")))
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
     return c

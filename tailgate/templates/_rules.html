@@ -1,0 +1,8 @@
+{# Rules come from rules.md via tailgate/rules.py as plain-text blocks; autoescaped. #}
+{% for b in rules %}
+  {% if b.type == "h" %}<h3 class="rules-h">{{ b.text }}</h3>
+  {% elif b.type == "p" %}<p>{{ b.text }}</p>
+  {% elif b.type == "ol" %}<ol class="rules-list">{% for i in b["items"] %}<li>{{ i }}</li>{% endfor %}</ol>
+  {% elif b.type == "ul" %}<ul class="rules-list">{% for i in b["items"] %}<li>{{ i }}</li>{% endfor %}</ul>
+  {% endif %}
+{% endfor %}

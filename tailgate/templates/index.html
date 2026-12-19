@@ -24,6 +24,17 @@
       <div id="scroller" class="scroller">
         <p class="intro">Everything here burns out after <span id="lifetime-label">24 hours</span>.</p>
         <ol id="messages" class="messages" aria-live="polite"></ol>
+        <div id="seen-row" class="seen-row" hidden></div>
+      </div>
+      <div id="typing" class="typing" aria-live="polite"></div>
+      <div id="reply-bar" class="reply-bar" hidden>
+        <div class="reply-bar-text">
+          <span class="reply-bar-label">Replying to <span id="reply-name"></span></span>
+          <span id="reply-snippet" class="reply-bar-snippet"></span>
+        </div>
+        <button id="reply-cancel" class="icon-btn" type="button" aria-label="Cancel reply">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </button>
       </div>
       <form id="composer" class="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="Say something…" aria-label="Message" enterkeyhint="send"></textarea>
@@ -58,12 +69,16 @@
 
 <dialog id="settings" class="sheet">
   <form id="settings-form" method="dialog">
-    <h2>You</h2>
+    <h2>Menu</h2>
     <p class="muted">Signed in via Tailscale as <code>{{ me.login }}</code></p>
     <label for="nickname">Nickname</label>
     <input id="nickname" name="nickname" type="text" autocomplete="off" placeholder="{{ me.fallback_name }}">
     <p class="muted small">Leave empty to use your Tailscale name.</p>
     <p id="settings-error" class="error" hidden></p>
+    <button type="button" class="menu-row" id="rules-btn">
+      {% include "_flame.html" %}<span>House rules</span>
+      <svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
     <div class="sheet-actions">
       {% if is_admin %}<a class="btn ghost" href="/admin">Admin</a>{% endif %}
       <button type="button" class="btn ghost" id="settings-cancel">Close</button>
@@ -71,6 +86,30 @@
     </div>
   </form>
 </dialog>
+
+<div id="menu-backdrop" class="menu-backdrop" hidden></div>
+<div id="msg-menu" class="msg-menu" role="menu" hidden>
+  <div id="menu-emojis" class="menu-emojis"></div>
+  <div class="menu-actions">
+    <button type="button" id="menu-reply" role="menuitem">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M10 7L5 12l5 5M5 12h9a5 5 0 015 5v1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Reply
+    </button>
+    <button type="button" id="menu-copy" role="menuitem">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V5a1 1 0 00-1-1H5a1 1 0 00-1 1v10a1 1 0 001 1h3" fill="none" stroke="currentColor" stroke-width="2"/></svg>Copy
+    </button>
+  </div>
+</div>
+
+<div id="welcome" class="welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title"{% if not needs_rules %} hidden{% endif %}>
+  <div class="welcome-card">
+    <div class="welcome-flame">{% include "_flame.html" %}</div>
+    <h2 id="welcome-title">Welcome to Tailgate</h2>
+    <div class="rules">{% include "_rules.html" %}</div>
+    <button type="button" id="rules-agree" class="btn primary wide">I agree</button>
+    <button type="button" id="rules-close" class="btn ghost wide" hidden>Close</button>
+    <p id="rules-error" class="error" hidden></p>
+  </div>
+</div>
 
 <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>

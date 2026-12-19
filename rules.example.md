@@ -1,0 +1,7 @@
+# House rules
+
+1. Everything disappears from the server after 24 hours.
+2. Screenshots can't be detected or blocked. Only post what you'd be okay with someone saving.
+3. Don't post photos or videos of people who haven't agreed to it.
+4. Nothing illegal, and no nudes, ever.
+5. The admin runs the server and can delete posts or remove people if a rule gets broken.

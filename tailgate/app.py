@@ -14,13 +14,18 @@ from flask_socketio import SocketIO, disconnect, emit
 from . import identity
 from .allowlist import Allowlist, normalize
 from .config import Config
-from .db import Database, now_ms
+from .db import REPLY_SNIPPET, Database, now_ms
+from .rules import Rules
 
 log = logging.getLogger("tailgate")
 
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _EXCESS_NEWLINES = re.compile(r"\n{4,}")
 _WS = re.compile(r"\s+")
+
+# Fixed reaction set. Order here is the display order.
+REACTIONS = ["\U0001F525", "\U0001F602", "\U0001F62E", "\u2764\ufe0f", "\U0001F44D", "\U0001F44E"]  # fire joy wow heart up down
+TYPING_MIN_INTERVAL = 1.0  # seconds; server ignores typing pings faster than this
 
 
 def clean_body(text: str) -> str:
@@ -97,6 +102,9 @@ def create_app(cfg: Config):
     allow = Allowlist(cfg.allowlist_file, cfg.admin_login)
     presence = Presence()
     limiter = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window_seconds)
+    react_limiter = RateLimiter(30, 10.0)
+    typing_last: dict[str, float] = {}
+    rules = Rules(cfg.rules_file, fallback_path=cfg.rules_file.parent / "rules.example.md")
 
     if not cfg.admin_login:
         log.warning("No admin_login configured; the admin page is disabled.")
@@ -120,7 +128,23 @@ def create_app(cfg: Config):
     def display_name(login: str, name: str | None, nickname: str | None) -> str:
         return nickname or name or login.split("@", 1)[0]
 
-    def msg_payload(row) -> dict:
+    def reply_payload(row) -> dict | None:
+        if row["reply_to"] is None:
+            return None
+        if row["r_id"] is None or row["r_expires"] <= now_ms():
+            return {"id": row["reply_to"], "expired": True}
+        body = row["r_body"]
+        if len(body) > REPLY_SNIPPET:
+            body = body[:REPLY_SNIPPET].rstrip() + "\u2026"
+        return {
+            "id": row["r_id"],
+            "expired": False,
+            "author": row["r_author"],
+            "name": display_name(row["r_author"], row["r_display_name"], row["r_nickname"]),
+            "body": body,
+        }
+
+    def msg_payload(row, reactions: dict | None = None) -> dict:
         return {
             "id": row["id"],
             "author": row["author_login"],
@@ -129,7 +153,18 @@ def create_app(cfg: Config):
             "body": row["body"],
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
+            "reply_to": row["reply_to"],
+            "reply": reply_payload(row),
+            "reactions": reactions or {},
         }
+
+    def recent_payloads() -> list[dict]:
+        rx = db.reactions_for_room()
+        return [msg_payload(r, rx.get(r["id"])) for r in db.recent_messages(cfg.history_limit)]
+
+    def rules_ok(login: str) -> bool:
+        u = db.get_user(login)
+        return bool(u) and u["rules_version"] >= cfg.rules_version
 
     def presence_payload() -> dict:
         names = []
@@ -193,7 +228,10 @@ def create_app(cfg: Config):
 
     @app.get("/")
     def index():
-        return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login))
+        u = db.get_user(g.ident.login)
+        needs_rules = not u or u["rules_version"] < cfg.rules_version
+        return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login),
+                               rules=rules.blocks(), needs_rules=needs_rules)
 
     @app.get("/admin")
     def admin():
@@ -241,12 +279,17 @@ def create_app(cfg: Config):
                 "tailscale_name": ident.fallback_name,
                 "nickname": u["nickname"] or "",
                 "is_admin": is_admin(ident.login),
+                "rules_ok": u["rules_version"] >= cfg.rules_version,
             },
+            "rules_version": cfg.rules_version,
+            "reactions": REACTIONS,
+            "users": {r["login"]: display_name(r["login"], r["display_name"], r["nickname"]) for r in db.all_users()},
+            "seen": db.all_seen(),
             "server_now": now_ms(),
             "lifetime_ms": cfg.message_lifetime_seconds * 1000,
             "max_length": cfg.max_message_length,
             "max_nickname": cfg.max_nickname_length,
-            "messages": [msg_payload(r) for r in db.recent_messages(cfg.history_limit)],
+            "messages": recent_payloads(),
             # included here because a socket isn't in the broadcast room
             # until its connect handler returns
             "presence": presence_payload(),
@@ -271,11 +314,81 @@ def create_app(cfg: Config):
             return {"ok": False, "error": "empty"}
         if len(body) > cfg.max_message_length:
             return {"ok": False, "error": "too_long"}
+        reply_to = data.get("reply_to")
+        if reply_to is not None:
+            if isinstance(reply_to, bool) or not isinstance(reply_to, int):
+                return {"ok": False, "error": "bad_request"}
+        if not rules_ok(login):
+            return {"ok": False, "error": "rules"}
         if not limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        row = db.add_message(login, body, cfg.message_lifetime_seconds)
+        row = db.add_message(login, body, cfg.message_lifetime_seconds, reply_to=reply_to)
+        if row is None:
+            return {"ok": False, "error": "reply_gone"}
         socketio.emit("message", msg_payload(row))
+        typing_last.pop(login, None)
+        if db.set_seen(login, row["id"]):  # you've obviously seen your own message
+            socketio.emit("seen", {"login": login, "message_id": row["id"]})
         return {"ok": True, "id": row["id"]}
+
+    @socketio.on("react")
+    def on_react(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not isinstance(data, dict) or data.get("emoji") not in REACTIONS:
+            return {"ok": False, "error": "bad_request"}
+        msg_id = data.get("id")
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return {"ok": False, "error": "bad_request"}
+        if not rules_ok(login):
+            return {"ok": False, "error": "rules"}
+        if not react_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        reactions = db.toggle_reaction(msg_id, login, data["emoji"])
+        if reactions is None:
+            return {"ok": False, "error": "not_found"}
+        socketio.emit("reactions", {"id": msg_id, "reactions": reactions})
+        return {"ok": True}
+
+    @socketio.on("typing")
+    def on_typing(*_args):
+        login = current_login()
+        if not login:
+            return
+        t = time.monotonic()
+        if t - typing_last.get(login, 0.0) < TYPING_MIN_INTERVAL:
+            return
+        typing_last[login] = t
+        u = db.get_user(login)
+        socketio.emit(
+            "typing",
+            {"login": login, "name": display_name(login, u["display_name"], u["nickname"])},
+            skip_sid=request.sid,
+        )
+
+    @socketio.on("seen")
+    def on_seen(data):
+        login = current_login()
+        if not login:
+            return {"ok": False}
+        msg_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return {"ok": False}
+        if db.set_seen(login, msg_id):
+            socketio.emit("seen", {"login": login, "message_id": msg_id})
+        return {"ok": True}
+
+    @socketio.on("agree_rules")
+    def on_agree_rules(data):
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        version = data.get("version") if isinstance(data, dict) else None
+        if version != cfg.rules_version:
+            return {"ok": False, "error": "stale"}  # rules changed since the page loaded
+        db.set_rules_version(login, cfg.rules_version)
+        return {"ok": True}
 
     @socketio.on("set_nickname")
     def on_set_nickname(data):
@@ -308,7 +421,7 @@ def create_app(cfg: Config):
             "ok": True,
             "admin": cfg.admin_login,
             "allowlist": [{"login": lg, "online": lg in online} for lg in allow.logins()],
-            "messages": [msg_payload(r) for r in db.recent_messages(cfg.history_limit)],
+            "messages": recent_payloads(),
         }
 
     @socketio.on("admin_delete")

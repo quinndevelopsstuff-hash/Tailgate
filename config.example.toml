@@ -30,3 +30,10 @@ rate_limit_count = 10
 rate_limit_window_seconds = 10
 # Messages loaded when the page opens.
 history_limit = 300
+
+[rules]
+# House rules shown on each person's first visit. Edit the text in rules.md
+# (copy it from rules.example.md); changes show up without a restart.
+# Bump this number to make everyone read and agree again (then restart).
+version = 1
+file = "rules.md"

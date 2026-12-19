@@ -1,6 +1,7 @@
 # local config and secrets
 config.toml
 allowlist.txt
+rules.md
 .env
 
 # runtime data (messages database)
