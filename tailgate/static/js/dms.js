@@ -44,6 +44,7 @@
       post: (payload, cb) => socket.timeout(8000).emit("dm_post", Object.assign({ conv: current.id }, payload), cb),
       vote: (id, choice, cb) => socket.timeout(6000).emit("dm_vote", { conv: current.id, id, choice }, cb),
       closePoll: (id, cb) => socket.timeout(6000).emit("dm_poll_close", { conv: current.id, id }, cb),
+      viewOnce: (id, cb) => socket.timeout(6000).emit("dm_viewonce_open", { conv: current.id, id }, cb),
       attachHeaders: () => ({ "X-Conv": current.id }),
     },
     plusBtn: $("dm-attach-btn"), uploads: $("dm-uploads"),
@@ -348,6 +349,7 @@
   socket.on("dm_reactions", (p) => { if (isOpen(p.conv)) view.setReactions(p.id, p.reactions); });
   socket.on("dm_votes", (p) => { if (isOpen(p.conv)) view.setVotes(p.id, p.votes); });
   socket.on("dm_message_data", (p) => { if (isOpen(p.conv)) view.setData(p.id, p.data); });
+  socket.on("dm_viewonce_opened", (p) => { if (isOpen(p.conv)) view.setOpened(p.id, p.opened); });
   socket.on("dm_typing", (t) => { if (isOpen(t.conv)) view.setTyper(t.uid, t.name); });
   socket.on("dm_seen", (s) => {
     if (s.uid === me()) { setUnread(s.conv, false); return; }   // read on another of my devices

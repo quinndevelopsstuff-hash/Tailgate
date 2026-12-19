@@ -5,7 +5,7 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 **What it does:**
 - Live group chat with iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
 - An iOS "Liquid Glass" look on charcoal: one header row with the online pill (your friends' initials) on the left, the orange title centered and your account button on the right, plus a floating glass composer and tab bar that messages scroll under.
-- **The "+" menu** in the composer (group chat and DMs): **Camera**, **Attach file** (photos, videos or any file, shown inline or as a download card), **Poll**, **Plan** (In / Maybe / Out), **Short fuse** (the next message burns out in 10 minutes, 1 hour or 6 hours), and **Dice & coin** (rolled by the server). See "The + menu" below.
+- **The "+" menu** in the composer (group chat and DMs): **Camera**, **Attach file** (photos, videos or any file, shown inline or as a download card), **View once** (a photo each person can open one time), **Voice message** (up to 2 minutes), **Poll**, **Plan** (In / Maybe / Out), **Short fuse** (the next message burns out in 10 minutes, 1 hour or 6 hours), **Dice & coin** (rolled by the server) and **Doodle** (draw with your finger and send it). See "The + menu" below.
 - Emoji reactions: long-press a message, or hover on desktop.
 - Replies: swipe right, or use the reply button. If the original has burned out, the quote says "original message expired".
 - Typing indicators: a gray bubble with three dots.
@@ -255,6 +255,27 @@ Things to know:
 
 - **The admin no longer gets the app in a browser tab.** `admin_browser_ok` is gone: in Safari the admin gets the install page like everyone else, and only `/admin` works in a tab. If your `config.toml` still has an `admin_browser_ok` line, it's ignored; you can delete it. `require_standalone` is the one switch left.
 - **Chat attachments count toward each person's Files quota** (1 GB per file, 1.5 GB per person, together with the Files tab) and live in a new `chat/` folder inside the upload folder, which Tailgate creates.
+- **New house rule.** The rules now include "7. View-once photos can still be screenshotted." and the default rules version is 3. If you use the example rules unchanged, copy them over; if you keep your own `rules.md`, add the line yourself:
+
+  ```bash
+  cp rules.example.md rules.md
+  ```
+
+  ```bash
+  echo "7. View-once photos can still be screenshotted." >> rules.md
+  ```
+
+  Then set `version = 3` under `[rules]` in `config.toml` (it's probably 2) so everyone reads and agrees again, and restart:
+
+  ```bash
+  nano config.toml
+  ```
+
+  ```bash
+  sudo systemctl restart tailgate
+  ```
+
+- **Microphone.** Voice messages need the microphone, so Tailgate's `Permissions-Policy` header now allows `microphone=(self)` (this site only; camera, location and payment stay blocked). iPhone asks "Allow microphone?" the first time someone records. If they said no, they can turn it back on in the iPhone's Settings (Safari → Microphone, or Settings → Tailgate for the Home Screen app, depending on the iOS version).
 - **New app icon.** iOS caches Home Screen icons, so everyone has to delete Tailgate from their Home Screen and add it again to see the new "Friends" icon (then tap **Enable notifications** again if they had it on).
 
 ### Upgrading from Phase 6 (the new look)
@@ -408,9 +429,16 @@ Tap **+** in the composer, in the group chat or in a DM. A menu slides up; tap o
 | **Poll** | A question with 2–6 options, optionally "allow multiple choices". Everyone votes (one vote each, or one per option), can change their vote, and sees live bars, counts and who voted for what. You can close your poll early | Question up to 200 characters, options up to 80 |
 | **Plan** | A title, an optional date and time, and an optional place. Everyone answers **In**, **Maybe** or **Out** (one answer each, changeable) and sees the counts and names | Title and place up to 120 characters |
 | **Short fuse** | Pick 10 minutes, 1 hour or 6 hours, then type and send. That message shows a fuse icon and a live countdown, and burns out at that time | The server sets the time (between 1 minute and the normal lifetime) and deletes it within seconds |
+| **View once** | Send a photo (from the camera or your library) that each person can open one time, full screen. The bubble only says "Photo · tap to view": no thumbnail, no preview, nothing in the notification. Closing the viewer ends the view, and it can't be reopened, not even by you; you see "Opened by …" instead. The viewer says plainly that screenshots can't be blocked | Photos only (same 1 GB / quota as Attach file). Deleted from the Pi as soon as everyone has opened it, or at 24 hours |
+| **Voice message** | Tap to start recording (a bar shows a timer, **Cancel** and **Send**), or hold the item and let go to send. Plays inline with play/pause, a progress bar and the length | Up to 2 minutes (it stops and sends at 2:00) and 10 MB. Counts toward your files quota |
 | **Dice & coin** | Roll 1 die, 2 dice or a d20, or flip a coin. The server rolls, so nobody can fake or re-roll it | Counts toward the message rate limit |
+| **Doodle** | A full-screen canvas: draw with a finger or Apple Pencil, 6 colors, thin or thick brush, undo, clear, send. Shows inline like a photo | Up to 2048 × 2048 pixels and 4 MB. Counts toward your files quota |
 
 Photos and videos sent in a chat get the same cleanup as stories: photos are re-saved without EXIF/GPS by Pillow (with its decompression-bomb guard on), videos are stream-copied by `ffmpeg -map_metadata -1 -c copy` without re-encoding. Photos show inline (tap for full screen), videos get a player. Anything else, including videos the server can't clean, is stored untouched and only ever offered as a download, exactly like the Files tab.
+
+View-once photos get the same stripping. Voice messages are recorded as AAC in an MP4 file on iPhone (WebM/Opus elsewhere); the server checks their length with `ffprobe`, refuses anything over 2 minutes, and copies the audio without metadata (`ffmpeg -map_metadata -1 -c copy`, no re-encode). Doodles are PNGs made in the browser; the server decodes them with Pillow (decompression-bomb guard on) and saves a fresh PNG.
+
+**Microphone permission:** voice messages are the only thing that uses the microphone. Tailgate's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
 
 ## Configuration
 
@@ -429,7 +457,7 @@ Photos and videos sent in a chat get the same cleanup as stories: photos are re-
 | `chat.max_message_length` | `2000` | Characters |
 | `chat.rate_limit_count` / `rate_limit_window_seconds` | `10` / `10` | Per-user message rate limit |
 | `chat.history_limit` | `300` | Messages loaded when the page opens |
-| `rules.version` | `2` | Bump to make everyone agree to the rules again |
+| `rules.version` | `3` | Bump to make everyone agree to the rules again |
 | `rules.file` | `rules.md` | The rules text. Falls back to `rules.example.md` if missing |
 | `uploads.dir` | `<data dir>/uploads` | Upload folder. Normally set with `TAILGATE_UPLOAD_DIR` in the systemd unit instead. If set, it must already exist |
 | `uploads.max_file_mb` | `1024` | Biggest single file in the Files tab |
@@ -690,7 +718,7 @@ Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 
 Use two phones in the Home Screen app (device 1 and device 2), plus a third person (device 3) for the DM checks.
 
-1. **Menu.** Tap **+**: the menu slides up from the button with Camera, Attach file, Poll, Plan, Short fuse and Dice & coin. Tap outside it: it closes. It works the same in a DM.
+1. **Menu.** Tap **+**: the menu slides up from the button with Camera, Attach file, View once, Voice message, Poll, Plan, Short fuse, Dice & coin and Doodle. Tap outside it: it closes. It works the same in a DM.
 2. **Photo.** Tap **Camera**, take a photo. It shows inline on both phones; tap it for full screen. Save it on device 2 and check its info: no location. Files tab quota (on device 1) went up by its size.
 3. **File.** Tap **Attach file**, pick a PDF. Both phones show a card with its name and size; tapping it downloads it.
 4. **Poll.** Make a poll with 3 options. Vote on device 2, then change the vote: the bars, counts and names update on both phones right away. Device 2 has no **Close poll**; on device 1 tap it, and nobody can vote any more. Try again with **Allow multiple choices**: device 2 can pick two options.
@@ -698,8 +726,17 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 6. **Short fuse.** Pick **10 minutes**, type, send. Both phones show a fuse icon and a countdown. It disappears from both at 0:00 and is gone after a reload. (To test faster, set `message_lifetime_minutes = 2`: a 10-minute fuse is then clamped to 2 minutes.)
 7. **Dice & coin.** Roll 2 dice: both phones show the same result, with a short roll animation (none with Reduce Motion).
 8. **In a DM.** Repeat a poll, a plan and a photo in a DM between device 1 and device 2. Device 3 sees none of it. Notifications for all of these still say only "New DM" or "New message in the chat".
-9. **New icon.** Delete Tailgate from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
-10. **Automated checks.** `tests/test_plus_menu.py` covers validation, one vote per person, creator-only close, server-made dice, fuse clamping and on-time deletion, metadata stripping, the decompression-bomb guard, and forged requests from someone outside a DM (history, vote, answer, close, post, upload, download with GET, HEAD and Range):
+9. **View once.** On device 1 tap **View once** and pick a photo. Device 2 sees "Photo · tap to view" (no picture) and a notification that only says "New message in the chat". Tap it: the photo opens full screen with the screenshot note. Close it: the bubble now says "Photo · opened", and tapping does nothing. Device 1 sees "Opened by Quinn" and can't open it either. Once everyone else has opened it, its file is gone from the `chat/` folder:
+
+   ```bash
+   ls -la /mnt/hdd/tailgate-uploads/chat
+   ```
+
+10. **Voice message.** Tap **Voice message**. The first time, allow the microphone. Talk for a few seconds, tap **Send**: both phones get a player with the right length. Record again and tap **Cancel**: nothing is sent. Hold **Voice message** in the menu, talk, let go: it sends. Let one run: at 2:00 it stops and sends by itself.
+11. **Doodle.** Tap **Doodle**, draw in two colors and both sizes, **Undo** once, **Send**. It shows inline like a photo; tap for full screen.
+12. **New icon.** Delete Tailgate from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
+13. **House rules.** With `version = 3`, everyone sees the rules once more, with "View-once photos can still be screenshotted." at the end.
+14. **Automated checks.** `tests/test_part_b.py` covers view once (exactly one fetch per recipient, HEAD and Range refused, no fetch for the sender or anyone outside the DM, the file deleted once everyone has opened it), voice length checks (over 2 minutes is refused, also for files without a duration header) and doodle checks (decompression bombs, oversized and non-PNG images refused). `tests/test_plus_menu.py` covers validation, one vote per person, creator-only close, server-made dice, fuse clamping and on-time deletion, metadata stripping, the decompression-bomb guard, and forged requests from someone outside a DM (history, vote, answer, close, post, upload, download with GET, HEAD and Range):
 
    ```bash
    .venv/bin/python -m unittest discover -s tests -v
@@ -725,7 +762,9 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 - View counts and the list of viewers are only ever sent to the story's poster.
 - **The + menu's messages are built by the server.** Polls, plans and dice are validated (lengths, 2–6 distinct options, a strict date/time format) and stored as server-made JSON; nothing in them is ever rendered as HTML. Dice and coin results come from Python's `secrets` module, and there's no event that edits a message, so a roll can't be redone quietly. Votes are stored one row per person per choice, so one person can't vote twice. Only a poll's creator can close it. Short-fuse times are clamped between 1 minute and the normal lifetime, and the server, not the browser, sets `expires_at`. The sweeper wakes up for the next expiry, so a short-fuse message is deleted within seconds of its time.
 - **Chat attachments use the Files tab's upload path**: the same streaming, `X-Tailgate`/Origin check, size limit, quota reservation and disk-space check. Photos and videos get the stories' metadata stripping; everything else is stored untouched and served only as an `application/octet-stream` download with a sandbox CSP. Attachment ids are random. A DM attachment is checked against that DM's participants on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted.
-- **DM extras follow the DM rules.** `dm_post`, `dm_vote`, `dm_poll_close` and DM uploads all go through the same participant check as a text DM, and their updates go only to that conversation's room.
+- **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation, marks the photo opened for that person and serves it with `Cache-Control: no-store`. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
+- **Voice and doodles are checked server side.** Voice uploads are probed with `ffprobe` and refused over 2 minutes (if the file has no duration header, the audio is copied first and the copy is measured), then stream-copied without metadata. Doodles must be PNG, at most 2048 × 2048 and 4 MB, and are decoded by Pillow with the decompression-bomb guard on and re-encoded. The microphone is allowed for this origin only (`Permissions-Policy: microphone=(self)`), and recording starts only from a tap.
+- **DM extras follow the DM rules.** `dm_post`, `dm_vote`, `dm_poll_close`, `dm_viewonce_open` and DM uploads all go through the same participant check as a text DM, and their updates go only to that conversation's room.
 - **DMs are checked on every request.** Every DM event (history, send, react, reply, typing, seen, report) loads the conversation and checks that the current login, re-checked against the allowlist, is one of its two people. Ids from the browser are never trusted on their own. A conversation you're not in gets the same `not_found` as one that doesn't exist, so ids can't be probed. Message, reaction, reply and read lookups are all scoped to that one conversation, so an id from another conversation does nothing.
 - **DM ids aren't guessable.** Conversation ids are random 144-bit tokens, and message ids are random too. The internal sequence number is never sent to browsers, so ids don't even reveal how many DMs exist.
 - **DMs are never broadcast.** Each conversation has its own Socket.IO room, which a socket joins only after the participant check. DM events go only to that room, or to the acting user's own sockets. DMs live in separate database tables, so the group chat's events and admin tools (`message`, `messages_removed`, `reactions`, `seen`, `typing`, admin delete) can't see or touch them, even with a guessed id. Every existing broadcast was audited: none carries DM content or metadata.
@@ -758,13 +797,13 @@ tailgate/
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
-  uploads_api.py   upload/download routes and Socket.IO events for files and stories
-  media.py         file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg
+  uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
+  media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
   templates/       index (chat, DMs, stories, files, rules card), admin, gate (not invited / no identity)
   static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, files.js, stories.js, plus.js, admin.js), PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: push payloads never contain user content; the + menu (incl. forged DM requests)
+tests/             unit tests: push payloads never contain user content; the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
 ```
 

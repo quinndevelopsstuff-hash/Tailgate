@@ -30,7 +30,7 @@ import threading
 import time
 from urllib.parse import unquote
 
-from flask import abort, g, jsonify, request, send_file
+from flask import abort, current_app, g, jsonify, request, send_file
 
 from . import media
 from .uploads import Storage, UploadError, clean_filename, fmt_gb
@@ -41,6 +41,8 @@ log = logging.getLogger("tailgate.uploads")
 ORPHAN_SWEEP_EVERY_S = 10 * 60
 CHAT_VIDEO_TIMEOUT_S = 600    # stream copy of up to 1 GB on a Pi's disk
 ATT_ID_LEN = 12
+VOICE_MAX_SECONDS = 120
+VIEW_TOKEN_TTL_S = 60         # a view token is good for one fetch, within a minute
 FILE_CSP = "default-src 'none'; sandbox"
 PREVIEW_CSP = "default-src 'none'; img-src 'self'; sandbox"
 
@@ -245,49 +247,79 @@ def install(app, socketio, cfg, db, h):
             raise UploadError(404 if err == "not_found" else 403, err, "You can't send to this conversation.")
         return conv
 
+    # X-Kind picks what the "+" menu is sending; anything else is a normal attachment.
+    MODES = {"viewonce", "voice", "doodle"}
+
+    def mode_limit(mode: str) -> tuple[int, str]:
+        if mode == "voice":
+            return media.VOICE_MAX_BYTES, "Voice messages can be at most 10 MB."
+        if mode == "doodle":
+            return media.DOODLE_MAX_BYTES, "Doodles can be at most 4 MB."
+        return cfg.max_file_bytes, f"Files can be at most {fmt_gb(cfg.max_file_bytes)}."
+
+    def process(mode: str, raw, out):
+        """Returns (message kind, mime, source path, extra data). Runs under media_lock."""
+        if mode == "viewonce":
+            if media.detect_attachment_kind(raw) != "photo":
+                raise UploadError(415, "not_photo", "View once is for photos only (JPEG, PNG, WebP, GIF).")
+            media.process_photo(raw, out)   # same stripping as stories; bomb guard on
+            return "viewonce", "image/jpeg", out, {}
+        if mode == "voice":
+            info = media.probe_audio(raw)
+            if info.duration is not None:
+                media.check_voice_duration(info, VOICE_MAX_SECONDS)   # reject early when we can
+            mime = media.strip_audio(raw, out, info)
+            check = media.probe_audio(out)    # verify what we produced (WebM gets its duration here)
+            media.check_voice_duration(check, VOICE_MAX_SECONDS)
+            return "voice", mime, out, {"duration_ms": int(check.duration * 1000)}
+        if mode == "doodle":
+            w, hgt = media.process_doodle(raw, out)
+            return "doodle", "image/png", out, {"w": w, "h": hgt}
+        kind = media.detect_attachment_kind(raw)
+        if kind == "photo":
+            media.process_photo(raw, out)   # strips EXIF/GPS; bomb guard on
+            size_px = media.image_size(out)
+            return "photo", "image/jpeg", out, ({"w": size_px[0], "h": size_px[1]} if size_px else {})
+        if kind == "video":
+            try:
+                info = media.probe_video(raw)
+            except UploadError:
+                info = None   # not a video we can clean: it's just a file
+            if info is not None and media.FFMPEG:
+                mime = media.strip_video(raw, out, info, timeout=CHAT_VIDEO_TIMEOUT_S)
+                return "video", mime, out, {"duration_ms": int(info.duration * 1000)}
+        return "file", "application/octet-stream", raw, {}   # stored untouched, served as a download
+
     @app.post("/api/attach")
     def upload_attachment():
         login = g.ident.login
         try:
             check_origin()
             declared = declared_length()
+            mode = request.headers.get("X-Kind", "")
+            if mode and mode not in MODES:
+                raise UploadError(400, "bad_request", "Bad request.")
+            limit, limit_msg = mode_limit(mode)
+            too_big = UploadError(413, "too_big", limit_msg)
+            if declared is not None and declared > limit:
+                raise too_big
             conv = attach_target(login)
             precheck("file", login, declared, False)   # same 1 GB limit and 1.5 GB quota as Files
+            if mode == "voice" and not (media.FFPROBE and media.FFMPEG):
+                raise UploadError(503, "no_ffprobe", "Voice messages are unavailable on this server right now.")
             if not h.limiter.allow(login):             # counts like a message
                 raise UploadError(429, "rate_limited", "You're sending too fast. Wait a moment.")
             name = clean_filename(unquote(request.headers.get("X-Filename", "")))
-            request.max_content_length = cfg.max_file_bytes + 1
-            too_big = UploadError(413, "too_big", f"Files can be at most {fmt_gb(cfg.max_file_bytes)}.")
+            request.max_content_length = limit + 1
             with storage.slot(login), storage.reservation(
                 ("files", login), db.file_usage(login), cfg.file_quota_bytes, declared or 0, quota_error("file")
             ) as (grow, held):
                 raw = storage.new_tmp()
                 out = storage.new_tmp()
                 try:
-                    storage.receive(request.stream, raw, cfg.max_file_bytes, declared, grow, held, too_big)
-                    kind = media.detect_attachment_kind(raw)
-                    extra = {}
-                    src = raw
+                    storage.receive(request.stream, raw, limit, declared, grow, held, too_big)
                     with media_lock:
-                        if kind == "photo":
-                            media.process_photo(raw, out)   # strips EXIF/GPS; bomb guard on
-                            mime, src = "image/jpeg", out
-                            size_px = media.image_size(out)
-                            if size_px:
-                                extra = {"w": size_px[0], "h": size_px[1]}
-                        elif kind == "video":
-                            try:
-                                info = media.probe_video(raw)
-                            except UploadError:
-                                info = None   # not a video we can clean: it's just a file
-                            if info is None or not media.FFMPEG:
-                                kind = "file"
-                            else:
-                                mime = media.strip_video(raw, out, info, timeout=CHAT_VIDEO_TIMEOUT_S)
-                                src = out
-                                extra = {"duration_ms": int(info.duration * 1000)}
-                    if kind == "file":
-                        mime = "application/octet-stream"   # stored untouched, served as a download
+                        kind, mime, src, extra = process(mode, raw, out)
                     if src is out:
                         storage.release_tmp(raw)   # the original (with its metadata) is gone now
                     size = src.stat().st_size
@@ -298,10 +330,23 @@ def install(app, socketio, cfg, db, h):
                     storage.release_tmp(raw)
                     storage.release_tmp(out)
                 att_id = secrets.token_urlsafe(9)
-                if kind != "file":
+                if kind in ("photo", "video"):
                     name = name.rsplit(".", 1)[0] + (".jpg" if kind == "photo" else ".mp4" if mime == "video/mp4" else ".webm")
-                data = {"att": att_id, "type": kind, "name": name, "size": size, **extra}
-                body = {"photo": "\U0001F4F7 Photo", "video": "\U0001F3AC Video"}.get(kind, "\U0001F4CE " + name)
+                elif kind in ("voice", "doodle", "viewonce"):
+                    name = {"voice": "voice." + ("m4a" if mime == "audio/mp4" else "webm"),
+                            "doodle": "doodle.png", "viewonce": "photo.jpg"}[kind]
+                if kind == "viewonce":
+                    # no id, no size, no preview: the bubble says "Photo, tap to view" and that's all
+                    data = {"type": "viewonce"}
+                    body = "\U0001F4F7 Photo \u00B7 view once"
+                else:
+                    data = {"att": att_id, "type": kind, "name": name, "size": size, **extra}
+                    if kind == "voice":
+                        secs = round(extra["duration_ms"] / 1000)
+                        body = f"\U0001F3A4 Voice message ({secs // 60}:{secs % 60:02d})"
+                    else:
+                        body = {"photo": "\U0001F4F7 Photo", "video": "\U0001F3AC Video",
+                                "doodle": "\U0001F58D Doodle"}.get(kind, "\U0001F4CE " + name)
                 attachment = {"id": att_id, "kind": kind, "storage_name": stored, "mime": mime, "name": name, "size": size}
                 try:
                     if conv is None:
@@ -325,7 +370,7 @@ def install(app, socketio, cfg, db, h):
         if len(att_id) != ATT_ID_LEN:
             abort(404)
         row = db.get_attachment(att_id)
-        if row is None:
+        if row is None or row["kind"] == "viewonce":   # view-once photos only via a single-use token
             abort(404)
         if row["scope"] != "main" and not h.dm_reader(g.ident.login, row["scope"]):
             abort(404)   # same answer as "doesn't exist"
@@ -340,6 +385,66 @@ def install(app, socketio, cfg, db, h):
             resp = send_file(path, mimetype=row["mime"], conditional=True, max_age=0)   # Range for iOS video
             resp.headers["Content-Disposition"] = "inline"
             resp.headers["Content-Security-Policy"] = PREVIEW_CSP
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    # ---- view once -----------------------------------------------------
+    # Each recipient gets a single-use, short-lived token, bound to their
+    # login. The first GET with it serves the photo and records the view; the
+    # token is gone after that, and the database refuses a second view for
+    # the same person anyway. HEAD and Range get nothing (no partial "peeks").
+    # Once every recipient has opened it, the file is deleted from disk.
+    view_tokens: dict[str, dict] = {}
+    view_lock = threading.Lock()
+
+    def issue_view_token(login: str, scope: str, key: str, author: str) -> tuple[str | None, str | None]:
+        """The caller checked that login may read this message (group, or a
+        DM participant). Returns (token, error)."""
+        if login == author:
+            return None, "own_viewonce"   # the sender can't reopen it either
+        if login in db.viewonce_opened(scope, key):
+            return None, "already_opened"
+        att = db.attachment_for_message(scope, key)
+        if att is None or att["kind"] != "viewonce":
+            return None, "not_found"
+        token = secrets.token_urlsafe(24)
+        t = time.monotonic()
+        with view_lock:
+            for k in [k for k, v in view_tokens.items() if v["exp"] < t or (v["login"] == login and v["att"] == att["id"])]:
+                del view_tokens[k]   # expired ones, and this person's earlier token for it
+            view_tokens[token] = {"att": att["id"], "login": login, "scope": scope, "key": key, "exp": t + VIEW_TOKEN_TTL_S}
+        return token, None
+
+    @app.route("/v/<token>", methods=["GET", "HEAD"])
+    def viewonce_media(token: str):
+        if request.method != "GET" or request.headers.get("Range"):
+            abort(404)   # never a peek, a partial fetch or a probe
+        with view_lock:
+            entry = view_tokens.pop(token, None)   # single use, whatever happens next
+        if entry is None or entry["exp"] < time.monotonic() or entry["login"] != g.ident.login:
+            abort(404)
+        login, scope, key = entry["login"], entry["scope"], entry["key"]
+        if scope != "main" and not h.dm_reader(login, scope):
+            abort(404)
+        att = db.get_attachment(entry["att"])
+        if att is None:
+            abort(404)
+        path = storage.path("chat", att["storage_name"])
+        try:
+            body = path.read_bytes()   # a processed JPEG: a few MB at most
+        except OSError:
+            abort(404)
+        if not db.viewonce_mark(scope, key, login):
+            abort(404)   # already opened: refreshes and second tabs get nothing
+        opened = db.viewonce_opened(scope, key)
+        if h.viewonce_recipients(scope, att["owner_login"]) <= set(opened):
+            storage.unlink("chat", att["storage_name"])   # everyone has seen it: gone from disk
+            db.delete_attachment_rows([att["id"]])
+        h.viewonce_opened(scope, key, opened)
+        resp = current_app.response_class(body, mimetype="image/jpeg")
+        resp.headers["Cache-Control"] = "no-store, private"
+        resp.headers["Content-Disposition"] = "inline"
+        resp.headers["Content-Security-Policy"] = PREVIEW_CSP
         resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
 
@@ -497,6 +602,7 @@ def install(app, socketio, cfg, db, h):
                 storage.unlink("chat", r["storage_name"])
             db.delete_attachment_rows([r["id"] for r in dead])
             log.info("Removed %d chat attachment(s)", len(dead))
+            db.prune_viewonce()
         if time.monotonic() - state["last_orphan_sweep"] >= ORPHAN_SWEEP_EVERY_S:
             state["last_orphan_sweep"] = time.monotonic()
             storage.sweep_orphans({"files": db.all_storage_names("files"),
@@ -513,4 +619,4 @@ def install(app, socketio, cfg, db, h):
         }
 
     return type("Uploads", (), {"sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
-                                "storage": storage})()
+                                "storage": storage, "issue_view_token": staticmethod(issue_view_token)})()

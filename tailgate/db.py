@@ -63,6 +63,10 @@ Phase 8 ("+" menu):
       public id. Bytes at <upload_dir>/chat/<storage_name>. Counted toward
       the owner's files quota together with the Files tab. Deleted with
       their message (expiry or admin) by the upload sweeper.
+  * viewonce_opens(scope, message_key, login)
+      Who has opened a view-once photo (kind 'viewonce'). A row is written
+      when the image is actually fetched, and a second one can't be: that
+      primary key is what makes "once" hold. Pruned with the message.
   * msg_votes(message_id -> messages CASCADE, login, choice)
     dm_msg_votes(message_seq -> dm_messages CASCADE, login, choice)
       Poll votes (choice = option index) and plan answers (in/maybe/out).
@@ -270,6 +274,14 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_login);
 CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(scope, message_key);
+
+CREATE TABLE IF NOT EXISTS viewonce_opens (
+    scope       TEXT    NOT NULL,
+    message_key TEXT    NOT NULL,
+    login       TEXT    NOT NULL,
+    opened_at   INTEGER NOT NULL,
+    PRIMARY KEY (scope, message_key, login)
+);
 
 CREATE TABLE IF NOT EXISTS msg_votes (
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -605,6 +617,31 @@ class Database:
                 conn.execute(f"DELETE FROM attachments WHERE id IN ({','.join('?' * len(chunk))})", chunk)
         self.dirty = True
         self.checkpoint()
+
+    def attachment_for_message(self, scope: str, key: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM attachments WHERE scope = ? AND message_key = ? AND expires_at > ?",
+                                (scope, key, now_ms())).fetchone()
+
+    def viewonce_mark(self, scope: str, key: str, login: str) -> bool:
+        """Record that login opened it. False if they already had: refuse the fetch."""
+        with self.tx() as conn:
+            cur = conn.execute("INSERT OR IGNORE INTO viewonce_opens (scope, message_key, login, opened_at) "
+                               "VALUES (?, ?, ?, ?)", (scope, key, login, now_ms()))
+            return cur.rowcount == 1
+
+    def viewonce_opened(self, scope: str, key: str) -> list[str]:
+        with self.tx() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT login FROM viewonce_opens WHERE scope = ? AND message_key = ? ORDER BY opened_at",
+                (scope, key))]
+
+    def prune_viewonce(self) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "DELETE FROM viewonce_opens WHERE "
+                "(scope = 'main' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = CAST(message_key AS INTEGER))) "
+                "OR (scope != 'main' AND NOT EXISTS (SELECT 1 FROM dm_messages d WHERE d.id = message_key))")
 
     def all_attachment_names(self) -> set[str]:
         with self.tx() as conn:

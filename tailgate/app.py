@@ -153,7 +153,7 @@ def create_app(cfg: Config):
         }
 
     def msg_payload(row, reactions: dict | None = None, votes: dict | None = None) -> dict:
-        return {
+        p = {
             "data": extras.loads(row["data"]),   # server-built (extras.py / uploads_api.py)
             "votes": rx_uids(votes),
             "id": row["id"],
@@ -167,6 +167,9 @@ def create_app(cfg: Config):
             "reply": reply_payload(row),
             "reactions": rx_uids(reactions),
         }
+        if row["kind"] == "viewonce":
+            p["opened"] = [uid(lg) for lg in db.viewonce_opened("main", str(row["id"]))]
+        return p
 
     def rx_uids(reactions: dict | None) -> dict:
         """{emoji: [login, ...]} -> {emoji: [uid, ...]}"""
@@ -253,7 +256,8 @@ def create_app(cfg: Config):
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
-        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+        # microphone for voice messages, this origin only; nothing else changes
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(self), geolocation=(), payment=()"
         resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         if not request.path.startswith("/static/") and request.path != "/sw.js":
             resp.headers["Cache-Control"] = "no-store"
@@ -468,6 +472,35 @@ def create_app(cfg: Config):
         socketio.emit("message_data", {"id": msg_id, "data": extras.loads(new)})
         return {"ok": True}
 
+    @socketio.on("viewonce_open")
+    def on_viewonce_open(data):
+        """A single-use, one-minute token for one look at a view-once photo."""
+        login = current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        msg_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return {"ok": False, "error": "bad_request"}
+        row = db.get_message(msg_id)
+        if row is None or row["kind"] != "viewonce":
+            return {"ok": False, "error": "not_found"}
+        token, err = up.issue_view_token(login, "main", str(msg_id), row["author_login"])
+        if err:
+            return {"ok": False, "error": err}
+        return {"ok": True, "url": "/v/" + token}
+
+    def viewonce_recipients(scope: str, author: str) -> set[str]:
+        if scope == "main":
+            return known_logins() - {author}
+        conv = db.dm_get_conversation(scope)
+        return {conv["user_a"], conv["user_b"]} - {author} if conv else set()
+
+    def viewonce_opened(scope: str, key: str, logins: list[str]) -> None:
+        if scope == "main":
+            socketio.emit("viewonce_opened", {"id": int(key), "opened": [uid(lg) for lg in logins]})
+        else:
+            dm.viewonce_opened(scope, key, logins)
+
     @socketio.on("react")
     def on_react(data):
         login = current_login()
@@ -676,6 +709,8 @@ def create_app(cfg: Config):
         post_dm=lambda *a, **k: dm.post_attachment(*a, **k),
         dm_reader=lambda login, conv_id: dm.can_read(login, conv_id),
         dm_writer=lambda login, conv_id: dm.can_write(login, conv_id),
+        viewonce_recipients=viewonce_recipients,
+        viewonce_opened=viewonce_opened,
     ))
 
     # ---- direct messages --------------------------------------------------
@@ -689,6 +724,7 @@ def create_app(cfg: Config):
         notify_dm=lambda actor, other: push.notify("dm", actor, [other]),
         forget_push=push.forget_user,
         wake_sweeper=lambda: wake_sweeper(),
+        viewonce_token=up.issue_view_token,
     ))
 
     # ---- expiry sweeper -------------------------------------------------

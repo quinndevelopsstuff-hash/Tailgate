@@ -45,7 +45,7 @@ class Config:
     history_limit: int = 300
     max_nickname_length: int = 32
 
-    rules_version: int = 2
+    rules_version: int = 3
     rules_file: Path = PROJECT_DIR / "rules.md"
 
     data_dir: Path = PROJECT_DIR / "data"

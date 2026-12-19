@@ -262,16 +262,53 @@
 <div id="plus-menu" class="plus-menu" role="menu" aria-label="Add to message" hidden>
     <button type="button" role="menuitem" id="plus-camera"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4zM12 17a4 4 0 100-8 4 4 0 000 8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Camera</span></button>
     <button type="button" role="menuitem" id="plus-file"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 11.5l-8.2 8.2a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Attach file</span></button>
-    <button type="button" role="menuitem" id="plus-viewonce" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 21a9 9 0 100-18 9 9 0 000 18zM10 9l2-1.5V16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>View once</span></button>
-    <button type="button" role="menuitem" id="plus-voice" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 003-3V6a3 3 0 00-6 0v6a3 3 0 003 3zM19 11a7 7 0 01-14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Voice message</span></button>
+    <button type="button" role="menuitem" id="plus-viewonce"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 21a9 9 0 100-18 9 9 0 000 18zM10 9l2-1.5V16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>View once</span></button>
+    <button type="button" role="menuitem" id="plus-voice"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 15a3 3 0 003-3V6a3 3 0 00-6 0v6a3 3 0 003 3zM19 11a7 7 0 01-14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Voice message</span></button>
     <button type="button" role="menuitem" id="plus-poll"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 20V10M12 20V4M19 20v-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Poll</span></button>
     <button type="button" role="menuitem" id="plus-plan"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Plan</span></button>
     <button type="button" role="menuitem" id="plus-fuse"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 22a6 6 0 006-6c0-3.5-2.5-5-3.5-8-1 1.5-2 2.5-3.5 3 .5-3-1-6-3-8 0 4-4 6.5-4 11a6 6 0 006 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Short fuse</span></button>
     <button type="button" role="menuitem" id="plus-dice"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 5h14v14H5zM9 9h.01M15 9h.01M9 15h.01M15 15h.01M12 12h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Dice &amp; coin</span></button>
-    <button type="button" role="menuitem" id="plus-doodle" hidden><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 20c2-1 3-4 6-4s3 3 6 2 3-5 4-8M15 4l5 5-9 9H6v-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Doodle</span></button>
+    <button type="button" role="menuitem" id="plus-doodle"><span class="plus-ico"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 20c2-1 3-4 6-4s3 3 6 2 3-5 4-8M15 4l5 5-9 9H6v-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Doodle</span></button>
 </div>
 <input id="attach-input" type="file" multiple hidden>
 <input id="camera-input" type="file" accept="image/*,video/*" capture="environment" hidden>
+<input id="viewonce-input" type="file" accept="image/*" hidden>
+
+<div id="viewonce-viewer" class="lightbox viewonce-viewer" role="dialog" aria-modal="true" aria-label="View-once photo" hidden>
+  <img id="viewonce-img" class="lightbox-img" alt="">
+  <p class="viewonce-note">View once: closing this ends it. Screenshots can't be blocked, so the sender is trusting you.</p>
+  <button id="viewonce-close" class="sv-close lightbox-close" type="button" aria-label="Close and end the view">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+  </button>
+</div>
+
+<div id="doodle" class="doodle" role="dialog" aria-modal="true" aria-labelledby="doodle-title" hidden>
+  <div class="doodle-top">
+    <button type="button" class="btn ghost" id="doodle-cancel">Cancel</button>
+    <h2 id="doodle-title" class="doodle-title" tabindex="-1">Doodle</h2>
+    <button type="button" class="btn primary" id="doodle-send">Send</button>
+  </div>
+  <canvas id="doodle-canvas" class="doodle-canvas" aria-label="Drawing area"></canvas>
+  <div class="doodle-tools">
+    <div class="doodle-colors" role="radiogroup" aria-label="Color">
+      <button type="button" role="radio" class="swatch" data-color="#F4F4F6" aria-label="White" aria-checked="true"></button>
+      <button type="button" role="radio" class="swatch" data-color="#FF8A4C" aria-label="Orange" aria-checked="false"></button>
+      <button type="button" role="radio" class="swatch" data-color="#FFD60A" aria-label="Yellow" aria-checked="false"></button>
+      <button type="button" role="radio" class="swatch" data-color="#5BD778" aria-label="Green" aria-checked="false"></button>
+      <button type="button" role="radio" class="swatch" data-color="#6FA0FF" aria-label="Blue" aria-checked="false"></button>
+      <button type="button" role="radio" class="swatch" data-color="#C79BFF" aria-label="Purple" aria-checked="false"></button>
+    </div>
+    <div class="doodle-actions">
+      <button type="button" class="round-btn" id="doodle-size" aria-label="Brush size: thin. Tap for thick" aria-pressed="false"><span class="brush-dot"></span></button>
+      <button type="button" class="round-btn" id="doodle-undo" aria-label="Undo">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M9 7L4 12l5 5M4 12h10a6 6 0 010 12h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 -3)"/></svg>
+      </button>
+      <button type="button" class="round-btn" id="doodle-clear" aria-label="Clear">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </div>
+</div>
 
 <dialog id="poll-sheet" class="sheet" aria-labelledby="poll-title">
   <form id="poll-form" method="dialog" novalidate>

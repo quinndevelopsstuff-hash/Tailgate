@@ -6,3 +6,4 @@
 4. Nothing illegal, and no nudes, ever.
 5. The admin runs the server and can delete posts or remove people if a rule gets broken.
 6. DMs are private between you and the other person, but they're stored on the Admin's server like everything else, and they disappear after 24 hours too. Anyone can report a DM message to the Admin.
+7. View-once photos can still be screenshotted.

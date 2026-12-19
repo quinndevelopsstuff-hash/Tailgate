@@ -150,6 +150,8 @@ def install(socketio, cfg, db, allow, h):
             "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
             "kind": row["kind"], "data": extras.loads(row["data"]), "votes": h.rx_uids(votes),
+            **({"opened": [h.uid(lg) for lg in db.viewonce_opened(row["conversation_id"], row["id"])]}
+               if row["kind"] == "viewonce" else {}),
             "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
             "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": h.rx_uids(reactions),
         }
@@ -345,6 +347,25 @@ def install(socketio, cfg, db, allow, h):
         if row is None:
             return {"ok": False, "error": "not_found"}
         return {"ok": True, "id": row["id"]}
+
+    @socketio.on("dm_viewonce_open")
+    def on_dm_viewonce_open(data):
+        login, conv, _other, err = participant(data)
+        if err:
+            return {"ok": False, "error": err}
+        msg_id = msg_id_arg(data)
+        row = db.dm_get_message(conv["id"], msg_id) if msg_id else None
+        if row is None or row["kind"] != "viewonce":
+            return {"ok": False, "error": "not_found"}
+        token, err = h.viewonce_token(login, conv["id"], msg_id, row["author_login"])
+        if err:
+            return {"ok": False, "error": err}
+        return {"ok": True, "url": "/v/" + token}
+
+    def viewonce_opened(conv_id: str, msg_id: str, logins: list[str]) -> None:
+        conv = db.dm_get_conversation(conv_id)
+        if conv is not None:
+            emit_conv(conv, "dm_viewonce_opened", {"conv": conv_id, "id": msg_id, "opened": [h.uid(lg) for lg in logins]})
 
     @socketio.on("dm_vote")
     def on_dm_vote(data):
@@ -557,5 +578,5 @@ def install(socketio, cfg, db, allow, h):
         "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
         "sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
         "post_attachment": staticmethod(post_attachment), "can_read": staticmethod(can_read),
-        "can_write": staticmethod(can_write),
+        "can_write": staticmethod(can_write), "viewonce_opened": staticmethod(viewonce_opened),
     })()

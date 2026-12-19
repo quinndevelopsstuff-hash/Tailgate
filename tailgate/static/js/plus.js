@@ -1,5 +1,5 @@
-// Tailgate "+" menu: Camera, Attach file, Poll, Plan, Short fuse, Dice & coin
-// (View once, Voice message and Doodle come in a later part and stay hidden).
+// Tailgate "+" menu: Camera, Attach file, View once, Voice message, Poll,
+// Plan, Short fuse, Dice & coin, Doodle.
 // Works for whichever chat view's "+" was tapped: the group chat or the open
 // DM. Everything is checked again on the server; for DMs that includes the
 // participant check on every event and upload.
@@ -15,6 +15,7 @@
   const backdrop = $("plus-backdrop");
   const attachInput = $("attach-input");
   const cameraInput = $("camera-input");
+  const viewOnceInput = $("viewonce-input");
   let menuView = null;      // the chat view whose "+" opened the menu
   let lastView = null;      // ... kept for the sheet that menu item opens
   const items = () => [...menu.querySelectorAll("[role=menuitem]")].filter((b) => !b.hidden);
@@ -96,18 +97,25 @@
   let pickFor = null;
   $("plus-camera").addEventListener("click", pick((v) => { pickFor = v; cameraInput.value = ""; cameraInput.click(); }));
   $("plus-file").addEventListener("click", pick((v) => { pickFor = v; attachInput.value = ""; attachInput.click(); }));
-  for (const input of [attachInput, cameraInput]) {
+  $("plus-viewonce").addEventListener("click", pick((v) => { pickFor = v; viewOnceInput.value = ""; viewOnceInput.click(); }));
+  for (const input of [attachInput, cameraInput, viewOnceInput]) {
     input.addEventListener("change", () => {
       const v = pickFor || T.activeView();
       pickFor = null;
       if (!v || !input.files.length) return;
-      // which chat (and which DM) is decided now, not when the upload starts
-      const headers = v.o.backend.attachHeaders();
-      for (const f of [...input.files]) queue.push({ v, file: f, headers, row: T.uploads.uploadRow(v.o.uploads, f.name || "photo", f.size) });
+      const extra = input === viewOnceInput ? { "X-Kind": "viewonce" } : {};
+      for (const f of [...input.files]) {
+        enqueue(v, f, input === viewOnceInput ? "View-once photo" : (f.name || "photo"), f.name || "photo", extra);
+      }
       input.value = "";
       if (v.o.plusBtn) v.o.plusBtn.focus({ preventScroll: true });
-      pump();
     });
+  }
+  // which chat (and which DM) is decided when it's queued, not when the upload starts
+  function enqueue(v, blob, label, filename, extra) {
+    const headers = Object.assign({}, v.o.backend.attachHeaders(), extra || {}, { "X-Filename": encodeURIComponent(filename) });
+    queue.push({ v, file: blob, headers, row: T.uploads.uploadRow(v.o.uploads, label, blob.size) });
+    pump();
   }
   const queue = [];
   let busy = false;
@@ -125,13 +133,252 @@
     const pre = await T.uploads.precheck("file", file.size, false);
     if (row.cancelled) return;
     if (!pre.ok) { row.fail(pre.message); return; }
-    const res = await T.uploads.send("/api/attach", file,
-      Object.assign({ "X-Filename": encodeURIComponent(file.name || "photo") }, headers), row,
-      () => row.progress(1, "Saving…"));
+    const res = await T.uploads.send("/api/attach", file, headers, row, () => row.progress(1, "Saving…"));
     if (res.aborted) return;
     if (!res.ok) { row.fail(res.message); return; }
     row.done();   // the message itself arrives over the socket, like any other
   }
+
+  // ---------- Voice message ----------
+  // Tap to start, then Send or Cancel on the recording bar; or hold the item
+  // and let go to send. getUserMedia runs inside that tap/press. Prefers
+  // audio/mp4 (AAC, what iOS records), else whatever the browser has.
+  const VOICE_MAX_MS = 120 * 1000;
+  const VOICE_TYPES = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/webm;codecs=opus", "audio/webm"];
+  const voiceItem = $("plus-voice");
+  let rec = null;   // { v, recorder, stream, chunks, start, timer, bar, time, cancelled }
+
+  function voiceSupported() {
+    return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  }
+  function startVoice(v) {
+    if (rec) return;
+    if (!voiceSupported()) { T.showStatus("Voice messages need a newer browser.", 3000); return; }
+    if (!T.rulesOk()) { T.showRules(); return; }
+    rec = { v, chunks: [], cancelled: false, sent: false };
+    const mine = rec;
+    showVoiceBar(v);
+    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+      if (rec !== mine) { stream.getTracks().forEach((t) => t.stop()); return; }   // cancelled meanwhile
+      const type = VOICE_TYPES.find((t) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
+      let recorder;
+      try { recorder = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream); }
+      catch (_) { recorder = new MediaRecorder(stream); }
+      mine.stream = stream;
+      mine.recorder = recorder;
+      recorder.addEventListener("dataavailable", (ev) => { if (ev.data && ev.data.size) mine.chunks.push(ev.data); });
+      recorder.addEventListener("stop", () => finishVoice(mine));
+      recorder.start(1000);
+      mine.start = Date.now();
+      mine.timer = setInterval(() => tickVoice(mine), 250);
+      tickVoice(mine);
+      if (mine.stopWhenReady) stopVoice(true);
+    }).catch(() => {
+      endVoice();
+      T.showStatus("Tailgate can't use the microphone. Allow it in Settings, then try again.", 4000);
+    });
+  }
+  function tickVoice(r) {
+    if (!r.start || !r.time) return;
+    const ms = Date.now() - r.start;
+    const s = Math.floor(ms / 1000);
+    r.time.textContent = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") + " / 2:00";
+    if (ms >= VOICE_MAX_MS) stopVoice(true);   // 2 minutes: send what we have
+  }
+  function stopVoice(send) {
+    const r = rec;
+    if (!r) return;
+    r.cancelled = !send;
+    if (!r.recorder) {
+      if (send) r.stopWhenReady = true; else endVoice();   // still waiting for permission
+      return;
+    }
+    if (r.recorder.state !== "inactive") r.recorder.stop(); else finishVoice(r);
+  }
+  function finishVoice(r) {
+    if (r.sent) return;
+    r.sent = true;
+    const v = r.v;
+    const type = (r.recorder && r.recorder.mimeType) || (r.chunks[0] && r.chunks[0].type) || "audio/mp4";
+    const blob = new Blob(r.chunks, { type });
+    const tooShort = !r.start || Date.now() - r.start < 700;
+    endVoice();
+    if (r.cancelled) return;
+    if (tooShort || !blob.size) { T.showStatus("Hold on a bit longer to record.", 2500); return; }
+    enqueue(v, blob, "Voice message", "voice" + (/webm/.test(type) ? ".webm" : ".m4a"), { "X-Kind": "voice" });
+  }
+  function endVoice() {
+    const r = rec;
+    rec = null;
+    if (!r) return;
+    clearInterval(r.timer);
+    if (r.stream) r.stream.getTracks().forEach((t) => t.stop());   // the mic indicator goes off
+    if (r.bar) r.v.keepBottom(() => r.bar.remove());
+    if (r.v.o.plusBtn) r.v.o.plusBtn.focus({ preventScroll: true });
+  }
+  function showVoiceBar(v) {
+    const bar = el("div", "voice-rec");
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Recording a voice message");
+    const dot = el("span", "rec-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const time = el("span", "rec-time", "0:00 / 2:00");
+    time.setAttribute("role", "timer");
+    const cancel = el("button", "btn ghost", "Cancel");
+    cancel.type = "button";
+    const send = el("button", "btn primary", "Send");
+    send.type = "button";
+    cancel.addEventListener("click", () => stopVoice(false));
+    send.addEventListener("click", () => stopVoice(true));
+    bar.append(dot, el("span", "rec-label", "Recording"), time, cancel, send);
+    v.keepBottom(() => v.o.composer.parentElement.insertBefore(bar, v.o.composer));
+    rec.bar = bar;
+    rec.time = time;
+    send.focus({ preventScroll: true });
+  }
+  // Recording starts on the press itself, so getUserMedia runs inside the tap.
+  // A tap leaves it recording (Send/Cancel on the bar); holding for 400 ms or
+  // more and letting go sends it.
+  let pressAt = 0;
+  voiceItem.addEventListener("pointerdown", (ev) => {
+    if (ev.button > 0) return;
+    const v = menuView;
+    pressAt = Date.now();
+    closeMenu(false);
+    startVoice(v);
+  });
+  document.addEventListener("pointerup", () => {
+    if (!pressAt) return;
+    const held = Date.now() - pressAt;
+    pressAt = 0;
+    if (held >= 400 && rec) stopVoice(true);
+  }, true);
+  document.addEventListener("pointercancel", () => { pressAt = 0; }, true);
+  voiceItem.addEventListener("click", () => {
+    // keyboard / VoiceOver activation (a pointer press already started it)
+    if (rec || !menuView) return;
+    const v = menuView;
+    closeMenu(false);
+    startVoice(v);
+  });
+  document.addEventListener("tailgate:tab", () => { if (rec) stopVoice(false); });
+
+  // ---------- Doodle ----------
+  const doodle = {
+    box: $("doodle"), canvas: $("doodle-canvas"), title: $("doodle-title"), send: $("doodle-send"),
+    size: $("doodle-size"), undo: $("doodle-undo"), clear: $("doodle-clear"),
+  };
+  const DOODLE_MAX = 2048;
+  const DOODLE_BG = "#1C1C1E";
+  const BRUSH = [4, 12];   // CSS px: thin, thick
+  let dv = null, strokes = [], cur = null, color = "#F4F4F6", thick = false, scale = 1;
+  const ctx = doodle.canvas.getContext("2d");
+
+  function openDoodle(v) {
+    if (!T.rulesOk()) { T.showRules(); return; }
+    dv = v;
+    strokes = [];
+    doodle.box.hidden = false;
+    document.body.classList.add("doodling");
+    sizeCanvas();
+    doodle.title.focus({ preventScroll: true });
+  }
+  function closeDoodle() {
+    if (doodle.box.hidden) return false;
+    doodle.box.hidden = true;
+    document.body.classList.remove("doodling");
+    strokes = []; cur = null;
+    if (dv && dv.o.plusBtn) dv.o.plusBtn.focus({ preventScroll: true });
+    return true;
+  }
+  function sizeCanvas() {
+    const r = doodle.canvas.getBoundingClientRect();
+    // device pixels, but never more than 2048 on a side
+    scale = Math.min(window.devicePixelRatio || 1, DOODLE_MAX / Math.max(1, r.width), DOODLE_MAX / Math.max(1, r.height));
+    doodle.canvas.width = Math.max(1, Math.round(r.width * scale));
+    doodle.canvas.height = Math.max(1, Math.round(r.height * scale));
+    redraw();
+  }
+  function redraw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = DOODLE_BG;
+    ctx.fillRect(0, 0, doodle.canvas.width, doodle.canvas.height);
+    for (const st of strokes) drawStroke(st);
+    doodle.undo.disabled = strokes.length === 0;
+    doodle.clear.disabled = strokes.length === 0;
+    doodle.send.disabled = strokes.length === 0;
+  }
+  function drawStroke(st) {
+    ctx.strokeStyle = st.color;
+    ctx.fillStyle = st.color;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = st.width * scale;
+    const p = st.points;
+    if (p.length === 1) {
+      ctx.beginPath(); ctx.arc(p[0][0] * scale, p[0][1] * scale, (st.width * scale) / 2, 0, Math.PI * 2); ctx.fill();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(p[0][0] * scale, p[0][1] * scale);
+    for (let i = 1; i < p.length; i++) ctx.lineTo(p[i][0] * scale, p[i][1] * scale);
+    ctx.stroke();
+  }
+  function point(ev) {
+    const r = doodle.canvas.getBoundingClientRect();
+    return [ev.clientX - r.left, ev.clientY - r.top];
+  }
+  doodle.canvas.addEventListener("pointerdown", (ev) => {
+    if (cur) return;
+    ev.preventDefault();
+    doodle.canvas.setPointerCapture(ev.pointerId);
+    // Apple Pencil: a little pressure goes a long way
+    const w = BRUSH[thick ? 1 : 0] * (ev.pointerType === "pen" && ev.pressure ? 0.6 + ev.pressure * 0.8 : 1);
+    cur = { id: ev.pointerId, color, width: w, points: [point(ev)] };
+    strokes.push(cur);
+    redraw();
+  });
+  doodle.canvas.addEventListener("pointermove", (ev) => {
+    if (!cur || ev.pointerId !== cur.id) return;
+    const evs = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [ev];
+    for (const e of (evs.length ? evs : [ev])) cur.points.push(point(e));
+    redraw();
+  });
+  const endStroke = (ev) => { if (cur && ev.pointerId === cur.id) cur = null; };
+  doodle.canvas.addEventListener("pointerup", endStroke);
+  doodle.canvas.addEventListener("pointercancel", endStroke);
+  for (const b of doodle.box.querySelectorAll(".swatch")) {
+    b.style.setProperty("--swatch", b.dataset.color);
+    b.addEventListener("click", () => {
+      color = b.dataset.color;
+      for (const o of doodle.box.querySelectorAll(".swatch")) o.setAttribute("aria-checked", o === b ? "true" : "false");
+    });
+  }
+  doodle.size.addEventListener("click", () => {
+    thick = !thick;
+    doodle.size.setAttribute("aria-pressed", thick ? "true" : "false");
+    doodle.size.setAttribute("aria-label", thick ? "Brush size: thick. Tap for thin" : "Brush size: thin. Tap for thick");
+    doodle.size.classList.toggle("thick", thick);
+  });
+  doodle.undo.addEventListener("click", () => { strokes.pop(); redraw(); });
+  doodle.clear.addEventListener("click", () => { strokes = []; redraw(); });
+  $("doodle-cancel").addEventListener("click", closeDoodle);
+  doodle.send.addEventListener("click", () => {
+    if (!strokes.length || !dv) return;
+    const v = dv;
+    doodle.send.disabled = true;
+    doodle.canvas.toBlob((blob) => {
+      doodle.send.disabled = false;
+      if (!blob) { T.showStatus("Couldn't save the doodle.", 3000); return; }
+      closeDoodle();
+      enqueue(v, blob, "Doodle", "doodle.png", { "X-Kind": "doodle" });
+    }, "image/png");
+  });
+  window.addEventListener("resize", () => { if (!doodle.box.hidden && !cur) sizeCanvas(); });
+  $("plus-doodle").addEventListener("click", pick((v) => openDoodle(v)));
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !doodle.box.hidden) { ev.stopImmediatePropagation(); closeDoodle(); }
+  }, true);
 
   // ---------- Poll ----------
   const poll = {

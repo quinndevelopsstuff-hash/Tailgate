@@ -65,6 +65,8 @@
     reply_gone: "The message you replied to has burned out.",
     not_found: "That message is gone.",
     closed: "That poll is closed.",
+    already_opened: "You've already opened this photo.",
+    own_viewonce: "View-once photos can't be reopened, even by the sender.",
     forbidden: "Only the person who made it can do that.",
     bad_request: "That didn't look right. Check it and try again.",
     rules: "Please agree to the house rules first.",
@@ -248,7 +250,7 @@
       const kind = m.kind || "text";
       e.li.dataset.kind = kind;
       e.bubble.classList.toggle("rich-bubble", kind !== "text");
-      e.bubble.classList.toggle("media-bubble", kind === "photo" || kind === "video");
+      e.bubble.classList.toggle("media-bubble", kind === "photo" || kind === "video" || kind === "doodle");
       // short fuse: fuse icon + live countdown
       e.fuse.hidden = !d.fuse;
       if (d.fuse) {
@@ -452,6 +454,24 @@
       if (!e) return;
       e.data.votes = votes;
       v.rerender(e);
+    };
+    v.setOpened = (id, opened) => {
+      const e = v.msgs.get(key(id));
+      if (!e) return;
+      e.data.opened = opened;
+      v.rerender(e);
+    };
+    v.openViewOnce = (entry) => {
+      if (!state.rulesOk) return showRules(true);
+      o.backend.viewOnce(entry.data.id, (err, res) => {
+        if (err) return showStatus("Couldn't open it. Check your connection.", 3000);
+        if (!res.ok) {
+          showStatus(ERRORS[res.error] || "That photo isn't available any more.", 3000);
+          if (res.error === "already_opened" && state.me) v.setOpened(entry.data.id, (entry.data.opened || []).concat([state.me.uid]));
+          return;
+        }
+        openViewOnce(res.url, entry);
+      });
     };
     v.setData = (id, data) => {
       const e = v.msgs.get(key(id));
@@ -737,12 +757,96 @@
     return uids.map((u) => (state.me && u === state.me.uid ? "You" : nameOf(u))).join(", ");
   }
 
+  function playIcon(playing) {
+    return svgPath(playing ? "M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" : "M8 5.5v13l11-6.5z", 18, true);
+  }
+  function mmss(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+  let nowPlaying = null;
+
   const RICH = {
-    photo(e) {
+    // A view-once photo: no thumbnail, no preview. Recipients get one look,
+    // through a single-use token; the sender sees who opened it.
+    viewonce(e, v) {
+      const m = e.data;
+      const opened = m.opened || [];
+      const mine = !!state.me && m.author === state.me.uid;
+      const seen = !!state.me && opened.includes(state.me.uid);
+      const icon = svgPath("M12 21a9 9 0 100-18 9 9 0 000 18zM10 9l2-1.5V16", 20);
+      if (mine || seen) {
+        const box = el("div", "viewonce-card done");
+        const txt = el("span", "viewonce-text");
+        txt.append(el("span", "viewonce-title", mine ? "Photo \u00B7 view once" : "Photo \u00B7 opened"));
+        if (mine) txt.append(el("span", "viewonce-sub", opened.length ? "Opened by " + whoText(opened) : "Not opened yet"));
+        box.append(icon, txt);
+        return [box];
+      }
+      const b = el("button", "viewonce-card");
+      b.type = "button";
+      b.append(icon, el("span", "viewonce-title", "Photo \u00B7 tap to view"));
+      b.setAttribute("aria-label", "View-once photo from " + m.name + ". Tap to view. You can only open it once.");
+      b.addEventListener("click", () => v.openViewOnce(e));
+      return [b];
+    },
+    voice(e) {
+      const d = e.data.data;
+      const box = el("div", "voice");
+      const btn = el("button", "voice-play");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "Play voice message, " + mmss(d.duration_ms));
+      btn.appendChild(playIcon(false));
+      const bar = el("div", "voice-bar");
+      const fill = el("div", "voice-fill");
+      bar.appendChild(fill);
+      bar.setAttribute("aria-hidden", "true");
+      const time = el("span", "voice-time", mmss(d.duration_ms));
+      const audio = document.createElement("audio");
+      audio.preload = "none";
+      audio.src = "/a/" + encodeURIComponent(d.att);
+      const total = d.duration_ms || 1;
+      const sync = () => {
+        const t = audio.currentTime * 1000;
+        fill.style.setProperty("width", Math.min(100, (t / total) * 100).toFixed(1) + "%");
+        time.textContent = audio.paused && !t ? mmss(total) : mmss(t) + " / " + mmss(total);
+      };
+      const setPlaying = (on) => {
+        btn.replaceChildren(playIcon(on));
+        btn.setAttribute("aria-label", (on ? "Pause" : "Play") + " voice message, " + mmss(total));
+      };
+      audio.addEventListener("timeupdate", sync);
+      audio.addEventListener("play", () => setPlaying(true));
+      audio.addEventListener("pause", () => setPlaying(false));
+      audio.addEventListener("ended", () => { audio.currentTime = 0; setPlaying(false); sync(); });
+      btn.addEventListener("click", () => {
+        if (audio.paused) {
+          if (nowPlaying && nowPlaying !== audio) nowPlaying.pause();
+          nowPlaying = audio;
+          audio.play().catch(() => showStatus("Couldn't play that.", 2500));
+        } else {
+          audio.pause();
+        }
+      });
+      // tap the bar to jump
+      bar.addEventListener("click", (ev) => {
+        const r = bar.getBoundingClientRect();
+        const f = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+        audio.currentTime = (f * total) / 1000;
+        sync();
+      });
+      box.append(btn, bar, time, audio);
+      return [box];
+    },
+    doodle(e) {
+      return RICH.photo(e, null, "Doodle");
+    },
+    photo(e, _v, label) {
       const d = e.data.data;
       const b = el("button", "photo-btn");
       b.type = "button";
-      b.setAttribute("aria-label", "Photo from " + e.data.name + ". Open full screen.");
+      const what = label || "Photo";
+      b.setAttribute("aria-label", what + " from " + e.data.name + ". Open full screen.");
       const img = document.createElement("img");
       img.alt = "";
       img.decoding = "async";
@@ -751,7 +855,7 @@
       if (d.w && d.h) { img.width = d.w; img.height = d.h; b.style.setProperty("--ar", d.w + " / " + d.h); }
       img.src = "/a/" + encodeURIComponent(d.att);
       b.appendChild(img);
-      b.addEventListener("click", () => openLightbox(img.src, "Photo from " + e.data.name));
+      b.addEventListener("click", () => openLightbox(img.src, what + " from " + e.data.name));
       return [b];
     },
     video(e) {
@@ -912,6 +1016,33 @@
   }
   $("lightbox-close").addEventListener("click", closeLightbox);
   lightbox.addEventListener("click", (ev) => { if (ev.target === lightbox) closeLightbox(); });
+
+  // ---------- view-once viewer ----------
+  // Full screen, one look: closing it ends the view (the image is dropped and
+  // can't be fetched again). Screenshots can't be blocked, and it says so.
+  const vo = $("viewonce-viewer");
+  const voImg = $("viewonce-img");
+  let voReturn = null;
+  function openViewOnce(url, entry) {
+    voReturn = document.activeElement;
+    closeMenu();
+    voImg.alt = "View-once photo from " + entry.data.name;
+    voImg.src = url;
+    vo.hidden = false;
+    $("viewonce-close").focus({ preventScroll: true });
+  }
+  function closeViewOnce() {
+    if (vo.hidden) return false;
+    vo.hidden = true;
+    voImg.removeAttribute("src");
+    voImg.alt = "";
+    if (voReturn && voReturn.focus && document.contains(voReturn)) voReturn.focus({ preventScroll: true });
+    return true;
+  }
+  $("viewonce-close").addEventListener("click", closeViewOnce);
+  voImg.addEventListener("error", () => { if (!vo.hidden) { closeViewOnce(); showStatus("That photo isn't available any more.", 3000); } });
+  // leaving the app ends the view too
+  document.addEventListener("visibilitychange", () => { if (document.hidden) closeViewOnce(); });
 
   // ---------- sheets: focus the heading, never a text field ----------
   // Opening a sheet must not pop the iPhone keyboard. showModal() would focus
@@ -1159,6 +1290,7 @@
       post: (payload, cb) => socket.timeout(8000).emit("post", payload, cb),
       vote: (id, choice, cb) => socket.timeout(6000).emit("vote", { id, choice }, cb),
       closePoll: (id, cb) => socket.timeout(6000).emit("poll_close", { id }, cb),
+      viewOnce: (id, cb) => socket.timeout(6000).emit("viewonce_open", { id }, cb),
       attachHeaders: () => ({}),   // group chat: no X-Conv
     },
     plusBtn: $("attach-btn"), uploads: $("chat-uploads"),
@@ -1203,6 +1335,7 @@
   });
   socket.on("votes", (p) => group.setVotes(p.id, p.votes));
   socket.on("message_data", (p) => group.setData(p.id, p.data));
+  socket.on("viewonce_opened", (p) => group.setOpened(p.id, p.opened));
   socket.on("messages_removed", (p) => group.remove(p.ids, true));
   socket.on("reactions", (p) => group.setReactions(p.id, p.reactions));
   socket.on("typing", (t) => group.setTyper(t.uid, t.name));
@@ -1248,7 +1381,7 @@
     if (ev.key !== "Escape") return;
     const v = activeView();
     if (state.menuFor) closeMenu();
-    else if (closeLightbox()) { /* closed the photo */ }
+    else if (closeLightbox() || closeViewOnce()) { /* closed the photo */ }
     else if (!els.welcome.hidden && els.rulesAgree.hidden) hideRules();
     else if (v && v.replyTo != null) v.cancelReply();
     else document.dispatchEvent(new CustomEvent("tailgate:escape"));

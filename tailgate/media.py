@@ -223,3 +223,116 @@ def strip_video(src: Path, dst: Path, info: VideoInfo, timeout: int = 180) -> st
     if r.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
         raise UploadError(415, "bad_video", "That video couldn't be processed.")
     return mime
+
+
+# ---- voice messages --------------------------------------------------------
+
+VOICE_MAX_BYTES = 10 * 1024 * 1024    # 2 minutes of phone audio is ~1-4 MB; anything bigger isn't a voice note
+VOICE_AUDIO = {"aac", "opus", "mp3", "vorbis"}
+
+
+@dataclass
+class AudioInfo:
+    duration: float | None     # Chrome's WebM recordings carry none until remuxed
+    container: str             # "mp4" or "webm"
+    acodec: str
+
+
+def probe_audio(path: Path) -> AudioInfo:
+    """ffprobe an audio-only recording (MediaRecorder: MP4/AAC on iOS, WebM/Opus elsewhere)."""
+    if not FFPROBE:
+        raise UploadError(503, "no_ffprobe", "Voice messages are unavailable: ffprobe isn't installed on the server.")
+    try:
+        r = _run([FFPROBE, "-v", "error", *FF_SAFE, "-print_format", "json",
+                  "-show_format", "-show_streams", f"file:{path}"], timeout=30)
+        data = json.loads(r.stdout or b"{}")
+    except (subprocess.TimeoutExpired, ValueError):
+        data = {}
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not fmt or audio is None:
+        raise UploadError(415, "bad_audio", "That recording couldn't be read.")
+    names = set((fmt.get("format_name") or "").split(","))
+    container = "mp4" if "mov" in names or "mp4" in names else "webm" if names & {"matroska", "webm"} else ""
+    acodec = audio.get("codec_name", "")
+    if not container or acodec not in VOICE_AUDIO:
+        raise UploadError(415, "bad_audio", "That recording format isn't supported.")
+    durations = []
+    for v in (fmt.get("duration"), audio.get("duration")):
+        try:
+            d = float(v)
+            if d > 0:
+                durations.append(d)
+        except (TypeError, ValueError):
+            pass
+    return AudioInfo(duration=max(durations) if durations else None, container=container, acodec=acodec)
+
+
+def check_voice_duration(info: AudioInfo, max_seconds: float) -> None:
+    if info.duration is None:
+        raise UploadError(415, "bad_audio", "Couldn't tell how long that recording is.")
+    if info.duration > max_seconds + DURATION_TOLERANCE_S:
+        raise UploadError(422, "voice_too_long",
+                          f"Voice messages can be at most {max_seconds / 60:g} minutes. This one is {info.duration:.0f} seconds.")
+
+
+def strip_audio(src: Path, dst: Path, info: AudioInfo) -> str:
+    """Stream-copy the first audio stream into a fresh container with all
+    metadata dropped (no re-encode). Returns the output MIME type."""
+    if not FFMPEG:
+        raise UploadError(503, "no_ffprobe", "Voice messages are unavailable: ffmpeg isn't installed on the server.")
+    mp4 = info.container == "mp4" and info.acodec in ("aac", "mp3")
+    cmd = [FFMPEG, "-nostdin", "-v", "error", *FF_SAFE, "-i", f"file:{src}",
+           "-map", "0:a:0", "-vn", "-c", "copy",
+           "-map_metadata", "-1", "-map_metadata:s:a", "-1", "-map_chapters", "-1", "-dn", "-sn",
+           "-fflags", "+bitexact"]
+    if mp4:
+        cmd += ["-movflags", "+faststart", "-f", "mp4"]
+        mime = "audio/mp4"
+    else:
+        cmd += ["-f", "webm"]
+        mime = "audio/webm"
+    cmd.append(f"file:{dst}")
+    try:
+        r = _run(cmd, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise UploadError(422, "bad_audio", "That recording took too long to process.") from None
+    if r.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
+        raise UploadError(415, "bad_audio", "That recording couldn't be processed.")
+    return mime
+
+
+# ---- doodles ------------------------------------------------------------------
+
+DOODLE_MAX_BYTES = 4 * 1024 * 1024
+DOODLE_MAX_EDGE = 2048
+
+
+def process_doodle(src: Path, dst: Path) -> tuple[int, int]:
+    """Re-encode a client-made PNG doodle with Pillow (decompression-bomb
+    guard on, at most 2048x2048). Returns (width, height)."""
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(src) as im:
+                if im.format != "PNG":
+                    raise UploadError(415, "not_media", "A doodle has to be a PNG.")
+                if im.width > DOODLE_MAX_EDGE or im.height > DOODLE_MAX_EDGE:
+                    raise UploadError(413, "image_too_large", "That doodle is too large.")
+                im.load()
+                out = im.convert("RGBA")
+                bg = Image.new("RGB", out.size, (0x1C, 0x1C, 0x1E))
+                bg.paste(out, mask=out.getchannel("A"))
+                bg.info = {}
+                bg.save(dst, "PNG", optimize=True)
+                return bg.size
+    except UploadError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise UploadError(413, "image_too_large", "That doodle is too large to process.") from None
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        raise UploadError(415, "bad_image", "That doodle couldn't be read.") from None
+
