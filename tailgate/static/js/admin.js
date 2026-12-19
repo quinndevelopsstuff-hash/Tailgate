@@ -61,6 +61,7 @@
       const body = el("div", "grow");
       body.append(
         el("div", "sub", (r.source === "group" ? "Group message" : "DM") + " from " + r.sender_name + " (" + r.sender + ") · sent " + fmtTime(r.message_created_at)),
+        ...(r.reporter_provided ? [el("div", "sub provided", "Provided by the reporter: this DM is end-to-end encrypted, so the server can't confirm this text")] : []),
         el("div", "text", r.body),
         el("div", "sub", "Reported by " + r.reporter_name + " · " + fmtTime(r.created_at) + (r.message_alive ? "" : " · message already gone")),
       );

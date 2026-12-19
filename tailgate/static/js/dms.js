@@ -2,10 +2,18 @@
 // view that shares the group view's bubbles, composer and long-press menu),
 // new-message picker, block/unblock, report, and the unread badge.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
+//
+// Phase E1: DM text is end-to-end encrypted. Messages arrive as envelopes
+// (kind "enc"); they're decrypted here (OrbitE2EE.decryptDM, keys from
+// devices.js) before the chat view sees them, and sent as envelopes. Polls,
+// plans, dice, files, photos, voice and view-once stay plaintext until a
+// later phase and carry a "not encrypted yet" tag.
 (() => {
   "use strict";
   const T = window.Tailgate;
-  if (!T) return;
+  const E = window.OrbitE2EE;
+  const D = T && T.e2ee;
+  if (!T || !E || !D) return;
   const { socket, el, state } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -17,6 +25,9 @@
     newDialog: $("dm-new"), contacts: $("dm-contacts"), contactsEmpty: $("dm-contacts-empty"), newClose: $("dm-new-close"),
     options: $("dm-options"), optionsTitle: $("dm-options-title"), optionsClose: $("dm-options-close"), blockBtn: $("dm-block-btn"),
     settings: $("settings"), blockedSection: $("blocked-section"), blockedList: $("blocked-list"),
+    label: $("dm-e2ee-label"), keychange: $("dm-keychange"), headLock: $("dm-head-lock"),
+    verifyBtn: $("dm-verify-btn"), verify: $("dm-verify"), verifyLead: $("dm-verify-lead"), verifyCode: $("dm-verify-code"),
+    verifyState: $("dm-verify-state"), verifyMark: $("dm-verify-mark"), verifyClose: $("dm-verify-close"),
   };
 
   const convs = new Map();   // conversation id -> { data, li, label, preview, dot, sub }
@@ -35,7 +46,7 @@
     hideAuthors: true,   // only two people; your bubbles are blue
     visible: () => !!current && !ui.pane.hidden && !ui.convo.hidden && ui.welcome.hidden,
     backend: {
-      send: (payload, cb) => socket.timeout(8000).emit("dm_send", Object.assign({ conv: current.id }, payload), cb),
+      send: (payload, cb) => { sendEncrypted(current.id, payload).then((res) => cb(null, res), () => cb(null, { ok: false, error: "encrypt_failed" })); },
       react: (id, emoji, cb) => socket.timeout(6000).emit("dm_react", { conv: current.id, id, emoji }, cb),
       seen: (id) => { socket.emit("dm_seen", { conv: current.id, id }); setUnread(current.id, false); },
       typing: () => socket.emit("dm_typing", { conv: current.id }),
@@ -50,7 +61,232 @@
     plusBtn: $("dm-attach-btn"), uploads: $("dm-uploads"),
     onSendError: (err) => {
       if (err === "user_removed" || err === "cant_message" || err === "blocked") loadConversation(current.id);
+      if (err === "no_keys" || err === "no_device" || err === "devices_changed") { D.invalidate(current.id); refreshE2EE(); }
     },
+    decorate: (e) => decorate(e),
+  });
+
+  // =====================================================================
+  // End-to-end encryption
+  // =====================================================================
+  const NS = "http://www.w3.org/2000/svg";
+  function lockIcon(size) {
+    // drawn here, nothing loaded from outside
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", String(size)); svg.setAttribute("height", String(size));
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "lock-ico");
+    const body = document.createElementNS(NS, "rect");
+    for (const [k, val] of [["x", "5"], ["y", "10.5"], ["width", "14"], ["height", "10"], ["rx", "2.6"], ["fill", "currentColor"]]) body.setAttribute(k, val);
+    const shackle = document.createElementNS(NS, "path");
+    for (const [k, val] of [["d", "M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5"], ["fill", "none"], ["stroke", "currentColor"], ["stroke-width", "2.2"], ["stroke-linecap", "round"]]) shackle.setAttribute(k, val);
+    svg.append(body, shackle);
+    return svg;
+  }
+
+  const UNDECRYPTABLE = "Couldn't decrypt this message";
+  const results = new Map();   // "conv:id" -> display message (decrypt once per message)
+  const seenIds = new Map();   // conv -> Map client_id -> message id (replay check)
+  const seenFor = (conv) => { if (!seenIds.has(conv)) seenIds.set(conv, new Map()); return seenIds.get(conv); };
+
+  // One queue for everything that decrypts, so messages reach the view in
+  // the order the server sent them even though decryption is async.
+  let chain = Promise.resolve();
+  const enqueue = (fn) => { const p = chain.then(fn); chain = p.catch(() => {}); return p; };
+
+  // The displayable form of a server message. Plaintext kinds pass through
+  // (marked not_encrypted unless they're server system lines); "enc" ones
+  // are verified + decrypted, or become "Couldn't decrypt this message".
+  async function prepare(m, keys) {
+    if (m.kind !== "enc") {
+      if (m.kind !== "system") m.not_encrypted = true;
+      return m;
+    }
+    const k = m.conv + ":" + m.id;
+    if (results.has(k)) return Object.assign({}, results.get(k), { reactions: m.reactions, expires_at: m.expires_at, name: m.name });
+    let out = null;
+    const fail = (reason) => Object.assign({}, m, { kind: "text", body: UNDECRYPTABLE, reply_to: null, reply: null, undecryptable: reason });
+    if (!D.ready()) return fail("no_device");   // not cached: retried once keys are ready
+    for (let attempt = 0; attempt < 2 && !out; attempt++) {
+      const ks = (attempt === 0 && keys) || await D.keysFor(m.conv);
+      if (!ks) return fail("no_keys");
+      const senderKeys = new Map();
+      for (const b of ks.me.concat(ks.other)) if (b.uid === m.author) senderKeys.set(b.device_id, b.ed25519_pub);
+      const r = await E.decryptDM(m.envelope, m.conv, D.device, senderKeys, seenFor(m.conv), m.id);
+      if (r.ok) {
+        const rt = typeof r.plain.reply_to === "string" && r.plain.reply_to.length <= 64 ? r.plain.reply_to : null;
+        out = Object.assign({}, m, { kind: "text", body: r.plain.body, reply_to: rt, reply: null, e2ee: true });
+      } else if (r.reason === "unknown_sender" && attempt === 0) {
+        D.invalidate(m.conv);   // maybe a device added since we fetched keys
+      } else {
+        out = fail(r.reason);
+      }
+    }
+    if (!out) out = fail("unknown_sender");
+    delete out.envelope;
+    results.set(k, out);
+    return Object.assign({}, out);
+  }
+
+  // Reply quotes of encrypted messages are built here from messages this
+  // device has already decrypted (the server doesn't know the reply target).
+  function quoteOf(target) {
+    if (!target || target.undecryptable) return null;
+    const body = target.body.length > 120 ? target.body.slice(0, 120).trimEnd() + "\u2026" : target.body;
+    return { id: target.id, expired: false, author: target.author, name: target.name, body };
+  }
+  function fillReply(d, batch) {
+    if (!d.e2ee || d.reply_to == null) return d;
+    const fromBatch = batch && batch.get(d.reply_to);
+    const fromView = view.msgs.get(String(d.reply_to));
+    d.reply = quoteOf(fromBatch || (fromView && fromView.data)) || { id: d.reply_to, expired: true };
+    return d;
+  }
+
+  // lock on encrypted bubbles, "not encrypted yet" on plaintext ones
+  function decorate(e) {
+    if (e.system) return;
+    const d = e.data;
+    for (const old of e.bubble.querySelectorAll(":scope > .e2ee-mark")) old.remove();
+    e.li.classList.toggle("undecryptable", !!d.undecryptable);
+    if (d.e2ee) {
+      const mark = el("span", "e2ee-mark e2ee-lock");
+      mark.title = "End-to-end encrypted";
+      mark.setAttribute("aria-label", "End-to-end encrypted");
+      mark.appendChild(lockIcon(11));
+      e.bubble.appendChild(mark);
+    } else if (d.not_encrypted) {
+      e.bubble.appendChild(el("span", "e2ee-mark e2ee-plain", "not encrypted yet"));
+    }
+  }
+
+  // ---- the label, the header lock, the banner, key changes ----
+  let keysNow = null;   // keys of the open conversation, when known
+  const store = {
+    get: (k) => { try { return localStorage.getItem(k); } catch (_e) { return null; } },
+    set: (k, val) => { try { localStorage.setItem(k, val); } catch (_e) { /* private mode */ } },
+    del: (k) => { try { localStorage.removeItem(k); } catch (_e) { /* ignore */ } },
+  };
+  const active = (list) => list.filter((b) => !b.removed);
+
+  // "Active" (Addition A) means ALL of: this device has its keys and is in
+  // the directory, the other person has at least one key, and nothing in
+  // this chat is plaintext or failed to decrypt. Anything else: no label.
+  function e2eeActive() {
+    if (!current || !D.ready() || !keysNow || keysNow.conv !== current.id) return false;
+    if (!active(keysNow.me).some((b) => b.device_id === D.device.deviceId)) return false;
+    if (!active(keysNow.other).length) return false;
+    for (const e of view.msgs.values()) {
+      if (e.data.not_encrypted) return false;
+      if (e.data.undecryptable && e.data.undecryptable !== "not_for_this_device") return false;
+    }
+    return true;
+  }
+
+  function renderE2EE() {
+    const on = e2eeActive();
+    ui.label.hidden = !on;
+    ui.headLock.hidden = !on;
+    const changed = !!current && store.get("orbit-keychange:" + current.id) === "1";
+    ui.keychange.textContent = changed ? current.other_name + "'s security code changed" : "";
+    ui.keychange.hidden = !changed;
+    setHeader(current, true);
+  }
+
+  // Compare the other person's active device keys with what this device saw
+  // last time: a difference means a new phone, a reinstall or a removed
+  // device. Show the notice and drop "verified"; chatting goes on.
+  function checkKeyChange(conv, keys) {
+    const fp = D.fingerprint(keys.other);
+    if (!fp) return;
+    const prev = store.get("orbit-peer:" + conv);
+    if (prev && prev !== fp) {
+      store.set("orbit-keychange:" + conv, "1");
+      store.del("orbit-verified:" + conv);
+      if (isOpen(conv)) T.showStatus(current.other_name + "'s security code changed. You can verify it in the conversation options.", 4000);
+    }
+    store.set("orbit-peer:" + conv, fp);
+  }
+
+  async function refreshE2EE() {
+    if (!current) return;
+    const conv = current.id;
+    await D.whenSettled();
+    const ks = D.ready() ? await D.keysFor(conv) : null;
+    if (!isOpen(conv)) return;
+    keysNow = ks ? Object.assign({ conv }, ks) : null;
+    if (ks) checkKeyChange(conv, ks);
+    renderE2EE();
+  }
+
+  // ---- sending ----
+  async function sendEncrypted(conv, payload) {
+    await D.whenSettled();
+    if (!D.ready()) return { ok: false, error: D.status === "too_many" ? "too_many_devices" : "no_device" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ks = await D.keysFor(conv);
+      if (!ks) return { ok: false, error: "encrypt_failed" };
+      const recipients = active(ks.me).concat(active(ks.other));
+      if (!active(ks.other).length) return { ok: false, error: "no_keys" };
+      if (!recipients.some((b) => b.device_id === D.device.deviceId) && attempt === 0) { D.invalidate(conv); continue; }
+      const plain = { kind: "text", body: payload.body, reply_to: payload.reply_to != null ? payload.reply_to : null, fuse: payload.fuse || null };
+      const envelope = await E.encryptDM(conv, D.device, recipients, plain);
+      const res = await new Promise((resolve) => {
+        const data = { conv, envelope };
+        if (payload.fuse) data.fuse = payload.fuse;
+        socket.timeout(8000).emit("dm_send", data, (err, r) => resolve(err ? { ok: false, error: "timeout" } : r));
+      });
+      if (res.ok || attempt === 1 || (res.error !== "devices_changed" && res.error !== "unknown_device")) {
+        if (res.error === "timeout") return { ok: false, error: "network" };
+        return res;
+      }
+      D.invalidate(conv);   // someone's devices changed: refetch and try once more
+    }
+    return { ok: false, error: "devices_changed" };
+  }
+
+  // ---- verify sheet ----
+  async function openVerify() {
+    if (!current) return;
+    const conv = current.id, name = current.other_name;
+    store.del("orbit-keychange:" + conv);
+    renderE2EE();
+    ui.verifyCode.replaceChildren();
+    ui.verifyState.textContent = "";
+    ui.verifyMark.hidden = true;
+    ui.verifyLead.textContent = "Loading…";
+    T.openSheet(ui.verify);
+    await D.whenSettled();
+    const ks = D.ready() ? await D.keysFor(conv) : null;
+    if (!isOpen(conv)) return;
+    if (!ks || !active(ks.other).length || !active(ks.me).length) {
+      ui.verifyLead.textContent = "Encryption isn't set up in this conversation yet, so there's no safety code to compare.";
+      return;
+    }
+    const code = await D.safetyCode(ks);
+    ui.verifyLead.textContent = "Compare these numbers with " + name + ", in person or on a call. If they're the same on both phones, nobody else (the server included) can read your messages.";
+    ui.verifyCode.replaceChildren(...code.map((g) => el("li", "", g)));
+    const joined = code.join(" ");
+    const verified = store.get("orbit-verified:" + conv) === joined;
+    ui.verifyState.textContent = verified ? "You marked this code as verified on this device." : "";
+    ui.verifyMark.hidden = verified;
+    ui.verifyMark.onclick = () => {
+      store.set("orbit-verified:" + conv, joined);
+      ui.verifyState.textContent = "You marked this code as verified on this device.";
+      ui.verifyMark.hidden = true;
+    };
+  }
+  ui.label.addEventListener("click", openVerify);
+  ui.verifyBtn.addEventListener("click", () => { ui.options.close(); openVerify(); });
+  ui.verifyClose.addEventListener("click", () => ui.verify.close());
+
+  document.addEventListener("orbit:e2ee", () => {
+    if (current) loadConversation(current.id);
+    refreshList();
+  });
+  document.addEventListener("orbit:keys", (ev) => {
+    const conv = ev.detail.conv;
+    if (current && (!conv || conv === current.id)) refreshE2EE();
   });
 
   // ---------- list ----------
@@ -104,10 +340,26 @@
     const d = c.data;
     c.nm.textContent = d.other_name;
     c.sub.hidden = !d.removed;
-    c.preview.textContent = (d.last.author === me() && d.last.kind !== "system" ? "You: " : "") + d.last.body.replace(/\s+/g, " ");
+    let body = d.last.body;
+    if (d.last.kind === "enc") {
+      const k = d.id + ":" + d.last.id;
+      body = results.has(k) ? results.get(k).body : "Encrypted message";
+      if (!results.has(k) && d.last.envelope) previewDecrypt(c);
+    }
+    c.preview.textContent = (d.last.author === me() && d.last.kind !== "system" ? "You: " : "") + body.replace(/\s+/g, " ");
     c.dot.hidden = !d.unread;
     c.li.classList.toggle("unread", !!d.unread);
     T.applyEmber(c.li, c.label, d.last.created_at, d.last.expires_at, T.now());
+  }
+
+  function previewDecrypt(c) {
+    const d = c.data, last = d.last;
+    if (!D.ready() || last.pending) return;
+    last.pending = true;
+    enqueue(() => prepare({ id: last.id, conv: d.id, author: last.author, kind: "enc", envelope: last.envelope,
+      created_at: last.created_at, expires_at: last.expires_at })).then(() => {
+      if (convs.get(d.id) === c && c.data.last === last) fillRow(c);
+    });
   }
 
   function renderList(list) {
@@ -137,8 +389,9 @@
   }
 
   // ---------- opening a conversation ----------
-  function setHeader(h) {
-    if (!current || current.id !== h.id) view.setFuse(null);   // a short fuse belongs to one conversation
+  function setHeader(h, fromE2EE) {
+    if (!h) return;
+    if (!current || current.id !== h.id) { view.setFuse(null); keysNow = null; }   // a short fuse belongs to one conversation
     current = h;
     ui.name.textContent = h.other_name;
     ui.avatar.textContent = T.initials(h.other_name);
@@ -147,14 +400,24 @@
     if (h.removed) banner = h.other_name + " was removed from Orbit. You can still read this conversation, but you can't reply.";
     else if (!h.can_send) banner = "You can't message " + h.other_name + " right now.";
     ui.sub.textContent = h.removed ? "user removed" : "";
-    ui.banner.textContent = banner;
-    ui.banner.hidden = !banner;
+    // encryption notes don't hide the composer ("+" items still work)
+    let note = "";
+    if (!banner) {
+      if (D.status === "too_many") note = "This device can't send encrypted messages: you already have " + D.max + " devices. Remove one in the menu, under Encryption devices.";
+      else if (D.status === "error") note = "Encryption keys aren't set up on this device. Reopen Orbit to try again.";
+      else if (keysNow && keysNow.conv === h.id && !active(keysNow.other).length) note = h.other_name + " hasn't set up encrypted messages yet. Text messages can be sent once they open the latest Orbit on their phone.";
+    }
+    ui.banner.textContent = banner || note;
+    ui.banner.hidden = !(banner || note);
     ui.composer.hidden = !!banner;
     view.canSend = !banner;
-    // the phone button: only where you could message them (never across a block)
-    ui.call.hidden = !!banner || !state.calls || !T.startCall;
+    // the phone button: only where you could message them (never across a
+    // block). It stays visible when calls are switched off on the server;
+    // tapping it then says so (calls.js).
+    ui.call.hidden = !!banner || !T.startCall;
     if (banner) view.setFuse(null);
     view.updateSendState();
+    if (!fromE2EE) { ui.label.hidden = !e2eeActive(); ui.headLock.hidden = ui.label.hidden; }
   }
 
   function showConvo(on) {
@@ -186,16 +449,30 @@
         return;
       }
       setHeader(res.conversation);
-      view.seenUpto = res.seen_upto;
-      view.replaceAll(res.messages);
-      view.maybeMarkSeen();
-      requestAnimationFrame(view.maybeMarkSeen);
+      enqueue(async () => {
+        await D.whenSettled();
+        const keys = D.ready() ? await D.keysFor(convId) : null;
+        const shown = [];
+        for (const m of res.messages) shown.push(await prepare(m, keys));
+        if (!current || current.id !== convId) return;
+        const batch = new Map(shown.map((d) => [d.id, d]));
+        for (const d of shown) fillReply(d, batch);
+        view.seenUpto = res.seen_upto;
+        view.replaceAll(shown);
+        view.maybeMarkSeen();
+        requestAnimationFrame(view.maybeMarkSeen);
+        await refreshE2EE();
+      });
     });
   }
 
   function closeConversation() {
     T.closeMenu();
     current = null;
+    keysNow = null;
+    ui.label.hidden = true;
+    ui.headLock.hidden = true;
+    ui.keychange.hidden = true;
     view.cancelReply();
     view.clearTypers();
     view.replaceAll([]);
@@ -309,9 +586,15 @@
   // ---------- report ----------
   function report(entry) {
     if (!current) return;
-    const ok = window.confirm("Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this conversation.");
+    if (entry.data.undecryptable) { T.showStatus("A message that couldn't be decrypted can't be reported.", 3000); return; }
+    const enc = !!entry.data.e2ee;
+    const ok = window.confirm(enc
+      ? "Report this message to the admin? It's end-to-end encrypted, so your phone sends them a decrypted copy of this one message, marked as provided by you, with who sent it and when. Nothing else from this conversation."
+      : "Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this conversation.");
     if (!ok) return;
-    socket.timeout(8000).emit("dm_report", { conv: current.id, id: entry.data.id }, (err, res) => {
+    const data = { conv: current.id, id: entry.data.id };
+    if (enc) data.copy = entry.data.body;
+    socket.timeout(8000).emit("dm_report", data, (err, res) => {
       if (err || !res.ok) T.showStatus(res && T.ERRORS[res.error] ? T.ERRORS[res.error] : "Couldn't report that.", 3000);
       else T.showStatus("Reported to the admin.", 2500);
     });
@@ -332,26 +615,29 @@
     if (current) loadConversation(current.id);   // reconnect: catch up
   });
 
-  socket.on("dm_message", (m) => {
+  socket.on("dm_message", (raw) => enqueue(async () => {
+    const m = fillReply(await prepare(raw));
     const mine = m.author === me();
     if (isOpen(m.conv)) {
       view.clearTyper(m.author);
       view.add(m, { forceScroll: mine, live: true });
+      renderE2EE();
     }
     const c = convs.get(m.conv);
     if (!c) { refreshList(); return; }
-    c.data.last = { id: m.id, author: m.author, body: m.body.slice(0, 120), kind: m.kind, created_at: m.created_at, expires_at: m.expires_at };
+    c.data.last = { id: m.id, author: m.author, body: m.body.slice(0, 120), kind: raw.kind === "enc" ? "text" : m.kind, created_at: m.created_at, expires_at: m.expires_at };
     // a call log line is only "unread" when it's a missed call
     const counts = m.kind !== "system" || (m.data && m.data.call === "missed");
     c.data.unread = c.data.unread || (!mine && counts && !openAndVisible(m.conv));
     fillRow(c);
     ui.list.prepend(c.li);
     renderBadge();
-  });
-  socket.on("dm_removed", (p) => {
-    if (isOpen(p.conv)) view.remove(p.ids, true);
+  }));
+  socket.on("dm_removed", (p) => enqueue(() => {
+    if (isOpen(p.conv)) { view.remove(p.ids, true); renderE2EE(); }
+    for (const id of p.ids) results.delete(p.conv + ":" + id);
     refreshList();
-  });
+  }));
   socket.on("dm_reactions", (p) => { if (isOpen(p.conv)) view.setReactions(p.id, p.reactions); });
   socket.on("dm_votes", (p) => { if (isOpen(p.conv)) view.setVotes(p.id, p.votes); });
   socket.on("dm_message_data", (p) => { if (isOpen(p.conv)) view.setData(p.id, p.data); });

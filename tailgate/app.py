@@ -17,7 +17,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import Database, now_ms
 from .rules import Rules
-from . import calls as callsmod, dms, extras, groups as groupsmod, push as pushmod, uploads_api
+from . import calls as callsmod, dms, e2ee as e2eemod, extras, groups as groupsmod, push as pushmod, uploads_api
 from .keys import UserIds
 
 log = logging.getLogger("tailgate")
@@ -126,7 +126,7 @@ def create_app(cfg: Config):
         app,
         async_mode="threading",
         cors_allowed_origins=cfg.public_origins or None,
-        max_http_buffer_size=64 * 1024,
+        max_http_buffer_size=96 * 1024,   # a 64 KB encrypted DM envelope plus framing
         logger=False,
         engineio_logger=False,
     )
@@ -514,7 +514,8 @@ def create_app(cfg: Config):
         forget_push=push.forget_user,
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
-        also_removed=lambda login: grp.on_user_removed(login),
+        also_removed=lambda login: (grp.on_user_removed(login), e2ee.on_user_removed(login)),
+        check_envelope=lambda env, conv, sender, other: e2ee.check_dm_envelope(env, conv, sender, other),
         group_delete_message=lambda msg_id: grp.delete_reported(msg_id),
         admin_nudge=admin_nudge,
         call_blocked=lambda a, b: calls.on_block(a, b),
@@ -532,6 +533,13 @@ def create_app(cfg: Config):
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
         admin_nudge=admin_nudge,
+    ))
+
+    # ---- end-to-end encryption: the public key directory ----------------------
+
+    e2ee = e2eemod.install(socketio, cfg, db, allow, SimpleNamespace(
+        current_login=current_login, presence=presence, uid=uid, now_ms=now_ms,
+        dm=dm, conversations_of=dm.conversations_of,
     ))
 
     # ---- 1:1 voice calls ---------------------------------------------------
@@ -571,6 +579,7 @@ def create_app(cfg: Config):
                 dm.sweep()   # expired DMs (to their own rooms only) and reports
                 up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
                 push.sweep()  # subscriptions of people no longer on the allowlist
+                e2ee.sweep()  # devices of removed people; removed devices once their messages expired
                 if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
                     db.vacuum()
                     last_vacuum = time.monotonic()

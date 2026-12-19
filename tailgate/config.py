@@ -46,7 +46,7 @@ class Config:
     history_limit: int = 300
     max_nickname_length: int = 32
 
-    rules_version: int = 3
+    rules_version: int = 4
     rules_file: Path = PROJECT_DIR / "rules.md"
 
     data_dir: Path = PROJECT_DIR / "data"
@@ -65,13 +65,16 @@ class Config:
 
     # 1:1 voice calls (Phase 10). Audio is relayed through coturn on fivepi's
     # Tailscale IP; calls are off unless both turn_host and turn_secret are set.
+    # [calls] enabled: the server-side switch. Off by default: while it's
+    # false no call can start and no TURN credentials are issued.
+    calls_on: bool = False
     turn_host: str = ""
     turn_port: int = 3478
     turn_secret: str = ""
 
     @property
     def calls_enabled(self) -> bool:
-        return bool(self.turn_host and self.turn_secret)
+        return bool(self.calls_on and self.turn_host and self.turn_secret)
 
     # Uploads (files tab + stories). upload_dir_explicit means it came from
     # TAILGATE_UPLOAD_DIR or config: then it must already exist (so an
@@ -153,6 +156,10 @@ def load_config() -> Config:
     if not (c.push_subject.startswith("mailto:") and "@" in c.push_subject) and not c.push_subject.startswith("https://"):
         raise SystemExit("[tailgate] [push] subject must be a mailto: address or an https:// URL")
 
+    enabled = calls_sec.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise SystemExit("[tailgate] [calls] enabled must be true or false")
+    c.calls_on = enabled
     c.turn_host = str(calls_sec.get("turn_host", "")).strip()
     c.turn_port = int(calls_sec.get("turn_port", c.turn_port))
     c.turn_secret = str(calls_sec.get("turn_secret", "")).strip()

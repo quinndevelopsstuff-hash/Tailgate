@@ -40,13 +40,17 @@
     declined: "Declined", missed: "No answer", cancelled: "Missed call", ended: "Call ended",
     failed: "Call couldn't connect", blocked: "Call ended", removed: "Call ended",
   };
+  // The server's [calls] enabled switch is off (or coturn isn't configured):
+  // the button stays, the call doesn't.
+  const UNAVAILABLE = "Calls are temporarily unavailable due to a server issue.";
   const START_ERRORS = {
     busy: (n) => n + " is on another call.",
     already_in_call: () => "You're already in a call.",
     cant_message: (n) => "You can't call " + n + " right now.",
     blocked: (n) => "You can't call " + n + " right now.",
     user_removed: (n) => n + " was removed from Orbit.",
-    calls_off: () => "Calls aren't set up on this Orbit yet.",
+    calls_off: () => UNAVAILABLE,
+    calls_disabled: () => UNAVAILABLE,
     rate_limited: () => "Too many calls. Wait a minute and try again.",
     rules: () => "Agree to the house rules first.",
   };
@@ -293,7 +297,7 @@
   // ---------- outgoing ----------
   T.startCall = async function startCall(h) {
     if (call) { T.showStatus("You're already in a call.", 2500); return; }
-    if (!state.calls) { T.showStatus(START_ERRORS.calls_off(), 3000); return; }
+    if (!state.calls) { T.showStatus(UNAVAILABLE, 4000); return; }   // no mic prompt, no call screen
     if (!T.rulesOk()) { T.showRules(); return; }
     const peer = { uid: h.other, name: h.other_name };
     // claim the slot before the await, so a double tap can't start two calls
@@ -308,6 +312,12 @@
     setStatus("Calling\u2026");
     socket.timeout(8000).emit("call_start", { conv: h.id }, (err, res) => {
       if (call !== mine) return;
+      if (!err && res && (res.error === "calls_disabled" || res.error === "calls_off")) {
+        state.calls = false;
+        finish(null);
+        T.showStatus(UNAVAILABLE, 4000);
+        return;
+      }
       if (err || !res || !res.ok) {
         const msg = err ? "Couldn't reach Orbit. Check your connection." :
           (START_ERRORS[res && res.error] || (() => "Couldn't start the call."))(peer.name);

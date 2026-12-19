@@ -221,6 +221,8 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
+        if not cfg.calls_on:
+            return {"ok": False, "error": "calls_disabled"}   # the [calls] enabled switch
         if not cfg.calls_enabled:
             return {"ok": False, "error": "calls_off"}
         conv_id = data.get("conv") if isinstance(data, dict) else None
@@ -247,6 +249,8 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
+        if not cfg.calls_on:
+            return {"ok": False, "error": "calls_disabled"}
         call = find(data, login)
         if call is None or login != call.callee:
             return {"ok": False, "error": "not_found"}
@@ -330,6 +334,8 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
+        if not cfg.calls_on:
+            return {"ok": False, "error": "calls_disabled"}
         call = find(data, login)
         if call is None or call.state != "active" or request.sid != call.sid_of(login):
             return {"ok": False, "error": "not_found"}
@@ -342,6 +348,8 @@ def install(socketio, cfg, db, allow, h):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
+        if not cfg.calls_on:
+            return {"ok": False, "error": "calls_disabled"}
         call = find(data, login)
         tok = data.get("token") if isinstance(data, dict) else None
         if call is None or not isinstance(tok, str) or not TOKEN.fullmatch(tok) \

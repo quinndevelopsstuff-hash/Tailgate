@@ -72,6 +72,15 @@
     user_removed: "This person isn't on Orbit anymore.",
     cant_message: "You can't message this person.",
     blocked: "You've blocked this person. Unblock them in the menu.",
+    no_keys: "They haven't set up encrypted messages yet, so text can't be sent to them.",
+    no_device: "Encryption keys aren't set up on this device yet. Reopen Orbit to try again.",
+    too_many_devices: "This device can't send encrypted messages: you already have 5 devices. Remove one in the menu.",
+    encryption_required: "Messages here have to be end-to-end encrypted. Reopen Orbit to update it.",
+    devices_changed: "Their devices just changed. Try sending again.",
+    unknown_device: "Their devices just changed. Try sending again.",
+    encrypt_failed: "Couldn't encrypt that message. Try again.",
+    network: "Couldn't send. Check your connection.",
+    copy_required: "Couldn't report that message.",
   };
 
   // ---------- status banner ----------
@@ -275,10 +284,13 @@
         updateFuse(e, now());
       }
       const R = RICH[kind];
-      if (!R) { e.text.hidden = false; e.rich.hidden = true; e.rich.replaceChildren(); return; }
-      e.text.hidden = true;
-      e.rich.hidden = false;
-      e.rich.replaceChildren(...R(e, v));
+      if (!R) { e.text.hidden = false; e.rich.hidden = true; e.rich.replaceChildren(); }
+      else {
+        e.text.hidden = true;
+        e.rich.hidden = false;
+        e.rich.replaceChildren(...R(e, v));
+      }
+      if (o.decorate) o.decorate(e);   // DMs: lock / "not encrypted yet"
     }
     v.rerender = (e) => v.keepBottom(() => renderRich(e));
 

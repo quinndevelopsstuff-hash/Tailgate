@@ -39,7 +39,12 @@ max_groups_per_user = 50
 
 [calls]
 # 1:1 voice calls in DMs. Audio is relayed by coturn on fivepi (see the
-# README, "Voice calls"). Leave either value empty to turn calls off.
+# README, "Voice calls").
+# The switch. While false (the default) the server refuses to start calls and
+# issues no TURN credentials; the app says "Calls are temporarily
+# unavailable". Set to true (and restart) once coturn is set up.
+enabled = false
+# Calls also stay off if either value below is empty.
 # fivepi's Tailscale IPv4 address, from: tailscale ip -4
 turn_host = ""
 turn_port = 3478
@@ -51,7 +56,7 @@ turn_secret = ""
 # House rules shown on each person's first visit. Edit the text in rules.md
 # (copy it from rules.example.md); changes show up without a restart.
 # Bump this number to make everyone read and agree again (then restart).
-version = 3
+version = 4
 file = "rules.md"
 
 [uploads]

@@ -21,6 +21,7 @@ from pathlib import Path
 from tailgate.config import Config
 from tailgate.app import create_app
 from tailgate import push as pushmod
+from e2ee_helpers import envelope, register
 
 ORIGIN = "https://tailgate.test"
 SENDER = "sender.person@example.com"
@@ -98,7 +99,9 @@ class PushPrivacyTest(unittest.TestCase):
         conv = sender.emit("dm_open", {"uid": next(u["uid"] for u in sender_users if u["name"] == "recipient.person")}, callback=True)
         self.assertTrue(conv["ok"])
         conv_id = conv["conversation"]["id"]
-        self.assertTrue(sender.emit("dm_send", {"conv": conv_id, "body": TEXT_DM}, callback=True)["ok"])
+        s_dev, r_dev = register(sender), register(recipient)   # DM text is end-to-end encrypted (Phase E1)
+        env = envelope(conv_id, s_dev["device_id"], [s_dev["device_id"], r_dev["device_id"]], ciphertext=TEXT_DM.encode())
+        self.assertTrue(sender.emit("dm_send", {"conv": conv_id, "envelope": env}, callback=True)["ok"])
         gid = self.group_with(sender, recipient)   # the invite itself pushes too
         self.assertTrue(sender.emit("g_send", {"group": gid, "body": TEXT_CHAT}, callback=True)["ok"])
 

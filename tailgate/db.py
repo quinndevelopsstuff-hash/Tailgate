@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -124,6 +124,8 @@ MIGRATIONS_AFTER = [
     ("dm_messages", "kind", "ALTER TABLE dm_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"),
     ("dm_messages", "data", "ALTER TABLE dm_messages ADD COLUMN data TEXT"),
     ("dm_reports", "source", "ALTER TABLE dm_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'dm'"),
+    # E1: the copy of an encrypted DM came from the reporter's device, not the server
+    ("dm_reports", "reporter_provided", "ALTER TABLE dm_reports ADD COLUMN reporter_provided INTEGER NOT NULL DEFAULT 0"),
 ]
 
 SCHEMA_AFTER = """
@@ -247,6 +249,22 @@ CREATE TABLE IF NOT EXISTS dm_reports (
     UNIQUE (reporter, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dm_reports_expires ON dm_reports(expires_at);
+
+-- E2EE key directory (Phase E1): PUBLIC keys only, one row per device.
+-- Keys are raw bytes, base64url. removed_at is set when a device is removed
+-- (it then can't receive new messages, but its signature key still verifies
+-- the messages it already sent until they expire; then the row is deleted).
+CREATE TABLE IF NOT EXISTS devices (
+    device_id   TEXT    PRIMARY KEY,
+    login       TEXT    NOT NULL,
+    x25519_pub  TEXT    NOT NULL,
+    ed25519_pub TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    bundle_sig  TEXT    NOT NULL,
+    last_seen   INTEGER NOT NULL,
+    removed_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_devices_login ON devices(login);
 
 -- Web push: one row per device (endpoint). Endpoint and keys are secrets.
 CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -410,6 +428,12 @@ class Database:
                 if conn.execute("DELETE FROM messages").rowcount:
                     self.dirty = True
                 conn.execute("DELETE FROM viewonce_opens WHERE scope = 'main'")
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 8:
+                # Phase E1: DM text is end-to-end encrypted from now on. Old
+                # plaintext DM texts are deleted (reactions and seen cascade).
+                # Polls, plans, dice, attachments and call log lines stay.
+                if conn.execute("DELETE FROM dm_messages WHERE kind = 'text'").rowcount:
+                    self.dirty = True
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             conn.close()
@@ -931,7 +955,8 @@ class Database:
         with self.tx() as conn:
             return conn.execute(
                 "SELECT c.id, CASE WHEN c.user_a = ? THEN c.user_b ELSE c.user_a END AS other, "
-                "m.id AS last_id, substr(m.body, 1, 121) AS last_body, m.author_login AS last_author, "
+                "m.id AS last_id, CASE WHEN m.kind = 'enc' THEN m.body ELSE substr(m.body, 1, 121) END AS last_body, "
+                "m.author_login AS last_author, "
                 "m.kind AS last_kind, m.created_at AS last_created, m.expires_at AS last_expires, "
                 "EXISTS (SELECT 1 FROM dm_messages x WHERE x.conversation_id = c.id AND x.expires_at > ? "
                 "        AND x.author_login != ? AND x.seq > COALESCE((SELECT r.read_seq FROM dm_reads r "
@@ -1134,8 +1159,82 @@ class Database:
 
     # reports
 
-    def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int, source: str = "dm") -> bool:
-        """source: 'dm' or 'group'. Either way only this one message is copied."""
+    # ---- E2EE key directory (public keys only) ------------------------------
+
+    def dev_get(self, device_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+
+    def dev_register(self, login: str, device_id: str, x25519_pub: str, ed25519_pub: str, created_at: int,
+                     bundle_sig: str, max_devices: int) -> tuple[str | None, bool]:
+        """Returns (error code or None, newly added?). Re-registering the
+        same bundle just updates last_seen."""
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+            if row is not None:
+                if row["login"] != login or row["x25519_pub"] != x25519_pub or row["ed25519_pub"] != ed25519_pub:
+                    return "conflict", False
+                if row["removed_at"] is not None:
+                    return "device_removed", False
+                conn.execute("UPDATE devices SET last_seen = ? WHERE device_id = ?", (t, device_id))
+                return None, False
+            active = conn.execute("SELECT COUNT(*) FROM devices WHERE login = ? AND removed_at IS NULL",
+                                  (login,)).fetchone()[0]
+            if active >= max_devices:
+                return "too_many_devices", False
+            conn.execute(
+                "INSERT INTO devices (device_id, login, x25519_pub, ed25519_pub, created_at, bundle_sig, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)", (device_id, login, x25519_pub, ed25519_pub, created_at, bundle_sig, t))
+            return None, True
+
+    def dev_list(self, login: str) -> list[sqlite3.Row]:
+        """A login's ACTIVE devices, oldest first."""
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM devices WHERE login = ? AND removed_at IS NULL ORDER BY created_at, device_id",
+                                (login,)).fetchall()
+
+    def dev_for(self, logins) -> list[sqlite3.Row]:
+        """Every device (active and removed-but-not-yet-expired) of these logins."""
+        logins = list(logins)
+        if not logins:
+            return []
+        q = ",".join("?" * len(logins))
+        with self.tx() as conn:
+            return conn.execute(f"SELECT * FROM devices WHERE login IN ({q}) ORDER BY login, created_at, device_id",
+                                logins).fetchall()
+
+    def dev_remove(self, login: str, device_id: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute("UPDATE devices SET removed_at = ? WHERE device_id = ? AND login = ? AND removed_at IS NULL",
+                                (now_ms(), device_id, login)).rowcount > 0
+
+    def dev_delete_login(self, login: str) -> int:
+        """Allowlist removal: every device row of that person, gone."""
+        with self.tx() as conn:
+            n = conn.execute("DELETE FROM devices WHERE login = ?", (login,)).rowcount
+        if n:
+            self.dirty = True
+        return n
+
+    def dev_logins(self) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT DISTINCT login FROM devices")}
+
+    def dev_purge_removed(self, older_than_ms: int) -> int:
+        """Removed devices are kept only while messages they signed can exist."""
+        with self.tx() as conn:
+            n = conn.execute("DELETE FROM devices WHERE removed_at IS NOT NULL AND removed_at < ?",
+                             (older_than_ms,)).rowcount
+        if n:
+            self.dirty = True
+        return n
+
+    def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int, source: str = "dm",
+                      provided_body: str | None = None) -> bool:
+        """source: 'dm' or 'group'. Either way only this one message is copied.
+        provided_body: an encrypted DM's text as decrypted and sent by the
+        REPORTER's device (the server can't read it); stored marked as such."""
         assert source in ("dm", "group")
         t = now_ms()
         # The copy never outlives the reported message itself.
@@ -1143,8 +1242,9 @@ class Database:
         with self.tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO dm_reports (reporter, message_id, sender_login, body, message_created_at, "
-                "created_at, expires_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (reporter, msg["id"], msg["author_login"], msg["body"], msg["created_at"], t, expires, source),
+                "created_at, expires_at, source, reporter_provided) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (reporter, msg["id"], msg["author_login"], msg["body"] if provided_body is None else provided_body,
+                 msg["created_at"], t, expires, source, 0 if provided_body is None else 1),
             )
             return cur.rowcount > 0
 

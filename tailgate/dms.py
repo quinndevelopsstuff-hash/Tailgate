@@ -25,6 +25,7 @@ Authorization model (the important part):
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -146,6 +147,16 @@ def install(socketio, cfg, db, allow, h):
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
     def msg_payload(row, reactions=None, votes=None) -> dict:
+        if row["kind"] == "enc":
+            # end-to-end encrypted text: the stored envelope goes out as-is; the
+            # server knows no body and no reply target (both are inside it)
+            return {
+                "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
+                "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
+                "kind": "enc", "envelope": json.loads(row["body"]), "data": extras.loads(row["data"]),
+                "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
+                "reply_to": None, "reply": None, "reactions": h.rx_uids(reactions),
+            }
         return {
             "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
@@ -208,13 +219,16 @@ def install(socketio, cfg, db, allow, h):
         for r in db.dm_list(login):
             if r["other"] in blocked:
                 continue   # hidden for the blocker
-            body = r["last_body"]
-            if len(body) > PREVIEW_CHARS:
+            body, envelope = r["last_body"], None
+            if r["last_kind"] == "enc":
+                body, envelope = "", json.loads(r["last_body"])   # the phone decrypts its own preview
+            elif len(body) > PREVIEW_CHARS:
                 body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
             out.append({
                 "id": r["id"], "other": h.uid(r["other"]), "other_name": name_of(r["other"]),
                 "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
                 "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body, "kind": r["last_kind"],
+                         **({"envelope": envelope} if envelope is not None else {}),
                          "created_at": r["last_created"], "expires_at": r["last_expires"]},
             })
         return {"ok": True, "conversations": out}
@@ -274,38 +288,32 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("dm_send")
     def on_dm_send(data):
-        login, conv, _other, err = participant(data, write=True)
+        """DM text is end-to-end encrypted (Phase E1): the only thing accepted
+        is an envelope, checked for SHAPE (and that it's addressed to exactly
+        the two people's current devices). The server can't read it. The
+        short fuse stays server-visible so the message is deleted on time."""
+        login, conv, other, err = participant(data, write=True)
         if err:
             return {"ok": False, "error": err}
-        body = data.get("body")
-        if not isinstance(body, str):
-            return {"ok": False, "error": "bad_request"}
-        body = h.clean_body(body)
-        if not body:
-            return {"ok": False, "error": "empty"}
-        if len(body) > cfg.max_message_length:
-            return {"ok": False, "error": "too_long"}
-        reply_to = None
-        if data.get("reply_to") is not None:
-            reply_to = msg_id_arg(data, "reply_to")
-            if reply_to is None:
-                return {"ok": False, "error": "bad_request"}
+        if "body" in data:
+            return {"ok": False, "error": "encryption_required"}
         try:
             fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
+        text, err = h.check_envelope(data.get("envelope"), conv, login, other)
+        if err:
+            return {"ok": False, "error": err}
         if not h.limiter.allow(login):   # the SAME budget as group chat
             return {"ok": False, "error": "rate_limited"}
-        row = db.dm_add_message(conv["id"], login, body, fuse or cfg.message_lifetime_seconds, reply_to=reply_to,
+        row = db.dm_add_message(conv["id"], login, text, fuse or cfg.message_lifetime_seconds, kind="enc",
                                 data=extras.dumps({"fuse": fuse}) if fuse else None)
-        if row is None:
-            return {"ok": False, "error": "reply_gone"}
         if fuse:
             h.wake_sweeper()
         with typing_lock:
             typing_last.pop((login, conv["id"]), None)
         emit_conv(conv, "dm_message", msg_payload(row))
-        h.notify_dm(login, _other)   # queued; blocks, removal, visibility checked server-side
+        h.notify_dm(login, other)   # queued; blocks, removal, visibility checked server-side
         return {"ok": True, "id": row["id"]}
 
     def add_and_emit(conv, login: str, other: str, kind: str, body: str, data, reply_to=None, attachment=None):
@@ -471,9 +479,19 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "not_found"}
         if msg["author_login"] == login:
             return {"ok": False, "error": "own_message"}
+        provided = None
+        if msg["kind"] == "enc":
+            # The server can't read it: the reporter's device sends its own
+            # decrypted copy of this ONE message, stored marked as such.
+            copy = data.get("copy")
+            if not isinstance(copy, str):
+                return {"ok": False, "error": "copy_required"}
+            provided = h.clean_body(copy)
+            if not provided or len(provided) > cfg.max_message_length:
+                return {"ok": False, "error": "bad_request"}
         if not h.report_limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds) and cfg.admin_login:
+        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, provided_body=provided) and cfg.admin_login:
             # a content-free nudge so an open admin page refreshes
             for sid in h.presence.sids_for(cfg.admin_login):
                 socketio.emit("reports_changed", {}, to=sid)
@@ -533,6 +551,7 @@ def install(socketio, cfg, db, allow, h):
             "sender": r["sender_login"], "sender_name": h.display_name(r["sender_login"], r["s_display_name"], r["s_nickname"]),
             "reporter_name": h.display_name(r["reporter"], r["r_display_name"], r["r_nickname"]),
             "source": r["source"],   # "dm" or "group"; never which conversation or group
+            "reporter_provided": bool(r["reporter_provided"]),   # an encrypted DM: text from the reporter's phone
             "body": r["body"], "message_created_at": r["message_created_at"],
             "created_at": r["created_at"], "expires_at": r["expires_at"], "message_alive": bool(r["alive"]),
         } for r in db.dm_reports()]}
@@ -601,5 +620,6 @@ def install(socketio, cfg, db, allow, h):
         "post_attachment": staticmethod(post_attachment), "can_read": staticmethod(can_read),
         "can_write": staticmethod(can_write), "viewonce_opened": staticmethod(viewonce_opened),
         "system_line": staticmethod(system_line), "check_participant": staticmethod(check_participant),
-        "kick": staticmethod(kick),
+        "kick": staticmethod(kick), "room_of": staticmethod(room_of),
+        "conversations_of": staticmethod(lambda login: [c["id"] for c in db.dm_conversations_of(login)]),
     })()

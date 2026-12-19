@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 
+from e2ee_helpers import envelope, rand_id, register
 from tailgate import extras, push as pushmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -238,7 +239,8 @@ class PlusMenuTest(unittest.TestCase):
         bad = {"ok": False, "error": "bad_request"}
         for value in (float("inf"), float("-inf"), float("nan")):
             self.assertEqual(self.g(alice, "send", {"body": "x", "fuse": value}, callback=True), bad)
-            self.assertEqual(alice.emit("dm_send", {"conv": conv, "body": "x", "fuse": value}, callback=True), bad)
+            env = envelope(conv, rand_id(), [rand_id()])
+            self.assertEqual(alice.emit("dm_send", {"conv": conv, "envelope": env, "fuse": value}, callback=True), bad)
         self.assertEqual([m for m in self.events(alice, "g_message") if m["kind"] != "system"], [])        # nothing was stored or sent
         self.assertEqual(self.events(bob, "dm_message"), [])
         admin = self.client(self.cfg.admin_login)
@@ -330,7 +332,9 @@ class PlusMenuTest(unittest.TestCase):
         self.assertTrue(plan["ok"])
         dice = alice.emit("dm_post", {"conv": conv, "type": "dice", "dice": "2d6"}, callback=True)
         self.assertTrue(dice["ok"])
-        self.assertTrue(alice.emit("dm_send", {"conv": conv, "body": SECRET, "fuse": 600}, callback=True)["ok"])
+        a_dev, b_dev = register(alice), register(bob)   # DM text is end-to-end encrypted (Phase E1)
+        env = envelope(conv, a_dev["device_id"], [a_dev["device_id"], b_dev["device_id"]])
+        self.assertTrue(alice.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)["ok"])
         r = self.attach(ALICE, png_with_gps(), conv=conv)
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         r = self.attach(ALICE, SECRET.encode(), name="secret.txt", conv=conv)
@@ -339,7 +343,7 @@ class PlusMenuTest(unittest.TestCase):
         hist = bob.emit("dm_history", {"conv": conv}, callback=True)
         self.assertTrue(hist["ok"])
         kinds = [m["kind"] for m in hist["messages"]]
-        self.assertEqual(kinds, ["poll", "plan", "dice", "text", "photo", "file"])
+        self.assertEqual(kinds, ["poll", "plan", "dice", "enc", "photo", "file"])
         att_ids = [m["data"]["att"] for m in hist["messages"] if m["kind"] in ("photo", "file")]
         # Bob (participant) can vote, answer and download
         self.assertTrue(bob.emit("dm_vote", {"conv": conv, "id": poll["id"], "choice": 1}, callback=True)["ok"])
@@ -355,7 +359,7 @@ class PlusMenuTest(unittest.TestCase):
         self.assertEqual(mallory.emit("dm_vote", {"conv": conv, "id": plan["id"], "choice": "in"}, callback=True)["error"], nf)
         self.assertEqual(mallory.emit("dm_poll_close", {"conv": conv, "id": poll["id"]}, callback=True)["error"], nf)
         self.assertEqual(mallory.emit("dm_post", {"conv": conv, "type": "dice", "dice": "d6"}, callback=True)["error"], nf)
-        self.assertEqual(mallory.emit("dm_send", {"conv": conv, "body": "hi", "fuse": 600}, callback=True)["error"], nf)
+        self.assertEqual(mallory.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)["error"], nf)
         for a in att_ids:
             for method in ("get", "head"):
                 resp = getattr(self.http, method)("/a/" + a, headers={"Tailscale-User-Login": MALLORY, "Range": "bytes=0-10"})

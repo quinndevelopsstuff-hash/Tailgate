@@ -110,10 +110,42 @@
   // page. Only /admin itself works in a tab, and it doesn't load this file.
   const allowed = isStandalone() || !flag("requireStandalone");
 
+  // End-to-end encryption needs X25519 and Ed25519 in WebCrypto (iOS 17+
+  // Safari). Feature-detect by actually using them; if either is missing the
+  // app doesn't start at all: there is no weaker fallback.
+  async function cryptoSupported() {
+    try {
+      const subtle = window.crypto && window.crypto.subtle;
+      if (!subtle) return false;
+      const x = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+      const y = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+      await subtle.deriveBits({ name: "X25519", public: y.publicKey }, x.privateKey, 256);
+      const e = await subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+      const data = new Uint8Array([1, 2, 3]);
+      const sig = await subtle.sign({ name: "Ed25519" }, e.privateKey, data);
+      return await subtle.verify({ name: "Ed25519" }, e.publicKey, sig, data);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function showUpdatePage() {
+    body.classList.remove("app");
+    body.classList.add("install-mode");
+    document.getElementById("update-ios").hidden = false;
+  }
+
   window.TailgateInstallPage = showInstallPage;   // app.js's own standalone check uses it
-  body.classList.remove("gating");
-  if (allowed) loadScripts();
-  else showInstallPage();
+  if (allowed) {
+    cryptoSupported().then((ok) => {
+      body.classList.remove("gating");
+      if (ok) loadScripts();
+      else showUpdatePage();
+    });
+  } else {
+    body.classList.remove("gating");
+    showInstallPage();
+  }
 
   /* ---------- Hidden debug panel: tap the "Orbit" wordmark 5 times ---------- */
 

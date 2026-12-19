@@ -58,6 +58,7 @@ class CallsTest(unittest.TestCase):
         cfg.upload_dir = self.tmp / "data" / "uploads"
         cfg.rate_limit_count = 200
         cfg.turn_host, cfg.turn_secret = TURN_HOST, TURN_SECRET
+        cfg.calls_on = True
         self.cfg = cfg
         self.saved = (callsmod.RING_TIMEOUT_S, callsmod.RECONNECT_GRACE_S)
         self.app, self.sio = create_app(cfg)
@@ -203,6 +204,46 @@ class CallsTest(unittest.TestCase):
         self.cfg.turn_secret = ""
         self.assertEqual(alice.emit("call_start", {"conv": conv}, callback=True)["error"], "calls_off")
 
+    def test_calls_switched_off_refuses_everything_and_nothing_reaches_the_callee(self):
+        # [calls] enabled = false (the default): the server refuses; hiding the button isn't the check
+        alice, bob, mallory, conv = self.setup_call()
+        # a call that was active before the switch (as if from before a restart)
+        cid = self.ring(alice, conv)
+        token = bob.emit("call_accept", {"call": cid}, callback=True)["token"]
+        self.call_events(alice), self.call_events(bob)
+        self.captured.clear()
+
+        self.cfg.calls_on = False
+        off = {"ok": False, "error": "calls_disabled"}
+        self.assertEqual(alice.emit("call_start", {"conv": conv}, callback=True), off)
+        self.assertEqual(alice.emit("call_turn", {"call": cid}, callback=True), off)
+        self.assertEqual(bob.emit("call_turn", {"call": cid}, callback=True), off)
+        bob2 = self.client(BOB)
+        self.assertEqual(bob2.emit("call_resume", {"call": cid, "token": token}, callback=True), off)
+        self.assertEqual(bob2.emit("call_accept", {"call": cid}, callback=True), off)
+        conv2 = self.conv(bob, CAROL)
+        carol = self.client(CAROL)
+        self.assertEqual(bob.emit("call_start", {"conv": conv2}, callback=True), off)
+        # nothing rang, no credentials anywhere, no push, no log line
+        time.sleep(0.3)
+        for c in (alice, bob, bob2, carol, mallory):
+            evs = self.events(c)
+            self.assertEqual([n for n, _ in evs if n in CALL_EVENTS], [])
+            self.assertNotIn(TURN_SECRET, json.dumps(evs))
+            self.assertNotIn('"turn"', json.dumps(evs))
+        self.assertEqual(self.captured, [])
+        hist = carol.emit("dm_history", {"conv": conv2}, callback=True)["messages"]
+        self.assertEqual([m for m in hist if m["kind"] == "system"], [])
+        # the app hears calls are off (the button stays and shows a notice)
+        fresh = self.sio.test_client(self.app, headers={"Tailscale-User-Login": ALICE, "Origin": ORIGIN})
+        hello = next(e["args"][0] for e in fresh.get_received() if e["name"] == "hello")
+        self.assertIs(hello["calls"], False)
+        fresh.disconnect()
+
+        # switched back on (enabled = true + restart): calls work exactly as before
+        self.cfg.calls_on = True
+        self.assertTrue(alice.emit("call_turn", {"call": cid}, callback=True)["ok"])
+
     # ---- TURN credentials ----
 
     def test_turn_credentials_only_for_the_two_participants_of_an_active_call(self):
@@ -267,7 +308,7 @@ class CallsTest(unittest.TestCase):
             os.environ["TAILGATE_CONFIG"] = str(cfg_path)
             for host, good in (("100.101.102.103", True), ("192.168.1.20", False), ("8.8.8.8", False),
                                ("fivepi.local", False), ("fd7a:115c:a1e0::1", False), ("0.0.0.0", False)):
-                cfg_path.write_text(f'[calls]\nturn_host = "{host}"\nturn_secret = "{TURN_SECRET}"\n')
+                cfg_path.write_text(f'[calls]\nenabled = true\nturn_host = "{host}"\nturn_secret = "{TURN_SECRET}"\n')
                 if good:
                     self.assertTrue(load_config().calls_enabled)
                 else:
@@ -276,8 +317,15 @@ class CallsTest(unittest.TestCase):
             cfg_path.write_text('[calls]\nturn_host = "100.101.102.103"\nturn_secret = "short"\n')
             with self.assertRaises(SystemExit):
                 load_config()
-            cfg_path.write_text('[calls]\nturn_host = "100.101.102.103"\n')
+            cfg_path.write_text('[calls]\nenabled = true\nturn_host = "100.101.102.103"\n')
             self.assertFalse(load_config().calls_enabled)
+            # the switch: off by default, and must be a real boolean
+            cfg_path.write_text(f'[calls]\nturn_host = "100.101.102.103"\nturn_secret = "{TURN_SECRET}"\n')
+            self.assertFalse(load_config().calls_on)
+            self.assertFalse(load_config().calls_enabled)
+            cfg_path.write_text(f'[calls]\nenabled = "yes"\nturn_host = "100.101.102.103"\nturn_secret = "{TURN_SECRET}"\n')
+            with self.assertRaises(SystemExit):
+                load_config()
         finally:
             if old is None:
                 os.environ.pop("TAILGATE_CONFIG", None)

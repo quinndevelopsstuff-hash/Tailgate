@@ -47,6 +47,15 @@
   </div>
 </div>
 
+<div id="update-ios" class="install" hidden>
+  <div class="install-card">
+    <div class="install-flame">{% include "_flame.html" %}</div>
+    <h1 class="install-title">Update iOS to use Orbit</h1>
+    <p class="install-lead">Orbit encrypts direct messages on your phone, and this version of iOS doesn't have the encryption it needs (X25519 and Ed25519 in Safari).</p>
+    <p class="muted small install-foot">Install the latest iOS update in Settings, General, Software Update, then open Orbit again. Orbit never falls back to weaker encryption.</p>
+  </div>
+</div>
+
 <div id="app" class="shell">
   <header class="topbar">
     <div class="topbar-side topbar-left">
@@ -140,7 +149,7 @@
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <span id="dm-avatar" class="avatar big"></span>
-          <span class="dm-who"><span id="dm-name" class="dm-name"></span><span id="dm-sub" class="dm-sub"></span></span>
+          <span class="dm-who"><span class="dm-name-row"><span id="dm-name" class="dm-name"></span><span id="dm-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span><span id="dm-sub" class="dm-sub"></span></span>
           <button id="dm-call" class="round-btn" type="button" aria-label="Voice call" hidden>
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg>
           </button>
@@ -149,6 +158,10 @@
           </button>
         </div>
         <div id="dm-scroller" class="scroller">
+          <div id="dm-e2ee" class="e2ee-top">
+            <p id="dm-keychange" class="e2ee-warning" role="status" hidden></p>
+            <button id="dm-e2ee-label" class="e2ee-label" type="button" aria-label="End-to-end encrypted. Show the safety code" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span>end-to-end encrypted</span></button>
+          </div>
           <p class="intro">Just the two of you. Messages can be reported to the admin.</p>
           <ol id="dm-messages" class="messages" aria-live="polite"></ol>
           <div id="dm-seen" class="seen-row" hidden>Seen</div>
@@ -263,6 +276,12 @@
         </div>
       </div>
       <p id="push-msg" class="muted small" role="status" hidden></p>
+    </div>
+    <div id="devices-section" class="devices-section">
+      <p class="label">Encryption devices</p>
+      <p class="muted small">Each phone or computer where you use Orbit has its own encryption keys. You can have up to 5. Remove ones you no longer use.</p>
+      <ul id="devices-list" class="devices-list"></ul>
+      <p id="devices-msg" class="muted small" role="status" hidden></p>
     </div>
     <button type="button" class="menu-row" id="rules-btn">
       {% include "_flame.html" %}<span>House rules</span>
@@ -420,10 +439,24 @@
 
 <dialog id="dm-options" class="sheet">
   <h2 id="dm-options-title">Conversation</h2>
+  <button type="button" class="menu-row" id="dm-verify-btn"><svg class="lock-ico" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span>Verify encryption</span>
+    <svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+  </button>
   <p class="muted small">Blocking hides this conversation for you and stops them from sending you DMs. They aren't notified, but they'll see they can't message you. You can unblock them from the menu (the person icon).</p>
   <div class="sheet-actions">
     <button type="button" class="btn ghost" id="dm-options-close">Close</button>
     <button type="button" class="btn danger" id="dm-block-btn">Block</button>
+  </div>
+</dialog>
+
+<dialog id="dm-verify" class="sheet" aria-labelledby="dm-verify-title">
+  <h2 id="dm-verify-title">Verify encryption</h2>
+  <p id="dm-verify-lead" class="muted small"></p>
+  <ol id="dm-verify-code" class="safety-code" aria-label="Safety code"></ol>
+  <p id="dm-verify-state" class="muted small" role="status"></p>
+  <div class="sheet-actions">
+    <button type="button" class="btn ghost" id="dm-verify-close">Close</button>
+    <button type="button" class="btn primary" id="dm-verify-mark">Mark as verified</button>
   </div>
 </dialog>
 
@@ -571,5 +604,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
 {% endblock %}

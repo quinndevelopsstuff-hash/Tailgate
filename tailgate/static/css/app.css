@@ -1015,3 +1015,47 @@ body.doodling { overflow: hidden; }
 }
 .call-banner[hidden] { display: none; }
 .call-banner span { flex: 1; }
+
+/* ---------- end-to-end encryption (Phase E1) ---------- */
+
+.e2ee-top { display: flex; flex-direction: column; align-items: center; gap: 8px; margin: 0 auto 10px; }
+/* the small centered label: muted, not a banner; tapping it opens the safety code */
+.e2ee-label {
+  display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 44px; min-width: 44px;
+  padding: 4px 12px; border: 0; border-radius: 14px; background: none; color: var(--text-2); font-size: .72rem; letter-spacing: .01em;
+}
+.e2ee-label .lock-ico { opacity: .85; }
+.e2ee-label:active { background: rgba(255, 255, 255, 0.06); }
+/* key-change warning: above the label, takes priority over it */
+.e2ee-warning {
+  margin: 0; padding: 7px 14px; border-radius: 16px; max-width: 300px; text-align: center;
+  background: rgba(255, 138, 122, 0.12); border: 1px solid rgba(255, 138, 122, 0.28); color: var(--danger); font-size: .8rem; font-weight: 600;
+}
+.dm-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.dm-head-lock { flex: 0 0 auto; display: inline-flex; color: var(--text-2-float); }
+/* lock on encrypted bubbles, tag on plaintext ones */
+.e2ee-mark { display: flex; justify-content: flex-end; margin-top: 2px; line-height: 12px; }
+.e2ee-lock { color: var(--text-2); opacity: .8; }
+.msg.mine .e2ee-lock { color: rgba(255, 255, 255, 0.75); }
+.e2ee-plain { font-size: 11px; color: var(--text-2); font-weight: 600; padding: 0 4px 2px; }
+.msg.mine .e2ee-plain { color: rgba(255, 255, 255, 0.8); }
+.msg.undecryptable .text { font-style: italic; color: var(--text-2); }
+.msg.mine.undecryptable .text { color: rgba(255, 255, 255, 0.8); }
+/* verify sheet: 12 groups of 5 digits */
+.safety-code {
+  list-style: none; margin: 12px 0; padding: 14px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 8px;
+  border-radius: 16px; background: rgba(255, 255, 255, 0.06);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 1.05rem; font-variant-numeric: tabular-nums; text-align: center; letter-spacing: .06em;
+}
+.safety-code:empty { display: none; }
+/* Settings: Encryption devices */
+.devices-section { margin-top: 16px; }
+.devices-section .label { margin: 0 0 4px; font-size: .85rem; font-weight: 600; color: var(--text-2-float); }
+.devices-section .muted.small { margin: 0 0 6px; }
+.devices-list { list-style: none; margin: 0; padding: 0; }
+.devices-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--hairline); }
+.device-text { display: flex; flex-direction: column; min-width: 0; }
+.device-name { font-weight: 600; }
+.device-sub { font-size: .76rem; color: var(--text-2); }
+#dm-options .menu-row { margin: 4px 0 12px; }
+#dm-options .menu-row .lock-ico { color: var(--text-2-float); }

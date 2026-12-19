@@ -14,11 +14,12 @@ Internally the code, service and config are still named tailgate; that's intenti
 - Typing indicators: a gray bubble with three dots.
 - "Seen by Sam" (or "Seen by 3") under your latest message.
 - **DMs:** private one-on-one conversations with the same bubbles, reactions, replies and typing indicator, plus "Seen". Includes an unread badge, block, and report-to-admin. They burn out after 24 hours too.
+- **End-to-end encrypted DM text:** each phone has its own keys, and DM text is encrypted on the sender's phone for the other person's devices (and the sender's own). The server stores only scrambled data. A safety code lets two people check nobody is in the middle. Polls, plans, dice, photos, files, voice and view once in DMs aren't encrypted yet and say so. See "End-to-end encrypted DMs" below.
 - House rules that everyone agrees to on their first visit.
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting files and stories, handling reported messages, and managing the guest list. The admin can't read DMs or groups; they only see a message someone reports.
-- **Voice calls:** 1:1 audio calls in DMs (tap the phone button). Audio is relayed through a TURN server (coturn) on the Pi over Tailscale, never phone to phone, so nobody learns anyone's home IP. Each call leaves a line in the DM ("Missed call", "Declined" or "Voice call · 4:12") that burns out like a message. See "Voice calls" below.
+- **Voice calls:** 1:1 audio calls in DMs (tap the phone button). Audio is relayed through a TURN server (coturn) on the Pi over Tailscale, never phone to phone, so nobody learns anyone's home IP. Each call leaves a line in the DM ("Missed call", "Declined" or "Voice call · 4:12") that burns out like a message. **Off by default:** the server switch `[calls] enabled` starts as `false`. See "Voice calls" below.
 - **Notifications:** optional web push for DMs and group invites, messages in your groups (both on by default once enabled, and each group can be muted) and stories (off by default). Notifications never contain what was said, who said it, the group's name, file names or anything else: just "New DM", "New group invite", "New message in a group", "New story" or "Incoming call".
 - **Home Screen app only:** everyone, the admin included, adds Orbit to their Home Screen and opens it from there. In a normal browser tab they get an "Install Orbit" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
 
@@ -228,7 +229,7 @@ If a friend gets the **"No Tailscale identity"** page instead, `tailscale serve`
 
 ### Voice calls (coturn)
 
-Calls are off until you do this once. Friends' phones can't reach each other directly (each only shares the `fivepi` node), so all call audio goes through coturn, a small TURN relay, on fivepi. It listens **only on fivepi's Tailscale IP** and refuses to relay anywhere except back to itself, so it can't be used to reach your LAN, the tailnet or the internet. `tailscale serve` can't carry UDP, so phones reach coturn directly at that IP. Run these from `~/tailgate`, one line at a time.
+Calls are off until you do this once and switch them on (`[calls] enabled = true`, step 7). Friends' phones can't reach each other directly (each only shares the `fivepi` node), so all call audio goes through coturn, a small TURN relay, on fivepi. It listens **only on fivepi's Tailscale IP** and refuses to relay anywhere except back to itself, so it can't be used to reach your LAN, the tailnet or the internet. `tailscale serve` can't carry UDP, so phones reach coturn directly at that IP. Run these from `~/tailgate`, one line at a time.
 
 **1. Install coturn.** Debian enables and starts it with an empty config; the next steps replace that.
 
@@ -245,7 +246,7 @@ sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/turnserver-secret' && sudo 
 **3. Put the secret and your Tailscale IP in Orbit's config,** and make the config readable by you only. The first line adds an empty `[calls]` section if your `config.toml` doesn't have one yet.
 
 ```bash
-grep -q '^\[calls\]' config.toml || printf '\n[calls]\nturn_host = ""\nturn_secret = ""\n' >> config.toml
+grep -q '^\[calls\]' config.toml || printf '\n[calls]\nenabled = false\nturn_host = ""\nturn_secret = ""\n' >> config.toml
 ```
 
 ```bash
@@ -296,10 +297,24 @@ The first part (`nft -c`) only checks the file, without applying it. **Don't `re
 sudo nft list table inet orbit_turn
 ```
 
-**7. Enable and start coturn, then restart Orbit.**
+**7. Switch calls on, enable and start coturn, then restart Orbit.** While `enabled = false` (the default) the server refuses to start calls and issues no TURN credentials, whatever else is set up; the phone button stays and says "Calls are temporarily unavailable due to a server issue." The first line adds the `enabled` line if your `[calls]` section predates it, the second turns it on and shows it:
+
+```bash
+grep -q '^enabled = ' config.toml || sed -i 's/^\[calls\]$/[calls]\nenabled = false/' config.toml
+```
+
+```bash
+sed -i 's/^enabled = false$/enabled = true/' config.toml && grep -n '^enabled' config.toml
+```
 
 ```bash
 sudo systemctl enable coturn && sudo systemctl restart coturn && sudo systemctl restart tailgate
+```
+
+To turn calls off again (for example while coturn has a problem), set it back to `false` and restart Orbit. Nothing else needs to change, and setting it to `true` and restarting brings calls back exactly as they were:
+
+```bash
+sed -i 's/^enabled = true$/enabled = false/' config.toml && sudo systemctl restart tailgate
 ```
 
 **8. Check it.** This makes two test clients relay packets to each other through coturn. It should print `Total lost packets 0 (0.000000%)`. (The test runs on the Pi itself, so it connects from `127.0.0.1`: the firewall above drops coturn's packets to a client on fivepi's own Tailscale IP, which a phone never is.)
@@ -348,6 +363,42 @@ Everyone sees a full-screen "Welcome to Orbit" card with the rules on their firs
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading to end-to-end encrypted DMs (Phase E1)
+
+Phase E1 encrypts DM text end to end. No new Python dependencies (the signature check uses `cryptography`, which pywebpush already installed). Things to know **before** you pull:
+
+- **Old DM text is deleted.** On the first start the database upgrades itself and deletes every plaintext DM text message (they'd burn out within a day anyway). Polls, plans, dice, photos, files, voice and view-once messages in DMs stay. From then on the server only accepts encrypted DM text.
+- **Calls are switched off** until you set `enabled = true` under `[calls]` in `config.toml` (step 7 of "Voice calls (coturn)" has the two commands). The phone button stays and says "Calls are temporarily unavailable due to a server issue."
+- **New house rule, version 4.** If you use the example rules unchanged, copy them over; if you keep your own `rules.md`, add the line yourself:
+
+  ```bash
+  cp rules.example.md rules.md
+  ```
+
+  ```bash
+  echo "8. DMs are end-to-end encrypted: the server stores only scrambled data. The server still sees who talks to whom and when, and because Orbit is a web app, whoever runs the server delivers the app's code." >> rules.md
+  ```
+
+  Then set `version = 4` under `[rules]` in `config.toml` so everyone reads and agrees again:
+
+  ```bash
+  sed -i 's/^version = 3$/version = 4/' config.toml && grep -n '^version' config.toml
+  ```
+
+- **iOS 17 or newer.** Encryption needs X25519 and Ed25519 in Safari. A phone without them gets an "Update iOS to use Orbit" page instead of the app; there's no weaker fallback.
+
+Pull and restart, then check it started cleanly:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+```bash
+sudo journalctl -u tailgate -n 30 --no-pager
+```
+
+Each phone makes its keys the first time it opens the new version. Until the other person has opened it too, a DM says "<Name> hasn't set up encrypted messages yet" and text can't be sent to them (the "+" items still work).
 
 ### Upgrading from Phase 8 (groups replace the everyone room)
 
@@ -597,6 +648,34 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 
 **Microphone permission:** voice messages are the only thing that uses the microphone. Orbit's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
 
+## End-to-end encrypted DMs
+
+DM text is encrypted on the sender's phone and decrypted on the receiver's. The server passes it along and stores it, but can't read it. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
+
+**Devices.** The first time Orbit opens on a phone (or computer), it makes two key pairs for that device: X25519 for encryption and Ed25519 for signing. The private keys are created **non-extractable** and kept in the browser's IndexedDB: the page can use them, but nothing (not Orbit's own code, not the server) can read them out. The public keys, a random device id and the creation time are signed and sent to the server's key directory, which checks the signature. Each person can have up to **5 devices**; a 6th is refused with a message until you remove an old one under **Menu → Encryption devices**. Removing a device (or deleting Orbit from a phone) means that device can't read new messages. Removing someone from the guest list deletes all of their devices.
+
+**Sending.** Each message gets a fresh random 256-bit key and is encrypted with AES-256-GCM. That key is then wrapped separately for every device of the other person and every other device of yours (and the sending device itself, so it can show its own message after a reload), each with a fresh X25519 key exchange. The sender's device signs the whole envelope with Ed25519. The server checks only the envelope's shape: field sizes (64 KB in all), that it's addressed to exactly the two people's current devices, and that it was written for this conversation by one of the sender's devices.
+
+**Receiving.** The phone checks the signature against the sender's device key **before** anything is shown, checks the message was written for this conversation (so the server can't move it to another chat), drops a repeated message id (so the server can't replay it), then decrypts. Anything that fails shows "Couldn't decrypt this message", never the raw data. A device only gets messages sent after it was set up: on a new phone, older DMs show "Couldn't decrypt this message".
+
+**The label.** A small lock with "end-to-end encrypted" sits at the top of a DM, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, the other person has theirs, and everything in the chat is encrypted. While keys are loading, if the other person hasn't set up yet, if anything failed to decrypt, or while a plaintext item (a poll, a photo, …) is in the chat, there's no label. Group chats never show it: they aren't encrypted yet. Plaintext items in DMs say "not encrypted yet".
+
+**Verifying.** Tap the label, or **⋯ → Verify encryption** in a DM, to see a safety code: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones. **Mark as verified** remembers it on that phone. If the other person's devices change (a new phone, a reinstall, a removed device), the DM shows "<Name>'s security code changed" above the label and the verified mark is cleared. You can keep chatting; compare the new code when you can.
+
+**Reports.** Reporting an encrypted message sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text.
+
+**What the server still sees** (metadata):
+
+- who talks to whom (the conversation's two people), and when each message was sent and when it expires;
+- how many messages there are and roughly how long each is (the envelope's size);
+- inside each envelope, in readable form: which of the sender's devices sent it, which devices it's addressed to, a random message id and the sender's clock time;
+- a message's short-fuse duration (so it can delete it on time), reactions (who reacted with which emoji), typing, "Seen", blocks, and the push notification it triggers (which carries no content);
+- each person's devices: their public keys, when they were added and last used;
+- a reported message's text, as provided by the reporter;
+- everything that isn't DM text: polls, plans, dice, photos, files, voice and view once in DMs, all group chats, Stories and Files.
+
+**Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages aren't re-encrypted for a new device, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device.
+
 ## Configuration
 
 `config.toml` (see `config.example.toml` for comments):
@@ -614,7 +693,7 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 | `chat.max_message_length` | `2000` | Characters |
 | `chat.rate_limit_count` / `rate_limit_window_seconds` | `10` / `10` | Per-user message rate limit |
 | `chat.history_limit` | `300` | Messages loaded when you open a group or DM |
-| `rules.version` | `3` | Bump to make everyone agree to the rules again |
+| `rules.version` | `4` | Bump to make everyone agree to the rules again |
 | `rules.file` | `rules.md` | The rules text. Falls back to `rules.example.md` if missing |
 | `uploads.dir` | `<data dir>/uploads` | Upload folder. Normally set with `TAILGATE_UPLOAD_DIR` in the systemd unit instead. If set, it must already exist |
 | `uploads.max_file_mb` | `1024` | Biggest single file in the Files tab |
@@ -627,7 +706,8 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 | `app.require_standalone` | `true` | Only run as the installed Home Screen app, for everyone including the admin. A browser tab shows the install page (only `/admin` works there). A UX nudge, not a security control |
 | `groups.max_members` | `50` | Most members in one group (the owner counts). Checked when inviting and when accepting |
 | `groups.max_groups_per_user` | `50` | Most groups one person can be in. Checked when creating a group and when accepting an invite |
-| `calls.turn_host` | – | fivepi's Tailscale IPv4 address (`tailscale ip -4`). Must be in `100.64.0.0/10`. Calls are off unless this and `turn_secret` are set |
+| `calls.enabled` | `false` | The calls switch. While `false` the server refuses `call_start`, `call_turn` and `call_resume` (error `calls_disabled`) and issues no TURN credentials; the phone button stays and says "Calls are temporarily unavailable due to a server issue." Set to `true` and restart to turn calls on |
+| `calls.turn_host` | – | fivepi's Tailscale IPv4 address (`tailscale ip -4`). Must be in `100.64.0.0/10`. Calls are also off unless this and `turn_secret` are set |
 | `calls.turn_port` | `3478` | coturn's port |
 | `calls.turn_secret` | – | The same secret as `/etc/turnserver-secret`. Keep `config.toml` at `chmod 600` |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
@@ -958,7 +1038,30 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 8. **Block mid-ring.** Call, and while it rings, block the caller from the callee's DM menu. The ringing stops at once and the caller sees "Call ended". The phone button is gone from that DM for both until it's unblocked.
 9. **Lock the screen mid-call.** Expect the locked phone's microphone to pause (the other side hears silence; that's iOS, not a bug). Unlock and return to Orbit: a banner says "Keep Orbit open during calls; iPhone pauses the microphone when you leave the app." and the audio comes back within a few seconds.
 10. **coturn stopped.** On the Pi, run `sudo systemctl stop coturn`, then call and accept. Within about 20 seconds both phones show "Call couldn't connect". Run `sudo systemctl start coturn` afterwards.
-11. **Automated checks.** `tests/test_calls.py` has an outsider try to start a call in someone else's DM and to accept, decline, cancel, hang up, signal, resume and fetch TURN credentials for a call they're not in (all `not_found`), and checks they never receive a call event. It also covers blocked users (both ways), block mid-ring, busy, the call rate limit, TURN credentials going only to the two participants of an active call and expiring after an hour, signals going only to the device that answered, signal shapes and the 16 KB cap, ring timeout, the reconnect grace, the DM log lines, and the call push carrying nothing about the caller.
+11. **Automated checks.** `tests/test_calls.py` has an outsider try to start a call in someone else's DM and to accept, decline, cancel, hang up, signal, resume and fetch TURN credentials for a call they're not in (all `not_found`), and checks they never receive a call event. It also covers blocked users (both ways), block mid-ring, busy, the call rate limit, TURN credentials going only to the two participants of an active call and expiring after an hour, signals going only to the device that answered, signal shapes and the 16 KB cap, ring timeout, the reconnect grace, the DM log lines, the call push carrying nothing about the caller, and the switch: with `enabled = false`, `call_start`, `call_turn` and `call_resume` are refused with `calls_disabled` and nothing (no ringing, no credentials, no push, no log line) reaches the other person.
+12. **Calls switched off.** Set `enabled = false` under `[calls]` and restart Orbit. The phone button is still in the DM header; tapping it shows "Calls are temporarily unavailable due to a server issue.", no call screen opens and the other phone doesn't ring. Set it back to `true`, restart, and calls work again.
+
+**R. Encrypted DMs (two phones)**
+
+1. **Keys.** Open the new version on both phones. **Menu → Encryption devices** lists "This device".
+2. **The label.** Open a DM between you: a small lock with "end-to-end encrypted" sits at the top, and a lock next to the name in the header. Send a message: it arrives with a small lock in the bubble. Reload: it still reads normally.
+3. **The server can't read it.** On the Pi, from `~/tailgate`, print the newest DM row. It's `enc` and an envelope of base64 text, not your words:
+
+   ```bash
+   .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select kind, substr(body,1,160) from dm_messages order by seq desc limit 1').fetchone())"
+   ```
+4. **Safety code.** Tap the label on both phones: the same 12 groups of 5 digits. Tap **Mark as verified** on one.
+5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label, and the verified mark is gone. The new device can read new messages; older ones there say "Couldn't decrypt this message".
+6. **Plaintext items.** Roll a die in the DM: it says "not encrypted yet", and the label disappears until it burns out.
+7. **Groups.** No group chat shows the label.
+8. **Reports.** Report an encrypted message from the other phone. The admin page shows it with "Provided by the reporter".
+9. **Too many devices.** With 5 devices, a 6th says it can't send encrypted messages; removing one under **Encryption devices** and reopening fixes it.
+10. **Old iOS.** On a phone older than iOS 17 Orbit shows "Update iOS to use Orbit" and nothing else.
+11. **Automated checks.** `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) is tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed):
+
+   ```bash
+   node --test tests/js/e2ee.test.js
+   ```
 
 ## Security notes
 
@@ -992,7 +1095,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Group events only go to the group's room.** Each group has its own Socket.IO room. A socket joins it only after the membership check (on connect, on accepting an invite, on opening the group). On leaving or removal, all of that person's open sockets leave the room *before* anything else happens, so they don't receive the system line about it. Before anything is sent to a room, members no longer on the allowlist are taken out. The only things sent outside a room are to a person's own sockets: a content-free "your invites changed" nudge, and "you're out of this group".
 - **Invitees see only the invite card:** the group's name and emoji, who invited them, the member count, and the invite's id and expiry. Not the group id, not the members, not messages. Declining tells nobody.
 - **View-once recipients in a group** are the people who were members when it was sent (and still are). Someone who joins later can't open it.
-- **The admin can't read DMs or groups.** The admin page only shows messages someone reported: a copy of that one message (text, sender, time, reporter, and whether it came from a DM or a group), with no conversation or group id or name, so it can't be used to browse one. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
+- **The admin can't read DMs or groups.** The admin page only shows messages someone reported: a copy of that one message (for an encrypted DM, the copy the reporter's phone decrypted, marked "Provided by the reporter") (text, sender, time, reporter, and whether it came from a DM or a group), with no conversation or group id or name, so it can't be used to browse one. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
 - DMs and groups share one per-person rate limit, so one can't be used to get around the other.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
 - **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
@@ -1006,6 +1109,8 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). On top of that, an nftables table (`deploy/orbit-turn.nft`, loaded at boot) lets coturn's own packets reach that IP only on the relay ports 49160-49200, because `allowed-peer-ip` is by address and would otherwise let the relay reach any UDP port on the Pi. It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
 - **No fixed TURN password.** coturn uses `use-auth-secret`: Orbit mints credentials as username `<unix expiry>:<random id>` and password `base64(HMAC-SHA1(secret, username))`, valid for 1 hour. They're sent only in socket events to the two participants of an answered call (never in the page HTML or the hello payload), and the random id means coturn's log doesn't say who called. The secret lives in `/etc/turnserver-secret`, `/etc/turnserver.conf` (both `root:turnserver 0640`) and `config.toml` (`0600`), never in the repo. `turn_host` must be a Tailscale address (`100.64.0.0/10`) or Orbit refuses to start.
 - **Calls use the microphone only after a tap** on Call or Accept, and every way a call ends stops the microphone and closes the connection. Remote audio plays through a plain `<audio>` element. The page's CSP and `Permissions-Policy` are unchanged (WebRTC isn't governed by `connect-src`, and `microphone=(self)` was already there for voice messages).
+- **DM text is end-to-end encrypted** with WebCrypto only (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM), with non-extractable private keys in IndexedDB. If X25519 or Ed25519 is missing, the app doesn't start ("Update iOS to use Orbit"); it never falls back to weaker crypto. The server checks device bundle signatures, keeps at most 5 devices per person, answers `keys_for` only for a participant of that DM, and checks each envelope's shape and recipients without reading it. Envelope contents are never logged; the key directory logs only "a device was added/removed". See "End-to-end encrypted DMs" for exactly what the server still sees, and for the limit that matters most: the server delivers the app's code.
+- **The calls switch is on the server.** With `[calls] enabled = false`, `call_start`, `call_accept`, `call_turn` and `call_resume` are refused with `calls_disabled` and no TURN credentials are minted; hiding a button isn't the check.
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
 
 ## Project layout
@@ -1021,6 +1126,7 @@ tailgate/
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
   groups.py        invite-only groups: membership checks, per-group rooms, invites, owner controls, system lines, expiry
+  e2ee.py          the key directory (device bundles, signature check, 5 per person), keys_for, envelope shape checks
   calls.py         1:1 voice calls: call state, signaling relay, TURN credentials, ring timeout, reconnect grace, DM log lines
   extras.py        the + menu's polls, plans, dice and short fuse: validation, server-side rolls
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
@@ -1029,10 +1135,11 @@ tailgate/
   uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
   media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
-                   gate.js runs first: Home Screen check, install page, debug panel; it loads the chat scripts only in the app
+  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, devices.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+                   gate.js runs first: Home Screen check, install page, WebCrypto check ("Update iOS"), debug panel; it loads the chat scripts only in the app
+                   e2ee.js is the DM encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
+tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, migration, logs; tests/js/e2ee.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure
