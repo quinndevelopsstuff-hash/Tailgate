@@ -255,10 +255,12 @@ def install(socketio, cfg, db, allow, h):
             server.enter_room(sid, room_of(gid), namespace="/")
 
     def on_user_removed(login: str) -> None:
-        """Taken off the Orbit allowlist: out of every group, invites gone."""
+        """Taken off the Orbit allowlist: out of every group, and every
+        pending invite they sent or received is deleted."""
         for gid in db.g_groups_of(login):
             remove_member(gid, login, "removed")
-        db.g_delete_invites_to(login)
+        for other in db.g_delete_invites_of(login):
+            to_user(other, "g_invites_changed", {})   # content-free: their card is gone
 
     # ---- the Chats list and invites ---------------------------------------
 
@@ -687,7 +689,7 @@ def install(socketio, cfg, db, allow, h):
         if invites:
             log.info("Expired %d group invite(s)", invites)
         # allowlist edits made by hand: out of every group, invites gone
-        for login in db.g_all_member_logins():
+        for login in db.g_all_member_logins() | db.g_invite_logins():
             if not allow.is_allowed(login):
                 on_user_removed(login)
         with typing_lock:

@@ -1397,9 +1397,21 @@ class Database:
             return conn.execute("DELETE FROM group_invites WHERE id = ? AND invitee_login = ?",
                                 (inv_id, login)).rowcount > 0
 
-    def g_delete_invites_to(self, login: str) -> int:
+    def g_delete_invites_of(self, login: str) -> list[str]:
+        """Delete every pending invite sent TO or BY login (they're off the
+        guest list). Returns the other people whose invites were deleted,
+        so their invite cards can be refreshed."""
         with self.tx() as conn:
-            return conn.execute("DELETE FROM group_invites WHERE invitee_login = ?", (login,)).rowcount
+            others = [r[0] for r in conn.execute(
+                "SELECT DISTINCT invitee_login FROM group_invites WHERE inviter_login = ? AND invitee_login != ?",
+                (login, login))]
+            conn.execute("DELETE FROM group_invites WHERE invitee_login = ? OR inviter_login = ?", (login, login))
+            return others
+
+    def g_invite_logins(self) -> set[str]:
+        """Everyone with a pending invite, sent or received."""
+        with self.tx() as conn:
+            return {lg for r in conn.execute("SELECT inviter_login, invitee_login FROM group_invites") for lg in r}
 
     # messages
 

@@ -418,6 +418,37 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM group_members WHERE login = ?", (DAVE,)).fetchone()[0], 0)
         self.assertIn("dave was removed", self.system_lines(alice, gid))
 
+    def test_allowlist_removal_deletes_invites_they_sent(self):
+        alice, bob, carol, dave, admin = (self.client(x) for x in (ALICE, BOB, CAROL, DAVE, ADMIN))
+        gid = self.create(alice, invite=(BOB,))
+        self.accept(bob)
+        # Bob invites Carol and Dave, then leaves the group himself (so he's in no group)
+        self.assertTrue(bob.emit("g_invite", {"group": gid, "uids": [self.uid(bob, CAROL), self.uid(bob, DAVE)]},
+                                 callback=True)["ok"])
+        alice.emit("g_invite", {"group": gid, "uids": [self.uid(alice, MALLORY)]}, callback=True)   # not Bob's
+        self.assertEqual(len(carol.emit("g_list", callback=True)["invites"]), 1)
+        carol.get_received()
+        self.assertTrue(admin.emit("admin_remove_user", {"login": BOB}, callback=True)["ok"])
+        db = sqlite3.connect(self.cfg.db_path)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM group_invites WHERE inviter_login = ?", (BOB,)).fetchone()[0], 0)
+        self.assertEqual(carol.emit("g_list", callback=True)["invites"], [])
+        self.assertEqual(dave.emit("g_list", callback=True)["invites"], [])
+        self.assertIn("g_invites_changed", [n for n, _ in self.events(carol)])   # her card refreshes live
+        self.assertEqual(len(self.client(MALLORY).emit("g_list", callback=True)["invites"]), 1)   # Alice's stays
+
+        # the same when the allowlist file is edited by hand and the inviter is in no group
+        self.assertTrue(carol.emit("g_invite", {"group": gid, "uids": [self.uid(carol, DAVE)]}, callback=True)["error"]
+                        == "not_found")   # Carol isn't a member
+        self.assertTrue(alice.emit("g_invite", {"group": gid, "uids": [self.uid(alice, CAROL)]}, callback=True)["ok"])
+        self.accept(carol)
+        self.assertTrue(carol.emit("g_invite", {"group": gid, "uids": [self.uid(carol, DAVE)]}, callback=True)["ok"])
+        self.assertTrue(carol.emit("g_leave", {"group": gid}, callback=True)["ok"])
+        self.assertEqual(len(dave.emit("g_list", callback=True)["invites"]), 1)
+        (self.tmp / "allowlist.txt").write_text(f"{ALICE}\n{DAVE}\n{MALLORY}\n")
+        self.assertTrue(self.wait(lambda: db.execute("SELECT COUNT(*) FROM group_invites WHERE inviter_login = ?",
+                                                     (CAROL,)).fetchone()[0] == 0, timeout=8))
+        self.assertEqual(dave.emit("g_list", callback=True)["invites"], [])
+
     def accept_after_invite(self, inviter, gid, login):
         self.assertTrue(inviter.emit("g_invite", {"group": gid, "uids": [self.uid(inviter, login)]}, callback=True)["ok"])
         c = self.client(login)
