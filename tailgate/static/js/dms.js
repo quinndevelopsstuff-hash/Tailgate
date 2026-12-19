@@ -144,7 +144,7 @@
     ui.avatar.textContent = T.initials(h.other_name);
     ui.avatar.style.setProperty("background", T.colorFor(h.other));
     let banner = "";
-    if (h.removed) banner = h.other_name + " was removed from Tailgate. You can still read this conversation, but you can't reply.";
+    if (h.removed) banner = h.other_name + " was removed from Orbit. You can still read this conversation, but you can't reply.";
     else if (!h.can_send) banner = "You can't message " + h.other_name + " right now.";
     ui.sub.textContent = h.removed ? "user removed" : "";
     ui.banner.textContent = banner;

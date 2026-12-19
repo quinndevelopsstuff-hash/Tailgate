@@ -56,7 +56,7 @@
     });
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).then((r) => {
       reg = r;
-      clearNotifications();   // opening the app clears Tailgate's notifications
+      clearNotifications();   // opening the app clears Orbit's notifications
       refresh();
     }).catch(() => { /* push just stays unavailable */ });
   }
@@ -85,7 +85,7 @@
     ui.enable.disabled = !publicKey;
     ui.on.hidden = !subscribed;
     if (!subscribed && Notification.permission === "denied") {
-      say("Notifications are turned off for Tailgate. Turn them on in the iPhone Settings app, under Notifications, then Tailgate.");
+      say("Notifications are turned off for Orbit. Turn them on in the iPhone Settings app, under Notifications, then Orbit.");
     }
   }
 
@@ -129,7 +129,7 @@
     try { perm = await Notification.requestPermission(); } catch (_) { perm = Notification.permission; }
     if (perm !== "granted") {
       say(perm === "denied"
-        ? "Notifications are turned off for Tailgate. Turn them on in the iPhone Settings app, under Notifications, then Tailgate."
+        ? "Notifications are turned off for Orbit. Turn them on in the iPhone Settings app, under Notifications, then Orbit."
         : "Notifications weren't allowed.");
       return;
     }
@@ -167,7 +167,7 @@
     socket.timeout(8000).emit("push_test", (err, res) => {
       if (err || !res) { say("Couldn't send. Check your connection."); return; }
       if (!res.ok) { say(res.error === "rate_limited" ? "Wait a few seconds and try again." : "Turn on notifications first."); return; }
-      say("Sent. Close Tailgate now; it arrives in about " + res.delay + " seconds.");
+      say("Sent. Close Orbit now; it arrives in about " + res.delay + " seconds.");
     });
   });
 

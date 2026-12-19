@@ -103,7 +103,7 @@
   // If the app gets installed while this tab is open, tell them to switch.
   window.addEventListener("appinstalled", () => {
     const lead = document.querySelector(".install-lead");
-    if (lead) lead.textContent = "Installed. Open Tailgate from your Home Screen or app list.";
+    if (lead) lead.textContent = "Installed. Open Orbit from your Home Screen or app list.";
   });
 
   // No exemptions (not even the admin): in a browser tab it's the install
@@ -115,7 +115,7 @@
   if (allowed) loadScripts();
   else showInstallPage();
 
-  /* ---------- Hidden debug panel: tap the "Tailgate" wordmark 5 times ---------- */
+  /* ---------- Hidden debug panel: tap the "Orbit" wordmark 5 times ---------- */
 
   const panel = document.getElementById("debug-panel");
   const list = document.getElementById("debug-list");

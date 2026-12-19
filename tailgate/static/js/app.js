@@ -70,7 +70,7 @@
     forbidden: "Only the person who made it can do that.",
     bad_request: "That didn't look right. Check it and try again.",
     rules: "Please agree to the house rules first.",
-    user_removed: "This person isn't on Tailgate anymore.",
+    user_removed: "This person isn't on Orbit anymore.",
     cant_message: "You can't message this person.",
     blocked: "You've blocked this person. Unblock them in the menu.",
   };
@@ -1352,7 +1352,7 @@
   });
   socket.on("removed", () => {
     state.blocked = true;
-    showStatus("You've been removed from Tailgate.");
+    showStatus("You've been removed from Orbit.");
   });
 
   socket.on("connect_error", (err) => {
@@ -1388,9 +1388,9 @@
   });
 
   // ---------- tabs ----------
-  const TITLES = { "pane-chat": "Tailgate", "pane-dms": "DMs", "pane-stories": "Stories", "pane-files": "Files" };
+  const TITLES = { "pane-chat": "Orbit", "pane-dms": "DMs", "pane-stories": "Stories", "pane-files": "Files" };
   function showPane(paneId) {
-    els.title.textContent = TITLES[paneId] || "Tailgate";
+    els.title.textContent = TITLES[paneId] || "Orbit";
     for (const t of document.querySelectorAll(".tab")) {
       const active = t.dataset.pane === paneId;
       t.classList.toggle("active", active);

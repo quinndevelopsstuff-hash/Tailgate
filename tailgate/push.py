@@ -41,10 +41,10 @@ QUEUE_MAX = 500
 
 # The ONLY things a notification can say. Fixed strings, no placeholders.
 PAYLOADS = {
-    "dm":    {"title": "Tailgate", "body": "New DM",                  "tag": "tg-dm",    "url": "/#dms"},
-    "chat":  {"title": "Tailgate", "body": "New message in the chat", "tag": "tg-chat",  "url": "/#chat"},
-    "story": {"title": "Tailgate", "body": "New story",               "tag": "tg-story", "url": "/#stories"},
-    "test":  {"title": "Tailgate", "body": "Test notification",       "tag": "tg-test",  "url": "/#chat"},
+    "dm":    {"title": "Orbit", "body": "New DM",                  "tag": "tg-dm",    "url": "/#dms"},
+    "chat":  {"title": "Orbit", "body": "New message in the chat", "tag": "tg-chat",  "url": "/#chat"},
+    "story": {"title": "Orbit", "body": "New story",               "tag": "tg-story", "url": "/#stories"},
+    "test":  {"title": "Orbit", "body": "Test notification",       "tag": "tg-test",  "url": "/#chat"},
 }
 URGENCY = {"dm": "high", "chat": "normal", "story": "normal", "test": "high"}
 

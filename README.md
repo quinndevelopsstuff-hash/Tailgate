@@ -1,6 +1,8 @@
-# Tailgate
+# Orbit
 
 A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. In its last hours a message slowly fades ("cooling embers"), and then it's deleted for real.
+
+Internally the code, service and config are still named tailgate; that's intentional.
 
 **What it does:**
 - Live group chat with iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
@@ -16,7 +18,7 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
 - An admin page for deleting messages, files and stories, handling reported DMs, and managing the guest list. The admin can't read DMs.
 - **Notifications:** optional web push for new DMs (on by default once enabled), group messages and stories (off by default). Notifications never contain what was said, who said it, file names or anything else: just "New DM", "New message in the chat" or "New story".
-- **Home Screen app only:** everyone, the admin included, adds Tailgate to their Home Screen and opens it from there. In a normal browser tab they get an "Install Tailgate" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
+- **Home Screen app only:** everyone, the admin included, adds Orbit to their Home Screen and opens it from there. In a normal browser tab they get an "Install Orbit" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
 
 - **Stack:** Python, Flask and Flask-SocketIO (threading mode with simple-websocket), SQLite, systemd. No Docker, no build step.
 - **Auth:** your Tailscale identity. There are no passwords. `tailscale serve` adds a `Tailscale-User-Login` header, and the app checks it against an allowlist.
@@ -25,14 +27,14 @@ A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberr
 ## How access works
 
 ```
-iPhone ──tailnet──▶ tailscale serve (:10443, HTTPS) ──▶ 127.0.0.1:8710 (Tailgate)
+iPhone ──tailnet──▶ tailscale serve (:10443, HTTPS) ──▶ 127.0.0.1:8710 (Orbit)
                        adds Tailscale-User-Login / -Name
 ```
 
-- Tailgate **always binds to 127.0.0.1**, and you can't change that in config. The only way in is through `tailscale serve`, so nobody on your LAN can connect directly and forge the identity headers.
+- Orbit **always binds to 127.0.0.1**, and you can't change that in config. The only way in is through `tailscale serve`, so nobody on your LAN can connect directly and forge the identity headers.
 - The login header is checked on every page load and on every Socket.IO connection. It's checked again on every chat event, and a watchdog re-checks everyone who's connected every 3 seconds. So when you remove someone, from the Admin page or by editing `allowlist.txt`, they're cut off immediately.
 - If someone isn't on the allowlist, they see a "not on the guest list" page that shows their exact login, so you can add them.
-- If the identity header doesn't arrive at all, Tailgate shows a page listing the header **names** it did receive (never values). Use it to debug shared-node users. Note that Tailscale sends no user identity for traffic from *tagged* devices.
+- If the identity header doesn't arrive at all, Orbit shows a page listing the header **names** it did receive (never values). Use it to debug shared-node users. Note that Tailscale sends no user identity for traffic from *tagged* devices.
 
 ## Setup on the Pi
 
@@ -120,7 +122,7 @@ tailscale serve status
 
 The status output shows the URL, which looks like `https://fivepi.<your-tailnet>.ts.net:10443`.
 
-**8. Tell Tailgate who you are.** Open that URL on your phone. You'll get the "not on the guest list" page, and it shows your exact Tailscale login. Then edit the config:
+**8. Tell Orbit who you are.** Open that URL on your phone. You'll get the "not on the guest list" page, and it shows your exact Tailscale login. Then edit the config:
 
 ```bash
 nano config.toml
@@ -137,24 +139,24 @@ Then restart:
 sudo systemctl restart tailgate
 ```
 
-Reload on your phone. In Safari you'll see the install page: add Tailgate to your Home Screen like everyone else (see the next section). Only the admin page (`/admin`) works in a normal browser tab.
+Reload on your phone. In Safari you'll see the install page: add Orbit to your Home Screen like everyone else (see the next section). Only the admin page (`/admin`) works in a normal browser tab.
 
-### Add Tailgate to your Home Screen (everyone)
+### Add Orbit to your Home Screen (everyone)
 
-Tailgate only runs as a Home Screen app. Opened in a normal browser tab, it shows an **Install Tailgate** page instead of the chat. Send friends these steps along with the link.
+Orbit only runs as a Home Screen app. Opened in a normal browser tab, it shows an **Install Orbit** page instead of the chat. Send friends these steps along with the link.
 
 **iPhone or iPad:**
 
 1. Open the link in **Safari**. Other iPhone browsers (Chrome, Firefox, the Google app, in-app browsers) can't install it; the install page offers a **Copy link** button to paste into Safari.
 2. Tap the **Share** button (the square with an arrow pointing up). On iPhone it's in the bottom toolbar; tap **⋯** first if you don't see it.
 3. Scroll down and tap **Add to Home Screen**, then **Add**.
-4. Close Safari and open **Tailgate** from the Home Screen. Use that icon from now on.
+4. Close Safari and open **Orbit** from the Home Screen. Use that icon from now on.
 
-**Android:** open the link in Chrome and tap **Install Tailgate** on the install page. If there's no button, open Chrome's **⋮** menu, tap **Install app** (or **Add to Home screen**), then open Tailgate from the Home Screen.
+**Android:** open the link in Chrome and tap **Install Orbit** on the install page. If there's no button, open Chrome's **⋮** menu, tap **Install app** (or **Add to Home screen**), then open Orbit from the Home Screen.
 
-**Computer:** open the link in Chrome or Edge and click the install icon at the right end of the address bar (or the browser menu, then **Install Tailgate**). It opens in its own window.
+**Computer:** open the link in Chrome or Edge and click the install icon at the right end of the address bar (or the browser menu, then **Install Orbit**). It opens in its own window.
 
-If a gap ever shows up at the top or bottom of the app on an iPhone, tap the orange **Tailgate** title 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
+If a gap ever shows up at the top or bottom of the app on an iPhone, tap the orange **Orbit** title 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
 
 The install page is a convenience, not a lock. Who gets in is still decided only by Tailscale and the guest list.
 
@@ -162,14 +164,14 @@ The install page is a convenience, not a lock. Who gets in is still decided only
 
 Notifications need iOS 16.4 or newer and the Home Screen app **added from Safari**. A shortcut from another browser can't get them. To turn them on:
 
-1. Open Tailgate from the Home Screen.
+1. Open Orbit from the Home Screen.
 2. Tap the person icon, then **Enable notifications**, then **Allow** when iOS asks.
 3. Choose what to be notified about: **Direct messages to me** (on), **Group chat messages** (off) and **New stories** (off).
-4. Tap **Send test notification** and close Tailgate. It arrives in about 5 seconds.
+4. Tap **Send test notification** and close Orbit. It arrives in about 5 seconds.
 
-Each phone or computer is turned on separately. **Turn off notifications** turns it off for that device only. If iOS never asked, or you tapped Don't Allow, turn it on in the iPhone Settings app under **Notifications**, then **Tailgate**.
+Each phone or computer is turned on separately. **Turn off notifications** turns it off for that device only. If iOS never asked, or you tapped Don't Allow, turn it on in the iPhone Settings app under **Notifications**, then **Orbit**.
 
-Notifications are deliberately empty: just "New DM", "New message in the chat" or "New story". Nothing about who wrote what. You don't get one while Tailgate is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Tailgate on the right tab, and the app then loads the real messages over Tailscale as usual.
+Notifications are deliberately empty: just "New DM", "New message in the chat" or "New story". Nothing about who wrote what. You don't get one while Orbit is open on screen, and a burst of messages gives you one notification, not ten. Tapping one opens Orbit on the right tab, and the app then loads the real messages over Tailscale as usual.
 
 **The Pi must be able to reach Apple's push service.** Notifications go from the Pi to Apple (or Google/Mozilla for other phones), not over Tailscale. Your Pi uses its own Unbound DNS with a blocklist, so check the name resolves:
 
@@ -210,7 +212,7 @@ journalctl -u tailgate | grep tailgate.push | tail -20
    timedatectl | grep -i synchronized
    ```
 
-3. **The phone's subscription.** A phone that subscribed against a different server key keeps getting rejected. On the phone, open the menu, tap **Turn off notifications**, then **Enable notifications** again. (Tailgate now detects this on its own and shows **Enable notifications** again.)
+3. **The phone's subscription.** A phone that subscribed against a different server key keeps getting rejected. On the phone, open the menu, tap **Turn off notifications**, then **Enable notifications** again. (Orbit now detects this on its own and shows **Enable notifications** again.)
 
 Then tap **Send test notification** and close the app.
 
@@ -224,7 +226,7 @@ If a friend gets the **"No Tailscale identity"** page instead, `tailscale serve`
 
 ### House rules
 
-Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their first visit. They have to tap **I agree** before they can post or react. Anyone can re-read the rules later: tap the person icon, then **House rules**.
+Everyone sees a full-screen "Welcome to Orbit" card with the rules on their first visit. They have to tap **I agree** before they can post or react. Anyone can re-read the rules later: tap the person icon, then **House rules**.
 
 - To change the wording, edit `rules.md`:
 
@@ -243,6 +245,16 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   sudo systemctl restart tailgate
   ```
 
+### Upgrading to the Orbit name
+
+The app is now called **Orbit** everywhere people can see it: the title, the install page, the welcome card, the admin page, the Home Screen name and the notification title. Nothing internal changed (the `tailgate` folder, `tailgate.service`, the `TAILGATE_*` variables, `config.toml` and the database), so the house rules version stays the same and nobody has to agree again. Pull and restart:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+iOS keeps the old Home Screen label and icon until each person removes Orbit from their Home Screen and adds it again (then taps **Enable notifications** again if they had them on).
+
 ### Upgrading from Phase 7 (the "+" menu)
 
 Phase 8 adds the composer's **+** menu, a new header row and a new app icon. No new dependencies. The database upgrades itself on startup (new columns, plus tables for chat attachments and votes). Run:
@@ -254,7 +266,7 @@ cd ~/tailgate && git pull && sudo systemctl restart tailgate
 Things to know:
 
 - **The admin no longer gets the app in a browser tab.** `admin_browser_ok` is gone: in Safari the admin gets the install page like everyone else, and only `/admin` works in a tab. If your `config.toml` still has an `admin_browser_ok` line, it's ignored; you can delete it. `require_standalone` is the one switch left.
-- **Chat attachments count toward each person's Files quota** (1 GB per file, 1.5 GB per person, together with the Files tab) and live in a new `chat/` folder inside the upload folder, which Tailgate creates.
+- **Chat attachments count toward each person's Files quota** (1 GB per file, 1.5 GB per person, together with the Files tab) and live in a new `chat/` folder inside the upload folder, which Orbit creates.
 - **New house rule.** The rules now include "7. View-once photos can still be screenshotted." and the default rules version is 3. If you use the example rules unchanged, copy them over; if you keep your own `rules.md`, add the line yourself:
 
   ```bash
@@ -275,8 +287,8 @@ Things to know:
   sudo systemctl restart tailgate
   ```
 
-- **Microphone.** Voice messages need the microphone, so Tailgate's `Permissions-Policy` header now allows `microphone=(self)` (this site only; camera, location and payment stay blocked). iPhone asks "Allow microphone?" the first time someone records. If they said no, they can turn it back on in the iPhone's Settings (Safari → Microphone, or Settings → Tailgate for the Home Screen app, depending on the iOS version).
-- **New app icon.** iOS caches Home Screen icons, so everyone has to delete Tailgate from their Home Screen and add it again to see the new "Friends" icon (then tap **Enable notifications** again if they had it on).
+- **Microphone.** Voice messages need the microphone, so Orbit's `Permissions-Policy` header now allows `microphone=(self)` (this site only; camera, location and payment stay blocked). iPhone asks "Allow microphone?" the first time someone records. If they said no, they can turn it back on in the iPhone's Settings (Safari → Microphone, or Settings → Orbit for the Home Screen app, depending on the iOS version).
+- **New app icon.** iOS caches Home Screen icons, so everyone has to delete Orbit from their Home Screen and add it again to see the new "Friends" icon (then tap **Enable notifications** again if they had it on).
 
 ### Upgrading from Phase 6 (the new look)
 
@@ -286,7 +298,7 @@ Phase 7 only changes the look (front-end files and icons). No new dependencies, 
 cd ~/tailgate && git pull && sudo systemctl restart tailgate
 ```
 
-Friends just close and reopen the app. iOS keeps the Home Screen icon and splash color it saw when the app was added, so to pick up the new charcoal icon background, delete the icon and add Tailgate to the Home Screen again (then tap **Enable notifications** again if they had it on).
+Friends just close and reopen the app. iOS keeps the Home Screen icon and splash color it saw when the app was added, so to pick up the new charcoal icon background, delete the icon and add Orbit to the Home Screen again (then tap **Enable notifications** again if they had it on).
 
 ### Upgrading from Phase 5 (notifications)
 
@@ -300,7 +312,7 @@ cd ~/tailgate && git pull && .venv/bin/pip install -r requirements.txt
 sudo systemctl restart tailgate
 ```
 
-On first start Tailgate creates `data/vapid_private.pem` (the key pair push services use to recognize your server) and `data/user_id.key` (for the anonymous user ids). Both are `0600`, gitignored, and reused forever, so don't delete them: losing the VAPID key turns off everyone's notifications until they enable them again. They're in the data folder, so back them up with it.
+On first start Orbit creates `data/vapid_private.pem` (the key pair push services use to recognize your server) and `data/user_id.key` (for the anonymous user ids). Both are `0600`, gitignored, and reused forever, so don't delete them: losing the VAPID key turns off everyone's notifications until they enable them again. They're in the data folder, so back them up with it.
 
 **Set a real contact for the push services (required for iPhones).** It goes into every push request. Apple rejects pushes whose contact is a placeholder like the default `mailto:admin@example.invalid`, and the log shows `Push rejected (403, reason: BadJwtToken)`. Use your own address in place of the example:
 
@@ -322,7 +334,7 @@ cd ~/tailgate && git pull
 sudo systemctl restart tailgate
 ```
 
-From now on everyone has to open Tailgate from their Home Screen; a browser tab shows the install page. Tell friends before you restart, and send them the steps in "Add Tailgate to your Home Screen". Anyone who already added it should delete the old icon and add it again, so it picks up the new icons and settings. The new `[app]` settings default to on; to turn the requirement off, add this section to `config.toml`:
+From now on everyone has to open Orbit from their Home Screen; a browser tab shows the install page. Tell friends before you restart, and send them the steps in "Add Orbit to your Home Screen". Anyone who already added it should delete the old icon and add it again, so it picks up the new icons and settings. The new `[app]` settings default to on; to turn the requirement off, add this section to `config.toml`:
 
 ```bash
 printf '\n[app]\nrequire_standalone = false\n' >> config.toml && sudo systemctl restart tailgate
@@ -438,7 +450,7 @@ Photos and videos sent in a chat get the same cleanup as stories: photos are re-
 
 View-once photos get the same stripping. Voice messages are recorded as AAC in an MP4 file on iPhone (WebM/Opus elsewhere); the server checks their length with `ffprobe`, refuses anything over 2 minutes, and copies the audio without metadata (`ffmpeg -map_metadata -1 -c copy`, no re-encode). Doodles are PNGs made in the browser; the server decodes them with Pillow (decompression-bomb guard on) and saves a fresh PNG.
 
-**Microphone permission:** voice messages are the only thing that uses the microphone. Tailgate's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
+**Microphone permission:** voice messages are the only thing that uses the microphone. Orbit's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
 
 ## Configuration
 
@@ -476,7 +488,7 @@ Environment variables:
 
 - `TAILGATE_DATA_DIR`: where the database lives. The default is `./data`, which is gitignored.
 - `TAILGATE_CONFIG`: path to `config.toml`.
-- `TAILGATE_UPLOAD_DIR`: the upload folder on the HDD. Overrides `uploads.dir`. The folder must already exist, otherwise uploads are disabled (chat keeps working). Tailgate creates `files/`, `stories/`, `chat/` and `tmp/` inside it.
+- `TAILGATE_UPLOAD_DIR`: the upload folder on the HDD. Overrides `uploads.dir`. The folder must already exist, otherwise uploads are disabled (chat keeps working). Orbit creates `files/`, `stories/`, `chat/` and `tmp/` inside it.
 
 ## Test plan
 
@@ -484,7 +496,7 @@ Do all of this after setup.
 
 **A. From your phone**
 
-1. Add Tailgate to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the large orange **Tailgate** title, the **ONLINE** pill with your initials and `1` under it, and the floating tab bar (Chat / DMs / Stories / Files, with only the current tab's name showing).
+1. Add Orbit to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Orbit** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the large orange **Orbit** title, the **ONLINE** pill with your initials and `1` under it, and the floating tab bar (Chat / DMs / Stories / Files, with only the current tab's name showing).
 2. Send a message. It should appear in a blue bubble, with a timestamp such as `Today 7:42 PM` above it. There's no countdown on bubbles: long-press it and the menu's last line says `Expires in 23h`.
 3. Tap the **ONLINE** pill to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
@@ -564,7 +576,7 @@ Use two devices, for example your phone plus a laptop, or a friend.
 
 **G. Long-press on iPhone**
 
-1. Long-press a message bubble. Only Tailgate's reaction menu should appear. The page shouldn't turn blue with a text selection, and there shouldn't be an iOS Copy/Look Up callout or a gray tap flash.
+1. Long-press a message bubble. Only Orbit's reaction menu should appear. The page shouldn't turn blue with a text selection, and there shouldn't be an iOS Copy/Look Up callout or a gray tap flash.
 2. Long-press the header, the tab bar and empty space in the chat. Nothing should get selected.
 3. Tap the message box, type something, then long-press inside it. You should get the normal iOS cursor and Select/Paste menu. Paste some text and send it.
 
@@ -670,7 +682,7 @@ Use two devices signed in as two different friends (for example your phone and a
 
 Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer). The admin login works for every step.
 
-1. **Install page, no chat.** Open the link in Safari. You get the **Install Tailgate** page with the orange flame and the Share → Add to Home Screen steps. No messages, names or online count appear anywhere. Optional: open it in Chrome on the iPhone and you get "Open this link in Safari" with **Copy link**.
+1. **Install page, no chat.** Open the link in Safari. You get the **Install Orbit** page with the orange flame and the Share → Add to Home Screen steps. No messages, names or online count appear anywhere. Optional: open it in Chrome on the iPhone and you get "Open this link in Safari" with **Copy link**.
 2. **The app works.** Add it to the Home Screen and open it from the icon. You get the rules card (if you haven't agreed yet) and then the chat. Send a message, react, open DMs, Stories and Files.
 3. **No gaps.** The frosted header runs up under the status bar and the Dynamic Island, with the large title just below it. There's no dead band at the top and the bottom isn't cut off. If it looks wrong, tap the title 5 times and note the numbers: `100vh` should equal `screen.height`.
 4. **Tab bar.** The floating glass tab bar sits just above the home indicator, and the composer floats just above the tab bar. Neither covers the newest message.
@@ -678,17 +690,18 @@ Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer). The adm
 6. **No accidental zoom.** Double-tap a message or the header: nothing zooms. Tap the message box: the page doesn't zoom in.
 7. **Pinch-zoom still works.** Pinch out on the chat: it zooms. Pinch back in.
 8. **Admin in Safari.** As the admin, open the link in a normal Safari tab: you get the install page, not the app. Open the link with `/admin` at the end in Safari: the admin page works and scrolls there. It also works from inside the Home Screen app (person icon, then **Admin**).
+9. **New name and icon.** The iPhone Home Screen label ("Orbit") and icon only update after removing and re-adding the app: press and hold the old icon, **Remove App** → **Delete from Home Screen**, then add it again from Safari. Until then the old label and icon stay, even though the app inside already says Orbit. Turn notifications back on afterwards if you had them on.
 
 **M. Notifications**
 
-Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a friend (call them device 2), and a second device for sending (device 1).
+Use an iPhone on iOS 16.4+ with Orbit added from Safari, signed in as a friend (call them device 2), and a second device for sending (device 1).
 
-1. **Test notification with the app closed.** On device 2 tap the person icon, then **Enable notifications**, then **Allow**. Tap **Send test notification**, then swipe Tailgate away to close it. Within about 5 seconds "Tailgate: Test notification" appears.
-2. **A DM arrives with Tailscale off and says nothing.** On device 2, close Tailgate and turn **Tailscale off**. From device 1, send device 2 a DM. Device 2 gets a notification that says only **Tailgate**, **New DM**: no name, no text. (It comes through Apple, so it doesn't need Tailscale. Tapping it opens Tailgate, which needs Tailscale back on to load the message.) Turn Tailscale back on.
-3. **Nothing while the app is open.** Keep Tailgate open on screen on device 2 and send it a DM from device 1: no notification. Lock the phone or switch apps and send another: it arrives.
+1. **Test notification with the app closed.** On device 2 tap the person icon, then **Enable notifications**, then **Allow**. Tap **Send test notification**, then swipe Orbit away to close it. Within about 5 seconds "Orbit: Test notification" appears.
+2. **A DM arrives with Tailscale off and says nothing.** On device 2, close Orbit and turn **Tailscale off**. From device 1, send device 2 a DM. Device 2 gets a notification that says only **Orbit**, **New DM**: no name, no text. (It comes through Apple, so it doesn't need Tailscale. Tapping it opens Orbit, which needs Tailscale back on to load the message.) Turn Tailscale back on.
+3. **Nothing while the app is open.** Keep Orbit open on screen on device 2 and send it a DM from device 1: no notification. Lock the phone or switch apps and send another: it arrives.
 4. **Group and story toggles.** With **Group chat messages** off, a group message from device 1 gives device 2 no notification. Turn it on, close the app, and send another: "New message in the chat". Do the same with **New stories** and a story: "New story". Send 5 group messages quickly: one notification, not five.
 5. **Blocking.** If device 2 blocks device 1's person, nothing device 1 sends notifies device 2. Unblock afterwards.
-6. **The badge.** With an unread DM, the Tailgate icon shows a badge with the number of unread conversations. Read it, and the badge goes away.
+6. **The badge.** With an unread DM, the Orbit icon shows a badge with the number of unread conversations. Read it, and the badge goes away.
 7. **Removing a user stops their pushes.** On the Admin page, remove device 2's person. The log shows `Deleted 1 push subscription(s) of a removed user`, and nothing more is sent to that phone. This counts the subscriptions left for them (should print 0; put their login in place of the example):
 
    ```bash
@@ -696,7 +709,7 @@ Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a frien
    ```
 
    Add them back afterwards; they'll need to tap **Enable notifications** again.
-8. **A dead subscription gets deleted.** Enable notifications on a phone, then delete the Tailgate icon from its Home Screen (that kills its subscription), and send that person a DM. Apple answers 410, and the log shows `Push subscription gone (410); deleted it`. The count above drops by one.
+8. **A dead subscription gets deleted.** Enable notifications on a phone, then delete the Orbit icon from its Home Screen (that kills its subscription), and send that person a DM. Apple answers 410, and the log shows `Push subscription gone (410); deleted it`. The count above drops by one.
 9. **Automated check.** The repo has a unit test that sends a DM, a group message, a file and a story with distinctive text, a nickname and a filename, captures every push payload, and checks that none of them (and no login or conversation id) appear in it. It also checks blocks, visibility, bursts, 410 handling and refused endpoints. No network needed:
 
    ```bash
@@ -707,7 +720,7 @@ Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a frien
 
 Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 
-1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Tailgate** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
+1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Orbit** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
 2. **Glass.** Scroll the chat up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
 3. **Bubbles.** Send three quick messages: they stack 3px apart, and only the last one has the small corner (bottom right for yours, bottom left for friends'). A friend's name shows once above their group. After a 30-minute gap there's a centered timestamp such as `Today 7:42 PM`.
 4. **Composer and tabs.** The **+** button opens the + menu (see test plan O). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
@@ -734,7 +747,7 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 
 10. **Voice message.** Tap **Voice message**. The first time, allow the microphone. Talk for a few seconds, tap **Send**: both phones get a player with the right length. Record again and tap **Cancel**: nothing is sent. Hold **Voice message** in the menu, talk, let go: it sends. Let one run: at 2:00 it stops and sends by itself.
 11. **Doodle.** Tap **Doodle**, draw in two colors and both sizes, **Undo** once, **Send**. It shows inline like a photo; tap for full screen.
-12. **New icon.** Delete Tailgate from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
+12. **New icon.** Delete Orbit from the Home Screen and add it again: the icon is three overlapping circles with a small orange dot.
 13. **House rules.** With `version = 3`, everyone sees the rules once more, with "View-once photos can still be screenshotted." at the end.
 14. **Automated checks.** `tests/test_part_b.py` covers view once (exactly one fetch per recipient, HEAD and Range refused, no fetch for the sender or anyone outside the DM, the file deleted once everyone has opened it), voice length checks (over 2 minutes is refused, also for files without a duration header) and doodle checks (decompression bombs, oversized and non-PNG images refused). `tests/test_plus_menu.py` covers validation, one vote per person, creator-only close, server-made dice, fuse clamping and on-time deletion, metadata stripping, the decompression-bomb guard, and forged requests from someone outside a DM (history, vote, answer, close, post, upload, download with GET, HEAD and Range):
 
@@ -775,7 +788,7 @@ Use two phones in the Home Screen app (device 1 and device 2), plus a third pers
 - **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
 - **Logins never reach other people's browsers.** Everywhere a user shows up (presence, the hello `users` map, messages, replies, reactions, seen-by, typing, DM lists and contacts, block lists, files, stories) the browser gets an opaque user id plus the display name. The id is an HMAC of the login with a secret key in `data/user_id.key`, so it's stable but can't be turned back into an email address, not even by guessing. Ids sent by a browser (to start a DM, block or unblock) only resolve to people on the guest list. Removed users aren't sent to clients. Only the admin page shows logins.
 - **DM reports expire with the message.** A report's copy of a message is deleted no later than the reported message itself would have been.
-- **Notifications carry no content.** The server builds every push payload from fixed constants: the title "Tailgate", one of a few fixed bodies, a fixed tag, a fixed URL (`/#dms`, `/#chat` or `/#stories`, no ids) and an expiry time. No text, names, nicknames, logins, file names, story details, conversation ids or counts. The service worker also whitelists those strings, and every push it gets shows a notification (Safari revokes subscriptions that get silent pushes). So all "should this person be notified?" decisions happen on the server: never the sender, never across a block, never a removed user (their subscriptions are deleted), and not while all of the person's open Tailgate windows are visible.
+- **Notifications carry no content.** The server builds every push payload from fixed constants: the title "Orbit", one of a few fixed bodies, a fixed tag, a fixed URL (`/#dms`, `/#chat` or `/#stories`, no ids) and an expiry time. No text, names, nicknames, logins, file names, story details, conversation ids or counts. The service worker also whitelists those strings, and every push it gets shows a notification (Safari revokes subscriptions that get silent pushes). So all "should this person be notified?" decisions happen on the server: never the sender, never across a block, never a removed user (their subscriptions are deleted), and not while all of the person's open Orbit windows are visible.
 - **Push subscriptions can only point at real push services** (`web.push.apple.com`, `fcm.googleapis.com`, Mozilla, Windows) over HTTPS, so a subscription can't make the Pi call an internal or arbitrary URL. Endpoints and keys stay server-side and are never logged; on a 403 only the push service's reason code is logged. Sending runs on a background worker with a 5-second timeout, so a slow push service never holds up chat.
 - **VAPID keys** are generated once into `data/vapid_private.pem` (`0600`) and reused across restarts. Each push's token has a configurable `sub` contact and expires 6 hours ahead.
 - The service worker is served from `/sw.js` (scope `/`, `Cache-Control: no-cache`) and only handles pushes and notification taps. The CSP gains `worker-src 'self'` and nothing else.
@@ -809,4 +822,4 @@ tailgate.service   systemd unit template
 
 ## Icons
 
-`tailgate/static/icons/icon.svg` ("Friends": three overlapping circles and a small orange dot on a charcoal `#1C1C1E` rounded square, 180×180) is the source for the app icon and the favicon. `icon-192.png` and `icon-512.png` were rendered from it with a headless browser; `apple-touch-icon.png` (180px) is the same art on a square background, since iOS rounds the corners itself. `icon-maskable.svg` is the same art at 80% on a full-bleed background, so it stays inside Android's safe zone; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. iOS caches Home Screen icons: after changing the icon, people have to remove Tailgate from their Home Screen and add it again. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).
+`tailgate/static/icons/icon.svg` ("Friends": three overlapping circles and a small orange dot on a charcoal `#1C1C1E` rounded square, 180×180) is the source for the app icon and the favicon. `icon-192.png` and `icon-512.png` were rendered from it with a headless browser; `apple-touch-icon.png` (180px) is the same art on a square background, since iOS rounds the corners itself. `icon-maskable.svg` is the same art at 80% on a full-bleed background, so it stays inside Android's safe zone; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. iOS caches Home Screen icons: after changing the icon, people have to remove Orbit from their Home Screen and add it again. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).

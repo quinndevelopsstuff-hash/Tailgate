@@ -175,7 +175,7 @@
       if (mine.stopWhenReady) stopVoice(true);
     }).catch(() => {
       endVoice();
-      T.showStatus("Tailgate can't use the microphone. Allow it in Settings, then try again.", 4000);
+      T.showStatus("Orbit can't use the microphone. Allow it in Settings, then try again.", 4000);
     });
   }
   function tickVoice(r) {

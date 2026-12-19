@@ -9,7 +9,7 @@
  */
 "use strict";
 
-const TITLE = "Tailgate";
+const TITLE = "Orbit";
 const BODIES = ["New DM", "New message in the chat", "New story", "Test notification"];
 const TAGS = ["tg-dm", "tg-chat", "tg-story", "tg-test"];
 const URLS = ["/#dms", "/#chat", "/#stories"];

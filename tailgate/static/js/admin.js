@@ -40,7 +40,7 @@
       const btn = el("button", "btn danger", "Remove");
       btn.type = "button";
       btn.addEventListener("click", () => {
-        if (!confirm("Remove " + u.login + " from Tailgate? They'll be disconnected now.")) return;
+        if (!confirm("Remove " + u.login + " from Orbit? They'll be disconnected now.")) return;
         btn.disabled = true;
         call("admin_remove_user", { login: u.login }, "Removed " + u.login);
       });
