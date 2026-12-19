@@ -99,7 +99,8 @@
     socket.timeout(8000).emit("push_state", { endpoint: sub ? sub.endpoint : null }, (err, res) => {
       if (err || !res || !res.ok) return;
       publicKey = res.public_key;
-      subscribed = !!sub && res.subscribed && Notification.permission === "granted";
+      // A subscription made with another key gets 403 BadJwtToken forever: treat it as off.
+      subscribed = !!sub && res.subscribed && Notification.permission === "granted" && sameKey(sub, publicKey);
       render(res.prefs);
     });
   }
@@ -112,6 +113,13 @@
     const out = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
     return out;
+  }
+
+  function sameKey(sub, b64url) {
+    const k = sub && sub.options && sub.options.applicationServerKey;
+    if (!k || !b64url) return true;   // can't tell (older Safari): assume it's ours
+    const a = new Uint8Array(k), b = keyBytes(b64url);
+    return a.length === b.length && a.every((x, i) => x === b[i]);
   }
 
   // Directly in the tap handler: permission first, then subscribe.
@@ -128,6 +136,12 @@
     try {
       const r = reg || await navigator.serviceWorker.ready;
       let sub = await r.pushManager.getSubscription();
+      if (sub && !sameKey(sub, publicKey)) {
+        // made with a different server key: drop it here and on the server, then start fresh
+        socket.emit("push_unsubscribe", { endpoint: sub.endpoint });
+        try { await sub.unsubscribe(); } catch (_) { /* ignore */ }
+        sub = null;
+      }
       if (!sub) sub = await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) });
       socket.timeout(8000).emit("push_subscribe", sub.toJSON(), (err, res) => {
         if (err || !res || !res.ok) { say("Couldn't turn on notifications. Try again."); return; }

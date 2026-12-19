@@ -65,6 +65,7 @@ admin_browser_ok = true
 
 [push]
 # Contact for push services (Apple, Google, Mozilla), sent in each push's
-# VAPID token. A mailto: address or an https: URL. Apple rejects pushes
-# whose token has no valid one.
+# VAPID token. A mailto: address or an https: URL. Use your REAL address:
+# Apple rejects placeholders like this one (403 BadJwtToken), so iPhone
+# notifications won't arrive until you change it.
 subject = "mailto:admin@example.invalid"

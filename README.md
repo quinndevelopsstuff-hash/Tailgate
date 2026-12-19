@@ -187,6 +187,31 @@ Push problems show up in the log as `tailgate.push` lines, for example `Push rej
 journalctl -u tailgate | grep tailgate.push | tail -20
 ```
 
+**If the log says `BadJwtToken`,** Apple didn't accept the server's push token. Check these in order:
+
+1. **The contact.** It must be your real address, not the placeholder. See what's set (no output means the default placeholder is in use):
+
+   ```bash
+   grep -A2 "^\[push\]" config.toml
+   ```
+
+   If it's missing or a placeholder, add or fix it (your address in place of the example). If a `[push]` section already exists, edit it with `nano config.toml` instead of adding a second one:
+
+   ```bash
+   printf '\n[push]\nsubject = "mailto:you@example.com"\n' >> config.toml && sudo systemctl restart tailgate
+   ```
+
+   After a restart, a placeholder contact also shows up in the log as a `[push] subject is ... a placeholder` warning.
+2. **The Pi's clock.** The token is only valid for a few hours, so the clock has to be right. This should say `System clock synchronized: yes`:
+
+   ```bash
+   timedatectl | grep -i synchronized
+   ```
+
+3. **The phone's subscription.** A phone that subscribed against a different server key keeps getting rejected. On the phone, open the menu, tap **Turn off notifications**, then **Enable notifications** again. (Tailgate now detects this on its own and shows **Enable notifications** again.)
+
+Then tap **Send test notification** and close the app.
+
 ### Inviting friends
 
 1. Share the `fivepi` node with them from the Tailscale admin console. Your ACL already limits them to port 10443.
@@ -230,7 +255,7 @@ sudo systemctl restart tailgate
 
 On first start Tailgate creates `data/vapid_private.pem` (the key pair push services use to recognize your server) and `data/user_id.key` (for the anonymous user ids). Both are `0600`, gitignored, and reused forever, so don't delete them: losing the VAPID key turns off everyone's notifications until they enable them again. They're in the data folder, so back them up with it.
 
-Optionally set a contact for the push services in `config.toml`. It goes into every push request, so Apple and Google can reach you if something misbehaves:
+**Set a real contact for the push services (required for iPhones).** It goes into every push request. Apple rejects pushes whose contact is a placeholder like the default `mailto:admin@example.invalid`, and the log shows `Push rejected (403, reason: BadJwtToken)`. Use your own address in place of the example:
 
 ```bash
 printf '\n[push]\nsubject = "mailto:you@example.com"\n' >> config.toml && sudo systemctl restart tailgate

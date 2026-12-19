@@ -68,6 +68,15 @@ def build_payload(kind: str) -> str:
     return json.dumps(p, separators=(",", ":"))
 
 
+def placeholder_subject(subject: str) -> bool:
+    """True for contacts Apple won't accept: reserved or local domains."""
+    s = subject.lower().rstrip("/>")
+    host = s.split("@", 1)[1] if s.startswith("mailto:") and "@" in s else s.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+    return (host in ("localhost", "example.com", "example.org", "example.net")
+            or host.endswith((".invalid", ".example", ".localhost", ".test", ".local", ".example.com"))
+            or host.replace(".", "").isdigit())
+
+
 def valid_endpoint(endpoint) -> bool:
     if not isinstance(endpoint, str) or len(endpoint) > 2048:
         return False
@@ -104,6 +113,11 @@ class Push:
         self._last: dict[tuple[str, str], float] = {}
         self._visible: dict[str, bool] = {}   # sid -> app visible on that device
         self.send_func = None   # tests replace this; default is pywebpush.webpush
+        self._hinted = False
+        if placeholder_subject(cfg.push_subject):
+            log.warning("[push] subject is %r, a placeholder. Apple rejects push tokens without a real "
+                        "contact (403 BadJwtToken), so iPhone notifications won't arrive. Set it to your "
+                        "own mailto: address in config.toml.", cfg.push_subject)
         global LAST_INSTANCE
         LAST_INSTANCE = self    # lets tests reach the instance and capture payloads
 
@@ -247,7 +261,15 @@ class Push:
                     self.db.push_delete_id(row["id"])
                     log.info("Push subscription gone (%s); deleted it", status)
                 elif status == 403:
-                    log.warning("Push rejected (403, reason: %s)", _reason(e))
+                    reason = _reason(e)
+                    log.warning("Push rejected (403, reason: %s)", reason)
+                    if reason == "BadJwtToken" and not self._hinted:
+                        self._hinted = True
+                        log.warning("BadJwtToken means the push service didn't accept the VAPID token. Check: "
+                                    "1) [push] subject in config.toml is your real mailto: address (now %r); "
+                                    "2) the Pi's clock is right (timedatectl: 'System clock synchronized: yes'); "
+                                    "3) that phone's subscription matches this server's key (tap Turn off "
+                                    "notifications, then Enable notifications again).", self.cfg.push_subject)
                 elif status is not None:
                     log.warning("Push failed (HTTP %s, reason: %s)", status, _reason(e))
                 else:
