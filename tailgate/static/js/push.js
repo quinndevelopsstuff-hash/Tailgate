@@ -94,7 +94,7 @@
   }
 
   async function refresh() {
-    if (!socket.connected) return;
+    if (!show || !socket.connected) return;   // browser tab: no push UI (and publicKey below isn't declared)
     const sub = await currentSub();
     socket.timeout(8000).emit("push_state", { endpoint: sub ? sub.endpoint : null }, (err, res) => {
       if (err || !res || !res.ok) return;

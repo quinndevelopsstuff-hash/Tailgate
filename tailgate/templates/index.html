@@ -49,91 +49,90 @@
 
 <div id="app" class="shell">
   <header class="topbar">
-    <h1 class="brand">Tailgate</h1>
-    <div class="topbar-right">
-      <button id="settings-btn" class="icon-btn" type="button" aria-label="Settings">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      </button>
-      <button id="online-btn" class="online" type="button" aria-label="Who's online" aria-expanded="false">
-        {% include "_flame.html" %}<span id="online-count">0</span>
-      </button>
-    </div>
-    <div id="online-pop" class="popover" hidden>
-      <p class="popover-title">Around the fire</p>
-      <ul id="online-list"></ul>
-    </div>
+    <button id="settings-btn" class="glass-btn settings-btn" type="button" aria-label="Settings">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <h1 id="app-title" class="brand large-title">Tailgate</h1>
+    <button id="online-btn" class="online" type="button" aria-haspopup="dialog" aria-label="Online: 0. Show who's online">
+      <span id="online-avatars" class="avatar-stack" aria-hidden="true"></span>
+      <span class="online-label" aria-hidden="true"><span class="online-kicker">Online</span><span id="online-count" class="online-count">0</span></span>
+    </button>
   </header>
 
   <main class="panes">
-    <div id="status" class="status" hidden></div>
+    <div id="status" class="status" role="status" hidden></div>
     <section id="pane-chat" class="pane pane-chat" aria-label="Chat">
       <div id="scroller" class="scroller">
-        <p class="intro">Everything here burns out after <span id="lifetime-label">24 hours</span>.</p>
         <ol id="messages" class="messages" aria-live="polite"></ol>
         <div id="seen-row" class="seen-row" hidden></div>
-      </div>
-      <div id="typing" class="typing" aria-live="polite"></div>
-      <div id="reply-bar" class="reply-bar" hidden>
-        <div class="reply-bar-text">
-          <span class="reply-bar-label">Replying to <span id="reply-name"></span></span>
-          <span id="reply-snippet" class="reply-bar-snippet"></span>
+        <div id="typing" class="typing" role="status" aria-live="polite"></div>
+        <div class="dock">
+          <div id="reply-bar" class="reply-bar" hidden>
+            <div class="reply-bar-text">
+              <span class="reply-bar-label">Replying to <span id="reply-name"></span></span>
+              <span id="reply-snippet" class="reply-bar-snippet"></span>
+            </div>
+            <button id="reply-cancel" class="round-btn" type="button" aria-label="Cancel reply">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <form id="composer" class="composer" autocomplete="off">
+            <button id="attach-btn" class="round-btn plus" type="button" aria-label="Share a file">
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            </button>
+            <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+            <button id="send" class="send" type="submit" aria-label="Send" disabled>
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </form>
         </div>
-        <button id="reply-cancel" class="icon-btn" type="button" aria-label="Cancel reply">
-          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-        </button>
       </div>
-      <form id="composer" class="composer" autocomplete="off">
-        <textarea id="input" rows="1" placeholder="Say something…" aria-label="Message" enterkeyhint="send"></textarea>
-        <button id="send" class="send" type="submit" aria-label="Send" disabled>
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-      </form>
     </section>
     <section id="pane-dms" class="pane pane-dms" aria-label="Direct messages" hidden>
       <div id="dm-home" class="dm-home">
         <div class="dm-home-head">
-          <h2>Direct messages</h2>
+          <h2 class="sr-only">Direct messages</h2>
           <button id="dm-new-btn" class="btn primary" type="button">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
             <span>New message</span>
           </button>
         </div>
-        <div class="pane-body scroll">
-          <ul id="dm-list" class="dm-list"></ul>
-          <p id="dm-empty" class="empty-state">No conversations yet. Tap <strong>New message</strong> to talk one-on-one. DMs burn out after 24 hours too.</p>
-        </div>
+        <ul id="dm-list" class="dm-list"></ul>
+        <p id="dm-empty" class="empty-state">No conversations yet. Tap <strong>New message</strong> to talk one-on-one. DMs burn out after 24 hours too.</p>
       </div>
       <div id="dm-convo" class="dm-convo pane-chat" hidden>
         <div class="dm-head">
-          <button id="dm-back" class="icon-btn" type="button" aria-label="Back to conversations">
+          <button id="dm-back" class="round-btn" type="button" aria-label="Back to conversations">
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <span id="dm-avatar" class="avatar big"></span>
           <span class="dm-who"><span id="dm-name" class="dm-name"></span><span id="dm-sub" class="dm-sub"></span></span>
-          <button id="dm-more" class="icon-btn" type="button" aria-label="Conversation options">
+          <button id="dm-more" class="round-btn" type="button" aria-label="Conversation options">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
           </button>
         </div>
         <div id="dm-scroller" class="scroller">
-          <p class="intro">Just the two of you. Burns out after 24 hours. Messages can be reported to the admin.</p>
+          <p class="intro">Just the two of you. Messages can be reported to the admin.</p>
           <ol id="dm-messages" class="messages" aria-live="polite"></ol>
-          <div id="dm-seen" class="seen-row dm-seen mine-side" hidden>Seen</div>
-        </div>
-        <div id="dm-typing" class="typing" aria-live="polite"></div>
-        <div id="dm-reply-bar" class="reply-bar" hidden>
-          <div class="reply-bar-text">
-            <span class="reply-bar-label">Replying to <span id="dm-reply-name"></span></span>
-            <span id="dm-reply-snippet" class="reply-bar-snippet"></span>
+          <div id="dm-seen" class="seen-row" hidden>Seen</div>
+          <div id="dm-typing" class="typing" role="status" aria-live="polite"></div>
+          <div class="dock">
+            <div id="dm-reply-bar" class="reply-bar" hidden>
+              <div class="reply-bar-text">
+                <span class="reply-bar-label">Replying to <span id="dm-reply-name"></span></span>
+                <span id="dm-reply-snippet" class="reply-bar-snippet"></span>
+              </div>
+              <button id="dm-reply-cancel" class="round-btn" type="button" aria-label="Cancel reply"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+            </div>
+            <p id="dm-banner" class="dm-banner" hidden></p>
+            <form id="dm-composer" class="composer" autocomplete="off">
+              <textarea id="dm-input" rows="1" placeholder="Message" aria-label="Direct message" enterkeyhint="send"></textarea>
+              <button id="dm-send" class="send" type="submit" aria-label="Send" disabled>
+                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </form>
           </div>
-          <button id="dm-reply-cancel" class="icon-btn" type="button" aria-label="Cancel reply"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
         </div>
-        <p id="dm-banner" class="dm-banner" hidden></p>
-        <form id="dm-composer" class="composer" autocomplete="off">
-          <textarea id="dm-input" rows="1" placeholder="Message…" aria-label="Direct message" enterkeyhint="send"></textarea>
-          <button id="dm-send" class="send" type="submit" aria-label="Send" disabled>
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-        </form>
       </div>
     </section>
     <section id="pane-stories" class="pane pane-stories" aria-label="Stories" hidden>
@@ -158,7 +157,7 @@
         <input id="files-input" type="file" multiple hidden>
       </div>
       <div id="files-uploads" class="uploads"></div>
-      <div class="pane-body scroll">
+      <div class="pane-body">
         <ul id="files-list" class="files-list"></ul>
         <p id="files-empty" class="empty-state">No files yet. Anything up to 1 GB, any type. Files burn out after 24 hours.</p>
       </div>
@@ -166,27 +165,33 @@
   </main>
 
   <nav class="tabbar" aria-label="Sections">
-    <button class="tab active" data-pane="pane-chat" type="button" aria-current="page">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
-      <span>Chat</span>
+    <button class="tab active" data-pane="pane-chat" type="button" aria-current="page" aria-label="Chat">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <span class="tab-label">Chat</span>
     </button>
-    <button class="tab" data-pane="pane-dms" type="button" id="tab-dms">
+    <button class="tab" data-pane="pane-dms" type="button" id="tab-dms" aria-label="DMs">
       <span class="tab-icon">
-        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 4h12v8H8l-4 3.2V12H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M17.5 8H21v8h-1v3l-3.5-3H10v-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3 4h12v8H8l-4 3.2V12H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M17.5 8H21v8h-1v3l-3.5-3H10v-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
         <span id="dm-badge" class="badge" hidden></span>
       </span>
-      <span>DMs</span>
+      <span class="tab-label">DMs</span>
     </button>
-    <button class="tab" data-pane="pane-stories" type="button">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2.5"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
-      <span>Stories</span>
+    <button class="tab" data-pane="pane-stories" type="button" aria-label="Stories">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 2.5"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+      <span class="tab-label">Stories</span>
     </button>
-    <button class="tab" data-pane="pane-files" type="button">
-      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
-      <span>Files</span>
+    <button class="tab" data-pane="pane-files" type="button" aria-label="Files">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <span class="tab-label">Files</span>
     </button>
   </nav>
 </div>
+
+<dialog id="online-sheet" class="sheet" aria-labelledby="online-title">
+  <h2 id="online-title" class="sheet-caps">Online</h2>
+  <ul id="online-list" class="people-list"></ul>
+  <div class="sheet-actions"><button type="button" class="btn ghost" id="online-close">Close</button></div>
+</dialog>
 
 <dialog id="settings" class="sheet">
   <form id="settings-form" method="dialog">
@@ -241,6 +246,7 @@
       <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 21V4h11l-1.5 4L16 12H5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Report
     </button>
   </div>
+  <p id="menu-expiry" class="menu-info" role="none"></p>
 </div>
 
 <dialog id="dm-new" class="sheet">

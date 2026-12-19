@@ -1,13 +1,14 @@
 # Tailgate
 
-A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. As a message ages it slowly loses its color ("cooling embers"), and then it's deleted for real.
+A private, friends-only group chat (with one-on-one DMs) that runs on a Raspberry Pi and is reachable only over Tailscale. Everything posted burns out after 24 hours. In its last hours a message slowly fades ("cooling embers"), and then it's deleted for real.
 
 **What it does:**
-- Live group chat with iMessage-style bubbles. Yours are blue.
+- Live group chat with iMessage-style bubbles, grouped by sender, with timestamps after long gaps. Yours are blue.
+- An iOS "Liquid Glass" look on charcoal: a large title, an online pill with your friends' initials, and a floating glass composer and tab bar that messages scroll under.
 - Emoji reactions: long-press a message, or hover on desktop.
 - Replies: swipe right, or use the reply button. If the original has burned out, the quote says "original message expired".
-- "Sam is typing…" indicators.
-- Seen-by avatars under the latest message.
+- Typing indicators: a gray bubble with three dots.
+- "Seen by Sam" (or "Seen by 3") under your latest message.
 - **DMs:** private one-on-one conversations with the same bubbles, reactions, replies and typing indicator, plus "Seen". Includes an unread badge, block, and report-to-admin. They burn out after 24 hours too.
 - House rules that everyone agrees to on their first visit.
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
@@ -152,7 +153,7 @@ Tailgate only runs as a Home Screen app. Opened in a normal browser tab, it show
 
 **Computer:** open the link in Chrome or Edge and click the install icon at the right end of the address bar (or the browser menu, then **Install Tailgate**). It opens in its own window.
 
-If a gap ever shows up at the top or bottom of the app on an iPhone, tap the **Tailgate** wordmark 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
+If a gap ever shows up at the top or bottom of the app on an iPhone, tap the large **Tailgate** title 5 times. A debug panel shows standalone mode, `innerHeight`, `visualViewport.height`, `screen.height`, `100vh` and the four safe-area insets. Send the admin a screenshot of it.
 
 The install page is a convenience, not a lock. Who gets in is still decided only by Tailscale and the guest list.
 
@@ -240,6 +241,16 @@ Everyone sees a full-screen "Welcome to Tailgate" card with the rules on their f
   ```bash
   sudo systemctl restart tailgate
   ```
+
+### Upgrading from Phase 6 (the new look)
+
+Phase 7 only changes the look (front-end files and icons). No new dependencies, no database change, no config change:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+Friends just close and reopen the app. iOS keeps the Home Screen icon and splash color it saw when the app was added, so to pick up the new charcoal icon background, delete the icon and add Tailgate to the Home Screen again (then tap **Enable notifications** again if they had it on).
 
 ### Upgrading from Phase 5 (notifications)
 
@@ -416,9 +427,9 @@ Do all of this after setup.
 
 **A. From your phone**
 
-1. Add Tailgate to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the orange Tailgate wordmark, the flame with `1`, and the Chat / DMs / Stories / Files tabs.
-2. Send a message. It should appear in a blue bubble labeled `23h left`.
-3. Tap the flame to see who's online.
+1. Add Tailgate to your Home Screen (see above) and open it from there. The first time, you get the **Welcome to Tailgate** rules card. Tap **I agree**, then reload: it shouldn't come back. After that you see the large orange **Tailgate** title, the **ONLINE** pill with your initials and `1` under it, and the floating tab bar (Chat / DMs / Stories / Files, with only the current tab's name showing).
+2. Send a message. It should appear in a blue bubble, with a timestamp such as `Today 7:42 PM` above it. There's no countdown on bubbles: long-press it and the menu's last line says `Expires in 23h`.
+3. Tap the **ONLINE** pill to see who's online.
 4. Tap the person icon, set a nickname, and save. Your name changes on other people's screens.
 5. Send 11 messages very fast. You should get "Easy there, slow down a sec."
 6. The tab bar should sit just above the home indicator, with no gap at the top or bottom. Section L tests the Home Screen app in detail.
@@ -455,7 +466,7 @@ To see the same pages on your phone, temporarily lock yourself out:
    sudo systemctl restart tailgate
    ```
 
-3. Reload the phone and send a message. It shows `ember, 2m` and visibly fades over the next two minutes.
+3. Reload the phone and send a message. It visibly fades over the next two minutes (down to about half opacity), and its long-press menu says `Expires in 2m`, then `1m`.
 4. About 2 minutes later it disappears on every open device, without a reload. The log shows `Expired 1 message(s)`:
 
    ```bash
@@ -478,10 +489,10 @@ Open `/admin`. Delete a message: it vanishes from everyone's chat at once, along
 
 Use two devices, for example your phone plus a laptop, or a friend.
 
-1. Long-press a message on the phone (or hover it on the laptop and click the smiley). Pick 🔥. A `🔥 1` chip appears under the bubble on both screens, outlined in blue on yours. Tap the chip to remove your reaction.
-2. Swipe a message to the right on the phone (or click the reply arrow on the laptop). A "Replying to …" bar appears. Send, and the reply shows a small quote of the original. Tap the quote to jump to the original.
-3. Start typing on one device. Within about a second the other shows "Name is typing…", and it clears about 3 seconds after you stop.
-4. With both devices scrolled to the bottom, send from one. The other device's initials appear as a tiny avatar under that message on the sender's screen.
+1. Long-press a message on the phone (or hover it on the laptop and click the smiley). Pick 🔥. A `🔥 1` chip appears on the bubble's bottom corner on both screens, outlined in blue on yours. Tap the chip to remove your reaction.
+2. Swipe a message to the right on the phone (or click the reply arrow on the laptop). A "Replying to …" bar appears. Send, and the reply bubble shows a quote of the original on top, with a blue bar. Tap the quote to jump to the original.
+3. Start typing on one device. Within about a second the other shows a gray bubble with three moving dots (VoiceOver reads "Name is typing"), and it clears about 3 seconds after you stop.
+4. With both devices scrolled to the bottom, send from one. "Seen by Name" appears under that message on the sender's screen (with three or more readers it says "Seen by 3").
 5. Run the 2-minute expiry test (C) with a reply and a reaction in place. When the original burns out, the reply's quote changes to "original message expired". When everything has expired, the reactions and seen data are gone too:
 
    ```bash
@@ -570,9 +581,9 @@ Use two devices, for example your phone plus a laptop, or a friend.
 
 Use two devices signed in as two different friends (for example your phone and a friend's phone, or your phone and a laptop on another login).
 
-1. **Start a DM.** On device 1 tap the flame, then tap the other person's name. Or open **DMs**, tap **New message** and pick them. The conversation opens with their name and a back button at the top. Send a message.
-2. **Unread.** On device 2 a blue badge with `1` appears on the **DMs** tab. Open DMs: the conversation shows the sender's name, the message preview, `23h left` and a blue dot. Open it, and the badge and dot go away. Device 1 shows **Seen** under the message.
-3. **Extras.** Long-press a message for reactions, Reply and Copy. On the *other* person's messages there's also **Report**, but not on your own. Swipe to reply, and watch for "… is typing…". It all works like the group chat, but only the two of you see it.
+1. **Start a DM.** On device 1 tap the **ONLINE** pill, then tap the other person's name. Or open **DMs**, tap **New message** and pick them. The conversation opens with their name and a back button at the top. Send a message.
+2. **Unread.** On device 2 an orange badge with `1` appears on the **DMs** tab. Open DMs: the conversation shows the sender's name, the message preview, `23h left` and a blue dot. Open it, and the badge and dot go away. Device 1 shows **Seen** under the message.
+3. **Extras.** Long-press a message for reactions, Reply and Copy. On the *other* person's messages there's also **Report**, but not on your own. Swipe to reply, and watch for the typing dots. It all works like the group chat, but only the two of you see it.
 4. **A third person can't see it.** Sign in as a third friend (or ask one). Their DMs tab is empty, there's no badge, and nothing from the DM shows up in the group chat.
 5. **A third person can't get in by forging requests either.** On the Pi, temporarily add a fake login to the guest list (`mallory@example.com`) on the Admin page. Then list the conversation ids:
 
@@ -604,8 +615,8 @@ Use an iPhone with a Dynamic Island if you can (iPhone 14 Pro or newer), signed 
 
 1. **Install page, no chat.** Open the link in Safari. You get the **Install Tailgate** page with the orange flame and the Share → Add to Home Screen steps. No messages, names or online count appear anywhere. Optional: open it in Chrome on the iPhone and you get "Open this link in Safari" with **Copy link**.
 2. **The app works.** Add it to the Home Screen and open it from the icon. You get the rules card (if you haven't agreed yet) and then the chat. Send a message, react, open DMs, Stories and Files.
-3. **No gaps.** The charcoal header runs up under the status bar and the Dynamic Island, with the wordmark just below it. There's no dead band at the top and the bottom isn't cut off. If it looks wrong, tap the wordmark 5 times and note the numbers: `100vh` should equal `screen.height`.
-4. **Tab bar.** The tab bar sits just above the home indicator, with nothing below it but its own padding.
+3. **No gaps.** The frosted header runs up under the status bar and the Dynamic Island, with the large title just below it. There's no dead band at the top and the bottom isn't cut off. If it looks wrong, tap the title 5 times and note the numbers: `100vh` should equal `screen.height`.
+4. **Tab bar.** The floating glass tab bar sits just above the home indicator, and the composer floats just above the tab bar. Neither covers the newest message.
 5. **Keyboard.** Tap the message box. The keyboard opens, the message bar stays visible just above it, the tab bar hides, and the messages above can still be scrolled. Close the keyboard: the tab bar comes back and nothing is shifted or gapped. Do the same in a DM.
 6. **No accidental zoom.** Double-tap a message or the header: nothing zooms. Tap the message box: the page doesn't zoom in.
 7. **Pinch-zoom still works.** Pinch out on the chat: it zooms. Pinch back in.
@@ -634,6 +645,16 @@ Use an iPhone on iOS 16.4+ with Tailgate added from Safari, signed in as a frien
    ```bash
    .venv/bin/python -m unittest discover -s tests -v
    ```
+
+**N. Look and feel**
+
+Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
+
+1. **Header.** The large orange title says **Tailgate** on Chat, and **DMs**, **Stories** or **Files** on the other tabs. Under it, the **ONLINE** pill shows up to three overlapping initials (then `+N`) and the count. Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM.
+2. **Glass.** Scroll the chat up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
+3. **Bubbles.** Send three quick messages: they stack 3px apart, and only the last one has the small corner (bottom right for yours, bottom left for friends'). A friend's name shows once above their group. After a 30-minute gap there's a centered timestamp such as `Today 7:42 PM`.
+4. **Composer and tabs.** The **+** button in the group chat opens the file picker and shares to **Files** (DMs have no **+**, so nothing private ends up in the shared Files tab). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
+5. **Reduced motion.** Turn on Settings → Accessibility → Motion → Reduce Motion: the typing dots stop moving but stay visible.
 
 ## Security notes
 
@@ -696,4 +717,4 @@ tailgate.service   systemd unit template
 
 ## Icons
 
-`tailgate/static/icons/icon.svg` (an orange flame on charcoal) is the source for the app icon. The PNGs (`apple-touch-icon.png` at 180px, `icon-192.png`, `icon-512.png`) were rendered from it with a headless browser. `icon-maskable.svg` is the same flame, smaller and full-bleed, for Android's adaptive icons; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).
+`tailgate/static/icons/icon.svg` (an orange flame on charcoal, `#1C1C1E`) is the source for the app icon. The PNGs (`apple-touch-icon.png` at 180px, `icon-192.png`, `icon-512.png`) were rendered from it with a headless browser. `icon-maskable.svg` is the same flame, smaller and full-bleed, for Android's adaptive icons; `icon-maskable-192.png` and `icon-maskable-512.png` come from it. If you change an SVG, re-export its sizes with any SVG tool (Inkscape, a browser, etc.).

@@ -6,23 +6,25 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"),
-    onlineBtn: $("online-btn"), onlineCount: $("online-count"), onlinePop: $("online-pop"), onlineList: $("online-list"),
+    onlineBtn: $("online-btn"), onlineCount: $("online-count"), onlineAvatars: $("online-avatars"),
+    onlineSheet: $("online-sheet"), onlineList: $("online-list"), onlineClose: $("online-close"),
+    title: $("app-title"), attach: $("attach-btn"),
     settings: $("settings"), settingsBtn: $("settings-btn"), settingsForm: $("settings-form"),
     settingsCancel: $("settings-cancel"), settingsError: $("settings-error"), nickname: $("nickname"),
-    lifetimeLabel: $("lifetime-label"),
     menu: $("msg-menu"), menuBackdrop: $("menu-backdrop"), menuEmojis: $("menu-emojis"),
-    menuReply: $("menu-reply"), menuCopy: $("menu-copy"), menuReport: $("menu-report"),
+    menuReply: $("menu-reply"), menuCopy: $("menu-copy"), menuReport: $("menu-report"), menuExpiry: $("menu-expiry"),
     welcome: $("welcome"), rulesAgree: $("rules-agree"), rulesClose: $("rules-close"), rulesError: $("rules-error"),
     rulesBtn: $("rules-btn"),
   };
 
   const HOUR = 3600 * 1000, MIN = 60 * 1000;
-  const GROUP_GAP = 5 * MIN;
+  const GROUP_GAP = 3 * MIN;          // same sender within 3 minutes: one group
+  const DIVIDER_GAP = 30 * MIN;       // a 30+ minute gap gets a centered timestamp
+  const FADE_FLOOR = 0.55;            // cooling embers: opacity in the very last moments
   const LONG_PRESS_MS = 450;
   const SWIPE_TRIGGER = 60;
   const TYPING_SEND_EVERY = 2000;   // client sends at most one typing ping per 2s
   const TYPING_CLEAR_AFTER = 3000;  // and hides someone ~3s after their last ping
-  const AVATAR_COLORS = ["#FFD27A", "#E8B4A0", "#9FC7B8", "#B8A9D9", "#D9C3A0", "#A8C5E8", "#E6A6B8", "#C9D99F"];
 
   const state = {
     me: null,
@@ -92,10 +94,19 @@
     const chars = words.length > 1 ? [Array.from(words[0])[0], Array.from(words[1])[0]] : Array.from(words[0] || "?").slice(0, 2);
     return chars.join("").toUpperCase();
   }
+  // A stable pastel per person, from their opaque user id (never a login).
+  // Light enough that the dark initials (CSS) stay well above 4.5:1.
   function colorFor(uid) {
     let h = 0;
     for (let i = 0; i < uid.length; i++) h = (h * 31 + uid.charCodeAt(i)) | 0;
-    return AVATAR_COLORS[Math.abs(h) % AVATAR_COLORS.length];
+    const hue = Math.abs(h) % 360;
+    const sat = 55 + (Math.abs(h >> 9) % 4) * 5;     // 55-70%
+    return "hsl(" + hue + ", " + sat + "%, 78%)";
+  }
+  function avatarFor(uid, name, cls) {
+    const a = el("span", cls || "avatar", initials(name));
+    a.style.backgroundColor = colorFor(uid || name);
+    return a;
   }
 
   // ---------- cooling embers ----------
@@ -120,9 +131,24 @@
     labelNode.textContent = e.label;
     return e;
   }
-  function lifetimeText(ms) {
-    if (ms % HOUR === 0) { const h = ms / HOUR; return h === 1 ? "1 hour" : h + " hours"; }
-    const m = Math.round(ms / MIN); return m === 1 ? "1 minute" : m + " minutes";
+  // Chat bubbles show no countdown: they just fade toward FADE_FLOOR over
+  // their last hours (the last quarter of the lifetime, at most 6 hours).
+  function fadeOf(created, expires, t) {
+    const span = Math.min(6 * HOUR, Math.max(MIN, (expires - created) / 4));
+    const r = Math.max(0, Math.min(1, (expires - t) / span));
+    return FADE_FLOOR + (1 - FADE_FLOOR) * r;
+  }
+  function expiresText(ms) {
+    if (ms >= HOUR) return "Expires in " + Math.floor(ms / HOUR) + "h";
+    return "Expires in " + Math.max(1, Math.ceil(ms / MIN)) + "m";
+  }
+  function dividerText(t) {
+    const d = new Date(t), today = new Date(now());
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(today) - day(d)) / (24 * HOUR));
+    const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const prefix = diff === 0 ? "Today" : diff === 1 ? "Yesterday" : d.toLocaleDateString([], { weekday: "long" });
+    return prefix + " " + time;
   }
 
   // ---------- no page text selection outside text fields (iOS long-press) ----------
@@ -165,7 +191,10 @@
       const quote = el("button", "quote");
       quote.type = "button";
       const row = el("div", "row");
-      const bubble = el("div", "bubble", m.body);   // never innerHTML
+      const stack = el("div", "stack");
+      const bubble = el("div", "bubble");
+      const text = el("span", "text", m.body);   // never innerHTML
+      bubble.append(quote, text);
       const tools = el("div", "tools");
       const reactBtn = el("button", "tool");
       reactBtn.type = "button"; reactBtn.title = "React"; reactBtn.setAttribute("aria-label", "React");
@@ -174,11 +203,11 @@
       replyBtn.type = "button"; replyBtn.title = "Reply"; replyBtn.setAttribute("aria-label", "Reply");
       replyBtn.appendChild(svgIcon("reply"));
       tools.append(reactBtn, replyBtn);
-      row.append(bubble, tools);
       const reactions = el("div", "reactions");
-      const meta = el("div", "meta");
-      li.append(author, quote, row, reactions, meta);
-      const entry = { view: v, data: m, li, author, quote, row, bubble, reactions, meta };
+      stack.append(bubble, reactions);
+      row.append(stack, tools);
+      li.append(author, row);
+      const entry = { view: v, data: m, li, author, quote, row, bubble, reactions };
 
       reactBtn.addEventListener("click", (ev) => { ev.stopPropagation(); openMenu(entry); });
       replyBtn.addEventListener("click", () => v.startReply(entry));
@@ -198,12 +227,16 @@
       e.quote.replaceChildren();
       if (m.reply && !m.reply.expired) {
         e.quote.classList.remove("expired");
+        e.quote.removeAttribute("tabindex");
+        e.quote.removeAttribute("aria-disabled");
         e.quote.append(el("span", "quote-name", m.reply.name), el("span", "quote-body", m.reply.body));
         e.quote.setAttribute("aria-label", "Reply to " + m.reply.name + ". Show original.");
       } else {
         e.quote.classList.add("expired");
         e.quote.append(el("span", "quote-body", "original message expired"));
         e.quote.removeAttribute("aria-label");
+        e.quote.tabIndex = -1;
+        e.quote.setAttribute("aria-disabled", "true");
       }
     }
 
@@ -225,26 +258,44 @@
         chips.push(chip);
       }
       e.reactions.replaceChildren(...chips);
+      e.reactions.parentElement.classList.toggle("has-rx", chips.length > 0);
     }
 
+    // Consecutive messages from one person (within GROUP_GAP) form a group:
+    // name once above it, tail corner only on its last bubble. A gap of
+    // DIVIDER_GAP or more gets a centered timestamp (rebuilt each time).
     function regroup() {
-      let prev = null;
-      for (const li of o.messages.children) {
-        const e = v.msgs.get(li.dataset.id);
-        if (!e) continue;
-        const start = !prev || prev.data.author !== e.data.author || e.data.created_at - prev.data.created_at > GROUP_GAP;
-        li.classList.toggle("group-start", start);
-        e.author.hidden = !start || o.hideAuthors === true;
-        prev = e;
+      for (const d of [...o.messages.querySelectorAll(":scope > .time-divider")]) d.remove();
+      const list = [];
+      for (const li of o.messages.children) { const e = v.msgs.get(li.dataset.id); if (e) list.push(e); }
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i], prev = list[i - 1], next = list[i + 1];
+        const divider = !prev || e.data.created_at - prev.data.created_at >= DIVIDER_GAP;
+        const start = divider || prev.data.author !== e.data.author || e.data.created_at - prev.data.created_at > GROUP_GAP;
+        const end = !next || next.data.author !== e.data.author || next.data.created_at - e.data.created_at > GROUP_GAP
+          || next.data.created_at - e.data.created_at >= DIVIDER_GAP;
+        if (divider) {
+          const d = el("li", "time-divider", dividerText(e.data.created_at));
+          d.setAttribute("role", "separator");
+          o.messages.insertBefore(d, e.li);
+        }
+        e.li.classList.toggle("group-start", start);
+        e.li.classList.toggle("group-end", end);
+        e.author.hidden = !start || o.hideAuthors === true || e.li.classList.contains("mine");
       }
     }
 
     v.lastEntry = () => {
-      const li = o.messages.lastElementChild;
-      return li ? v.msgs.get(li.dataset.id) : null;
+      for (let li = o.messages.lastElementChild; li; li = li.previousElementSibling) {
+        const e = v.msgs.get(li.dataset.id);
+        if (e) return e;
+      }
+      return null;
     };
 
-    function updateHeat(e, t) { applyEmber(e.li, e.meta, e.data.created_at, e.data.expires_at, t); }
+    function updateHeat(e, t) {
+      e.li.style.setProperty("--fade", fadeOf(e.data.created_at, e.data.expires_at, t).toFixed(3));
+    }
 
     v.add = (m, opts) => {
       if (v.msgs.has(key(m.id)) || m.expires_at <= now()) return;
@@ -361,17 +412,27 @@
     o.replyCancel.addEventListener("click", v.cancelReply);
 
     // typing indicator
+    // An iMessage-style gray bubble with three dots. The words stay
+    // available to screen readers ("Justin is typing").
     function renderTyping() {
       const names = [...v.typers.values()].map((t) => t.name);
       let text = "";
-      if (names.length === 1) text = names[0] + " is typing…";
-      else if (names.length === 2) text = names[0] + " and " + names[1] + " are typing…";
-      else if (names.length > 2) text = "Several people are typing…";
+      if (names.length === 1) text = names[0] + " is typing";
+      else if (names.length === 2) text = names[0] + " and " + names[1] + " are typing";
+      else if (names.length > 2) text = "Several people are typing";
       v.keepBottom(() => {
-        o.typing.textContent = text;
+        if (!text) {
+          o.typing.replaceChildren();
+          o.typing.removeAttribute("aria-label");
+        } else {
+          const dots = el("span", "typing-bubble");
+          dots.setAttribute("aria-hidden", "true");
+          dots.append(el("i"), el("i"), el("i"));
+          o.typing.replaceChildren(el("span", "sr-only", text), dots);
+          o.typing.setAttribute("aria-label", text);
+        }
         o.typing.classList.toggle("on", names.length > 0);
       });
-      setTimeout(() => { if (v.nearBottom()) v.scrollToBottom(); }, 200);  // after the height transition
     }
     v.setTyper = (uid, name) => {
       if (state.me && uid === state.me.uid) return;
@@ -390,10 +451,11 @@
     v.clearTypers = () => { for (const uid of [...v.typers.keys()]) v.clearTyper(uid); };
 
     // seen receipts
+    // "Seen" sits under my latest message, while it's the newest one here.
     v.renderSeen = () => {
       const last = v.lastEntry();
       const row = o.seenRow;
-      if (!last || !state.me) { row.hidden = true; return; }
+      if (!last || !state.me || last.data.author !== state.me.uid) { row.hidden = true; return; }
       if (o.seenMode === "dm") {
         // "Seen" under my last message once the other person has read it
         let show = false;
@@ -406,21 +468,15 @@
       }
       const viewers = [];
       for (const [uid, id] of state.seen) {
-        if (id >= last.data.id && uid !== state.me.uid && uid !== last.data.author) viewers.push(uid);
+        if (id >= last.data.id && uid !== state.me.uid) viewers.push(uid);
       }
       if (!viewers.length) { row.hidden = true; return; }
       viewers.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
-      const MAX = 6;
-      const nodes = viewers.slice(0, MAX).map((uid) => {
-        const a = el("span", "avatar", initials(nameOf(uid)));
-        a.style.backgroundColor = colorFor(uid);
-        a.title = nameOf(uid);
-        return a;
-      });
-      if (viewers.length > MAX) nodes.push(el("span", "avatar more", "+" + (viewers.length - MAX)));
-      row.replaceChildren(...nodes);
-      row.classList.toggle("mine-side", last.li.classList.contains("mine"));
-      row.setAttribute("aria-label", "Seen by " + viewers.map(nameOf).join(", "));
+      const names = viewers.map(nameOf);
+      row.textContent = names.length === 1 ? "Seen by " + names[0]
+        : names.length === 2 ? "Seen by " + names[0] + " and " + names[1]
+        : "Seen by " + names.length;
+      row.title = names.join(", ");
       row.hidden = false;
     };
     function onScreen(e) {
@@ -452,8 +508,11 @@
 
     // composer
     function autosize() {
-      o.input.style.height = "auto";
-      o.input.style.height = Math.min(o.input.scrollHeight, 140) + "px";
+      // the composer lives at the end of the scroller: keep the newest message in view as it grows
+      v.keepBottom(() => {
+        o.input.style.height = "auto";
+        o.input.style.height = Math.min(o.input.scrollHeight, 140) + "px";
+      });
     }
     v.clearInput = () => { o.input.value = ""; autosize(); v.updateSendState(); };
     v.updateSendState = () => {
@@ -515,7 +574,7 @@
       mode = null; dx = 0;
     };
     entry.li.addEventListener("touchstart", (ev) => {
-      if (ev.touches.length !== 1 || !ev.target.closest(".row, .quote") || ev.target.closest(".tools")) return;
+      if (ev.touches.length !== 1 || !ev.target.closest(".row") || ev.target.closest(".tools, .reactions")) return;
       const t = ev.touches[0];
       x0 = t.clientX; y0 = t.clientY; dx = 0; mode = "pending";
       timer = setTimeout(() => {
@@ -584,6 +643,7 @@
     const o = entry.view.o;
     // Report: only in DMs, only for the other person's messages
     els.menuReport.hidden = !(o.backend.report && state.me && entry.data.author !== state.me.uid);
+    els.menuExpiry.textContent = expiresText(entry.data.expires_at - now());
     entry.li.classList.add("focused");
     o.messages.classList.add("has-focus");
     els.menuBackdrop.hidden = false;
@@ -592,7 +652,9 @@
     const mw = els.menu.offsetWidth, mh = els.menu.offsetHeight;
     const vw = window.innerWidth, vh = (window.visualViewport ? window.visualViewport.height : window.innerHeight);
     let top = r.top - mh - 8;
-    if (top < 70) top = r.bottom + 8;
+    const topbar = document.querySelector(".topbar");
+    const minTop = topbar ? topbar.getBoundingClientRect().bottom + 6 : 70;
+    if (top < minTop) top = r.bottom + 8;
     if (top + mh > vh - 10) top = Math.max(10, vh - mh - 10);
     let left = entry.li.classList.contains("mine") ? r.right - mw : r.left;
     left = Math.max(8, Math.min(left, vw - mw - 8));
@@ -643,41 +705,46 @@
   window.addEventListener("focus", () => { for (const v of views) v.maybeMarkSeen(); });
 
   // ---------- presence ----------
+  // The header pill: up to 3 overlapping avatars (then "+N"), "ONLINE"
+  // over the count. Tapping it opens the online sheet.
   function renderPresence(p) {
     els.onlineCount.textContent = String(p.count);
-    const people = p.people || p.names.map((n) => ({ uid: null, name: n }));
+    els.onlineBtn.setAttribute("aria-label", "Online: " + p.count + ". Show who's online");
+    const people = (p.people || p.names.map((n) => ({ uid: null, name: n }))).slice();
+    // me last in the pill, so the stack shows friends first
+    const meFirst = (a, b) => (state.me && a.uid === state.me.uid) - (state.me && b.uid === state.me.uid);
+    const stack = people.slice().sort(meFirst);
+    const shown = stack.slice(0, stack.length > 3 ? 2 : 3).map((x) => avatarFor(x.uid, x.name));
+    if (stack.length > 3) shown.push(el("span", "avatar more", "+" + (stack.length - 2)));
+    els.onlineAvatars.replaceChildren(...shown);
     els.onlineList.replaceChildren(...people.map((person) => {
       const li = el("li");
       const isMe = state.me && person.uid === state.me.uid;
+      const av = avatarFor(person.uid, person.name, "avatar big");
+      av.setAttribute("aria-hidden", "true");
       if (person.uid && !isMe && window.Tailgate.openDM) {
         // tap a name to start a DM
-        const b = el("button", "person", person.name);
+        const b = el("button", "person");
         b.type = "button";
         b.setAttribute("aria-label", "Message " + person.name);
+        b.append(av, el("span", "person-name", person.name), el("span", "person-hint", "Message"));
         b.addEventListener("click", () => {
-          els.onlinePop.hidden = true;
-          els.onlineBtn.setAttribute("aria-expanded", "false");
+          els.onlineSheet.close();
           window.Tailgate.openDM(person.uid);
         });
         li.appendChild(b);
       } else {
-        li.textContent = isMe ? person.name + " (you)" : person.name;
+        const d = el("div", "person");
+        d.append(av, el("span", "person-name", isMe ? person.name + " (you)" : person.name));
+        li.appendChild(d);
       }
       return li;
     }));
   }
-  els.onlineBtn.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    const open = els.onlinePop.hidden;
-    els.onlinePop.hidden = !open;
-    els.onlineBtn.setAttribute("aria-expanded", String(open));
-  });
-  document.addEventListener("click", (ev) => {
-    if (!els.onlinePop.hidden && !els.onlinePop.contains(ev.target)) {
-      els.onlinePop.hidden = true;
-      els.onlineBtn.setAttribute("aria-expanded", "false");
-    }
-  });
+  els.onlineBtn.addEventListener("click", () => { closeMenu(); els.onlineSheet.showModal(); });
+  els.onlineClose.addEventListener("click", () => els.onlineSheet.close());
+  // tap outside the sheet (on the backdrop) closes it
+  els.onlineSheet.addEventListener("click", (ev) => { if (ev.target === els.onlineSheet) els.onlineSheet.close(); });
 
   // ---------- house rules ----------
   function showRules(agreeMode) {
@@ -732,7 +799,7 @@
 
   // Small shared surface for dms.js / files.js / stories.js (loaded after this file).
   window.Tailgate = {
-    socket, state, el, now, nameOf, showStatus, emberOf, applyEmber, initials, colorFor, ERRORS,
+    socket, state, el, now, nameOf, showStatus, emberOf, applyEmber, initials, colorFor, avatarFor, ERRORS,
     rulesOk: () => state.rulesOk, showRules: () => showRules(true),
     createChatView, closeMenu, showPane: (id) => showPane(id), openDM: null,
   };
@@ -751,7 +818,6 @@
     group.lastSeenSent = h.seen[h.me.uid] || 0;
     for (const v of views) v.o.input.maxLength = h.max_length;
     els.nickname.maxLength = h.max_nickname;
-    els.lifetimeLabel.textContent = lifetimeText(h.lifetime_ms);
     buildEmojiMenu();
     group.replaceAll(h.messages);
     renderPresence(h.presence);
@@ -818,7 +884,9 @@
   });
 
   // ---------- tabs ----------
+  const TITLES = { "pane-chat": "Tailgate", "pane-dms": "DMs", "pane-stories": "Stories", "pane-files": "Files" };
   function showPane(paneId) {
+    els.title.textContent = TITLES[paneId] || "Tailgate";
     for (const t of document.querySelectorAll(".tab")) {
       const active = t.dataset.pane === paneId;
       t.classList.toggle("active", active);
@@ -832,6 +900,13 @@
   for (const tab of document.querySelectorAll(".tab")) {
     tab.addEventListener("click", () => showPane(tab.dataset.pane));
   }
+  // Composer "+": share a file with everyone (the Files tab handles the upload).
+  els.attach.addEventListener("click", () => {
+    if (!state.rulesOk) return showRules(true);
+    showPane("pane-files");
+    const up = $("files-upload-btn");
+    if (up) up.click();
+  });
 
   // ---------- menu sheet (nickname, rules, blocked people) ----------
   els.settingsBtn.addEventListener("click", () => {

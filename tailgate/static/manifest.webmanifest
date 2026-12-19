@@ -1,13 +1,13 @@
 {
   "name": "Tailgate",
   "short_name": "Tailgate",
-  "description": "Private group chat. Everything burns out in 24 hours.",
+  "description": "Private group chat for friends.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#1C1714",
-  "theme_color": "#1C1714",
+  "background_color": "#1C1C1E",
+  "theme_color": "#1C1C1E",
   "icons": [
     {
       "src": "/static/icons/icon-192.png",
