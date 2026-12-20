@@ -480,7 +480,7 @@ class GroupsTest(unittest.TestCase):
         raw.commit()
         self.app, self.sio = create_app(self.cfg)   # restart
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertTrue(self.wait(lambda: not old.exists()))
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
         self.assertEqual(self.get(ALICE, "/a/att1").status_code, 404)

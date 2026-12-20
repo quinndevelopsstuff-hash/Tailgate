@@ -10,7 +10,7 @@ import time
 from collections import defaultdict, deque
 from types import SimpleNamespace
 
-from flask import Flask, abort, g, render_template, request
+from flask import Flask, abort, g, jsonify, render_template, request
 from flask_socketio import SocketIO, disconnect, emit
 
 from . import identity
@@ -18,7 +18,7 @@ from .allowlist import Allowlist, normalize
 from .config import Config
 from .db import Database, now_ms
 from .rules import Rules
-from . import calls as callsmod, dms, e2ee as e2eemod, extras, groups as groupsmod, push as pushmod, uploads_api
+from . import calls as callsmod, docs, dms, e2ee as e2eemod, extras, groups as groupsmod, push as pushmod, uploads_api
 from .keys import UserIds
 
 log = logging.getLogger("tailgate")
@@ -224,13 +224,32 @@ def create_app(cfg: Config):
             resp.headers["Cache-Control"] = "no-store"
         return resp
 
+    # What's new (CHANGELOG.md) and "What Orbit can and can't see" (the
+    # README's encryption section): read once at startup, served as data.
+    changelog = docs.load_changelog()
+    app_version = max((c["version"] for c in changelog), default=0)
+    about_text = docs.load_about()
+
     @app.get("/")
     def index():
         u = db.get_user(g.ident.login)
         needs_rules = not u or u["rules_version"] < cfg.rules_version
         return render_template("index.html", me=g.ident, is_admin=is_admin(g.ident.login),
                                rules=rules.blocks(), needs_rules=needs_rules,
-                               require_standalone=cfg.require_standalone)
+                               require_standalone=cfg.require_standalone, app_version=app_version)
+
+    @app.get("/api/changelog")
+    def api_changelog():
+        resp = jsonify(changelog)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.get("/api/about-encryption")
+    def api_about():
+        resp = app.response_class(about_text, mimetype="text/plain")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     @app.get("/admin")
     def admin():
@@ -301,6 +320,7 @@ def create_app(cfg: Config):
             "users": {uid(r["login"]): display_name(r["login"], r["display_name"], r["nickname"])
                       for r in db.all_users() if r["login"] in allowed},
             "server_now": now_ms(),
+            "version": app_version,
             "lifetime_ms": cfg.message_lifetime_seconds * 1000,
             "max_length": cfg.max_message_length,
             "max_nickname": cfg.max_nickname_length,
@@ -492,7 +512,10 @@ def create_app(cfg: Config):
     up = uploads_api.install(app, socketio, cfg, db, SimpleNamespace(
         display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
         current_login=current_login, presence=presence, uid=uid, limiter=limiter,
-        notify_story=lambda login: push.notify_all("story", login),
+        login_for_uid=login_for_uid,
+        notify_story=lambda login, audience: push.notify("story", login, audience),
+        check_audience_envelope=lambda env, att_id, sender, audience, scope: e2ee.check_audience_envelope(
+            env, att_id, sender, audience, scope),
         group_reader=lambda login, gid: grp.can_read(login, gid),
         group_writer=lambda login, gid: grp.can_write(login, gid),
         dm_reader=lambda login, conv_id: dm.can_read(login, conv_id),
@@ -544,6 +567,7 @@ def create_app(cfg: Config):
     e2ee = e2eemod.install(socketio, cfg, db, allow, SimpleNamespace(
         current_login=current_login, presence=presence, uid=uid, now_ms=lambda: now_ms(),
         dm=dm, conversations_of=dm.conversations_of, group_member=grp.member,
+        audience=up.parse_audience,
     ))
 
     # ---- 1:1 voice calls ---------------------------------------------------
@@ -601,6 +625,7 @@ def create_app(cfg: Config):
     socketio.start_background_task(sweeper)
     app.extensions["tailgate.wake_sweeper"] = wake_sweeper   # lets tests run a sweep now
     app.extensions["tailgate.e2ee"] = e2ee   # lets tests run the key directory sweep
+    app.extensions["tailgate.uploads"] = up   # lets tests run the upload sweep
     push.start(socketio)
 
     return app, socketio

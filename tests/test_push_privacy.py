@@ -2,15 +2,15 @@
 
 Run from the repo root:  .venv/bin/python -m unittest discover -s tests -v
 
-Sends a DM, a group message and a story with distinctive text, a distinctive
-nickname and a distinctive filename, captures every push payload the server
+Sends a DM, a group message, a shared file and a story (all end-to-end
+encrypted, so their "content" here is ciphertext carrying distinctive text)
+with a distinctive nickname, captures every push payload the server
 builds, and checks that none of that (and no login, user id or conversation
 id) appears in it. No network: the actual sender is replaced by a capture.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import shutil
 import tempfile
@@ -21,7 +21,7 @@ from pathlib import Path
 from tailgate.config import Config
 from tailgate.app import create_app
 from tailgate import push as pushmod
-from e2ee_helpers import device_of, envelope, g_send, register
+from e2ee_helpers import device_of, envelope, g_send, rand_id, register, upload
 
 ORIGIN = "https://tailgate.test"
 SENDER = "sender.person@example.com"
@@ -32,13 +32,6 @@ NICKNAME = "Captain Wobblesworth"
 GROUP_NAME = "Narwhal Supper Club"
 FILENAME = "secret-plans-77342.png"
 ENDPOINT = "https://web.push.apple.com/QH-test-endpoint-not-real"
-
-
-def tiny_png() -> bytes:
-    from PIL import Image
-    buf = io.BytesIO()
-    Image.new("RGB", (8, 8), (255, 120, 60)).save(buf, "PNG")
-    return buf.getvalue()
 
 
 class PushPrivacyTest(unittest.TestCase):
@@ -106,12 +99,17 @@ class PushPrivacyTest(unittest.TestCase):
         sender.e2ee_dev, recipient.e2ee_dev = s_dev, r_dev   # group text is end-to-end encrypted too (Phase E2)
         self.assertTrue(g_send(sender, gid, ciphertext=TEXT_CHAT.encode())["ok"])
 
+        # a shared file and a story (Phase E4), with the recipient in the audience
         http = self.app.test_client()
-        hdrs = {"Tailscale-User-Login": SENDER, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": FILENAME}
-        resp = http.post("/api/files", data=b"file body " + FILENAME.encode(), headers=hdrs)
-        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
-        resp = http.post("/api/stories", data=tiny_png(), headers={**hdrs, "Content-Type": "image/png"})
-        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        aud = [next(u["uid"] for u in sender_users if u["name"] == "recipient.person")]
+        for scope, kind, event in (("file", "file", "file_post"), ("story", "photo", "story_post")):
+            att, _ = upload(http, SENDER, ORIGIN, {"scope": scope}, kind, 100)
+            aad = {"v": 3, "scope": scope, "att": att, "sender_device": s_dev["device_id"], "client_id": rand_id(),
+                   "ts": int(time.time() * 1000)}
+            env = envelope("", s_dev["device_id"], [s_dev["device_id"], r_dev["device_id"]], aad=aad,
+                           ciphertext=FILENAME.encode())
+            r = sender.emit(event, {"att": att, "audience": aud, "envelope": env}, callback=True)
+            self.assertTrue(r["ok"], r)
 
         self.wait_for(4)
         kinds = sorted(k for _, _, k in self.captured)

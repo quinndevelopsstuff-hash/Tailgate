@@ -1,4 +1,4 @@
-// Orbit end-to-end encryption core (Phases E1-E3). WebCrypto primitives ONLY
+// Orbit end-to-end encryption core (Phases E1-E4). WebCrypto primitives ONLY
 // (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256): no custom crypto,
 // no crypto library. Pure functions over CryptoKeys and bytes, so the same
 // file runs in the app (window.OrbitE2EE) and in Node's tests (require).
@@ -48,16 +48,25 @@
 // Phones delete a daily key's private half 26 hours after its window ends
 // (prekeystore.js), so a stolen phone can't unwrap older messages: those
 // say "can't be decrypted on this device any more" (reason prekey_deleted).
+//
+// Phase E4: v3 is the ONLY envelope a phone opens. v1/v2 (wrapped to the
+// permanent X25519 key) are refused (reason "old_format"), so the permanent
+// X25519 key is never used to decrypt anything; it stays in the bundle only
+// because the bundle format includes it. Stories and Files-tab files are v3
+// envelopes with scope "story" / "file" whose aad names the encrypted
+// upload instead of a chat: {v:3, scope, att, sender_device, client_id, ts},
+// and whose plaintext carries that upload's key (same chunk format as chat
+// attachments, below):
+//   story: {kind:"story", type:"photo"|"video", att_id, key, nonce, chunks,
+//           size, mime, width, height, duration_ms, thumb}
+//   file:  {kind:"file", att_id, key, nonce, chunks, size, mime, name}
+// with att_id equal to aad.att.
 (function (root) {
   "use strict";
   const subtle = (root.crypto || globalThis.crypto).subtle;
   const getRandom = (n) => (root.crypto || globalThis.crypto).getRandomValues(new Uint8Array(n));
   const enc = new TextEncoder();
   const dec = new TextDecoder("utf-8", { fatal: true });
-  const WRAP_INFO = enc.encode("orbit/v1/wrap");
-  const SIG_TAG = enc.encode("orbit/v1/sig");
-  const WRAP_INFO_V2 = enc.encode("orbit/v2/wrap");
-  const SIG_TAG_V2 = enc.encode("orbit/v2/sig");
   const WRAP_INFO_V3 = enc.encode("orbit/v3/wrap");
   const SIG_TAG_V3 = enc.encode("orbit/v3/sig");
   const PREKEY_TAG = enc.encode("orbit/v1/prekey");
@@ -255,11 +264,9 @@
   // ---------- envelope ----------
   async function sigDigest(aadB, nonce, ct, recipients, tag) {
     const sorted = recipients.slice().sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
-    const v3 = tag === SIG_TAG_V3;
-    const parts = [lp(tag || SIG_TAG), lp(aadB), lp(nonce), lp(ct), u32(sorted.length)];
+    const parts = [lp(tag), lp(aadB), lp(nonce), lp(ct), u32(sorted.length)];
     for (const r of sorted) {
-      parts.push(lp(enc.encode(r.device_id)));
-      if (v3) parts.push(lp(enc.encode(r.prekey_id)));
+      parts.push(lp(enc.encode(r.device_id)), lp(enc.encode(r.prekey_id)));
       parts.push(lp(b64d(r.eph_pub, 32)), lp(b64d(r.wrap_nonce, 12)), lp(b64d(r.wrapped, 48)));
     }
     return new Uint8Array(await subtle.digest("SHA-256", concat(...parts)));
@@ -267,46 +274,31 @@
 
   async function kekFor(shared, ephPub, recipientPub, usage, info) {
     const ikm = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: concat(ephPub, recipientPub), info: info || WRAP_INFO },
+    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: concat(ephPub, recipientPub), info },
       ikm, { name: "AES-GCM", length: 256 }, false, [usage]);
   }
 
-  // sender: { deviceId, edPriv }. recipients: [{device_id, x25519_pub}] (b64url).
-  // plain: an object, e.g. {kind:"text", body, reply_to, fuse}.
-  async function encryptDM(conv, sender, recipients, plain, opts) {
-    opts = opts || {};
-    const aadB = enc.encode(JSON.stringify({
-      v: 1, scope: "dm", conv, sender_device: sender.deviceId,
-      client_id: opts.clientId || b64e(getRandom(16)), ts: opts.ts || Date.now(),
-    }));
-    return seal(1, aadB, sender, recipients, plain);
-  }
-
-  const WRAP_INFOS = { 1: WRAP_INFO, 2: WRAP_INFO_V2, 3: WRAP_INFO_V3 };
-  const SIG_TAGS = { 1: SIG_TAG, 2: SIG_TAG_V2, 3: SIG_TAG_V3 };
-  // v1/v2 recipients: [{device_id, x25519_pub}] (the permanent key).
-  // v3 recipients: [{device_id, prekey: {prekey_id, x25519_pub}}] (the
-  // current daily key; recipientsV3 picks and checks them).
-  async function seal(v, aadB, sender, recipients, plain) {
-    const wrapInfo = WRAP_INFOS[v], sigTag = SIG_TAGS[v];
+  // recipients: [{device_id, prekey: {prekey_id, x25519_pub}}] (each
+  // device's current daily key; recipientsV3 picks and checks them).
+  async function seal(aadB, sender, recipients, plain) {
+    const v = 3, wrapInfo = WRAP_INFO_V3, sigTag = SIG_TAG_V3;
     const msgKeyBytes = getRandom(32);
     const nonce = getRandom(12);
     const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
     const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, enc.encode(JSON.stringify(plain))));
     const out = [];
     for (const r of recipients) {
-      if (v === 3 && !(r.prekey && ID16.test(r.prekey.prekey_id))) throw new Error("no daily key for a recipient");
-      const rPub = b64d(v === 3 ? r.prekey.x25519_pub : r.x25519_pub, 32);
+      if (!(r.prekey && ID16.test(r.prekey.prekey_id))) throw new Error("no daily key for a recipient");
+      const rPub = b64d(r.prekey.x25519_pub, 32);
       const rKey = await subtle.importKey("raw", rPub, { name: "X25519" }, false, []);
       const eph = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
       const ephPub = await raw(eph.publicKey);
       const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: rKey }, eph.privateKey, 256));
       const kek = await kekFor(shared, ephPub, rPub, "encrypt", wrapInfo);
       const wrapNonce = getRandom(12);
-      const wrapAad = enc.encode(v === 3 ? r.device_id + r.prekey.prekey_id : r.device_id);
+      const wrapAad = enc.encode(r.device_id + r.prekey.prekey_id);
       const wrapped = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: wrapNonce, additionalData: wrapAad }, kek, msgKeyBytes));
-      if (v === 3) out.push({ device_id: r.device_id, prekey_id: r.prekey.prekey_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
-      else out.push({ device_id: r.device_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
+      out.push({ device_id: r.device_id, prekey_id: r.prekey.prekey_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
     }
     msgKeyBytes.fill(0);
     const digest = await sigDigest(aadB, nonce, ct, out, sigTag);
@@ -314,93 +306,49 @@
     return { v, aad: b64e(aadB), nonce: b64e(nonce), ciphertext: b64e(ct), recipients: out, sig: b64e(sig) };
   }
 
-  // ---------- envelope v2 (Phase E2) ----------
-  // v1's structure with a wider aad:
-  //   {v:2, scope, conv | group, sender_device, client_id, ts, target?}
-  //   scope "dm" | "group" for messages, "vote" | "react" for votes and
-  //   reactions; exactly one of conv (a DM) / group; target = the server
-  //   message id a vote or reaction belongs to (only for those).
-  // Domain-separated from v1: HKDF info "orbit/v2/wrap", signature tag
-  // "orbit/v2/sig". The plaintext is strict JSON by kind (validatePlain).
-  // chat: { conv } or { group }. opts: { target, clientId, ts }.
-  async function encryptV2(scope, chat, sender, recipients, plain, opts) {
-    return encryptWith(2, scope, chat, sender, recipients, plain, opts);
-  }
+  // ---------- envelope v3 ----------
+  // The aad: {v:3, scope, conv | group | att, sender_device, client_id, ts,
+  // target?}. scope "dm" | "group" for messages, "vote" | "react" for votes
+  // and reactions (target = the server message id they belong to), "story"
+  // | "file" for Phase E4's shared items (att = the encrypted upload). The
+  // plaintext is strict JSON by kind (validatePlain).
+  // chat: { conv }, { group } or { att }. opts: { target, clientId, ts, limits }.
   // ---------- envelope v3 (Phase E3.5): everything new is sent this way ----------
   // recipients: recipientsV3(...).recipients.
   async function encryptV3(scope, chat, sender, recipients, plain, opts) {
-    return encryptWith(3, scope, chat, sender, recipients, plain, opts);
-  }
-  async function encryptWith(v, scope, chat, sender, recipients, plain, opts) {
     opts = opts || {};
-    const aad = { v, scope };
-    if (chat.group) aad.group = chat.group; else aad.conv = chat.conv;
+    const aad = { v: 3, scope };
+    const shared = scope === "story" || scope === "file";
+    if (shared) { if (!chat.att || plain.att_id !== chat.att) throw new Error("the envelope must name its upload"); aad.att = chat.att; }
+    else if (chat.group) aad.group = chat.group; else aad.conv = chat.conv;
     aad.sender_device = sender.deviceId;
     aad.client_id = opts.clientId || b64e(getRandom(16));
     aad.ts = opts.ts || Date.now();
     if (scope === "vote" || scope === "react") aad.target = opts.target;
     const err = validatePlain(plain, scope, opts.limits);
     if (err) throw new Error("invalid plaintext: " + err);
-    return seal(v, enc.encode(JSON.stringify(aad)), sender, recipients, plain);
+    return seal(enc.encode(JSON.stringify(aad)), sender, recipients, plain);
   }
 
-  // me: { deviceId, xPriv, xPub (b64url) }. senderKeys: Map device_id ->
-  // ed25519_pub (b64url) of the message AUTHOR's devices only. seen: Map
-  // client_id -> message id (replay check), updated on success. msgId: the
-  // server's id for this message.
-  // Returns {ok:true, plain, aad} or {ok:false, reason}. Never throws.
-  async function decryptDM(env, conv, me, senderKeys, seen, msgId) {
-    try {
-      if (!env || env.v !== 1 || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
-      const aadB = b64d(env.aad);
-      const aad = JSON.parse(dec.decode(aadB));
-      if (!aad || aad.v !== 1 || aad.scope !== "dm" || typeof aad.client_id !== "string") return { ok: false, reason: "shape" };
-      const edPub = senderKeys.get(aad.sender_device);
-      if (!edPub) return { ok: false, reason: "unknown_sender" };
-      const nonce = b64d(env.nonce, 12), ct = b64d(env.ciphertext);
-      // 1. the signature, before anything is used
-      const vKey = await subtle.importKey("raw", b64d(edPub, 32), { name: "Ed25519" }, false, ["verify"]);
-      const digest = await sigDigest(aadB, nonce, ct, env.recipients);
-      if (!(await subtle.verify({ name: "Ed25519" }, vKey, b64d(env.sig, 64), digest))) return { ok: false, reason: "bad_signature" };
-      // 2. it was written for THIS conversation (the server can't move it)
-      if (aad.conv !== conv) return { ok: false, reason: "wrong_conversation" };
-      // 3. no replays: one client_id, one message
-      const prev = seen.get(aad.client_id);
-      if (prev !== undefined && prev !== msgId) return { ok: false, reason: "duplicate" };
-      // 4. unwrap our copy of the message key, then the message
-      const mine = env.recipients.find((r) => r.device_id === me.deviceId);
-      if (!mine) return { ok: false, reason: "not_for_this_device" };
-      const ephPub = b64d(mine.eph_pub, 32), myPub = b64d(me.xPub, 32);
-      const ephKey = await subtle.importKey("raw", ephPub, { name: "X25519" }, false, []);
-      const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: ephKey }, me.xPriv, 256));
-      const kek = await kekFor(shared, ephPub, myPub, "decrypt");
-      const msgKeyBytes = new Uint8Array(await subtle.decrypt(
-        { name: "AES-GCM", iv: b64d(mine.wrap_nonce, 12), additionalData: enc.encode(me.deviceId) }, kek, b64d(mine.wrapped, 48)));
-      const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
-      msgKeyBytes.fill(0);
-      const pt = await subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, ct);
-      const plain = JSON.parse(dec.decode(pt));
-      if (!plain || typeof plain !== "object" || plain.kind !== "text" || typeof plain.body !== "string") return { ok: false, reason: "shape" };
-      seen.set(aad.client_id, msgId);
-      return { ok: true, plain, aad };
-    } catch (_e) {
-      return { ok: false, reason: "failed" };
-    }
-  }
-
-  // Decrypt v1 (DM text, E1), v2 or v3. For v3, me.prekey(prekey_id) must
-  // return this device's private daily key { priv, pub (b64url) }, or null
-  // once it's deleted (-> reason "prekey_deleted": forward secrecy working).
-  // expect: { scope: "dm"|"group"|"vote"|"react",
-  // conv | group: where it arrived, target: the message a vote/reaction is
-  // attached to, kind: the type the server says it is (messages only),
+  // Decrypt a v3 envelope (and nothing else: v1/v2 -> reason "old_format").
+  // me: { deviceId, prekey(prekey_id) }; me.prekey must return this device's
+  // private daily key { priv, pub (b64url) }, or null once it's deleted (->
+  // reason "prekey_deleted": forward secrecy working). senderKeys: Map
+  // device_id -> ed25519_pub of the AUTHOR's devices only. seen: Map
+  // client_id -> seen key (replay check), updated on success.
+  // expect: { scope: "dm"|"group"|"vote"|"react"|"story"|"file",
+  // conv | group | att: where it arrived, target: the message a vote/reaction
+  // is attached to, kind: the type the server says it is (messages only),
   // limits }. seenKey: the identity the replay check binds a client_id to
   // (the server message id, or "vote:<target>:<author>").
   // Returns {ok:true, plain, aad} or {ok:false, reason}. Never throws.
   async function openEnvelope(env, expect, me, senderKeys, seen, seenKey) {
     try {
-      if (!env || ![1, 2, 3].includes(env.v) || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
-      const v = env.v;
+      // Phase E4: only v3. Older envelopes were wrapped to the permanent key,
+      // which is never used to decrypt any more.
+      if (env && (env.v === 1 || env.v === 2)) return { ok: false, reason: "old_format" };
+      if (!env || env.v !== 3 || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
+      const v = 3;
       const aadB = b64d(env.aad);
       const aad = JSON.parse(dec.decode(aadB));
       if (!aad || aad.v !== v || typeof aad.client_id !== "string" || typeof aad.sender_device !== "string") return { ok: false, reason: "shape" };
@@ -409,21 +357,17 @@
       const nonce = b64d(env.nonce, 12), ct = b64d(env.ciphertext);
       // 1. the signature, before anything is used
       const vKey = await subtle.importKey("raw", b64d(edPub, 32), { name: "Ed25519" }, false, ["verify"]);
-      const digest = await sigDigest(aadB, nonce, ct, env.recipients, SIG_TAGS[v]);
+      const digest = await sigDigest(aadB, nonce, ct, env.recipients, SIG_TAG_V3);
       if (!(await subtle.verify({ name: "Ed25519" }, vKey, b64d(env.sig, 64), digest))) return { ok: false, reason: "bad_signature" };
       // 2. it was written for THIS place: scope, chat, target
       const keys = Object.keys(aad).sort().join(",");
-      if (v === 1) {
-        if (expect.scope !== "dm" || aad.scope !== "dm" || keys !== "client_id,conv,scope,sender_device,ts,v") return { ok: false, reason: "wrong_scope" };
-      } else {
-        const chatKey = expect.group ? "group" : "conv";
-        const targeted = expect.scope === "vote" || expect.scope === "react";
-        const want = ["client_id", chatKey, "scope", "sender_device", "ts", "v"].concat(targeted ? ["target"] : []).sort().join(",");
-        if (aad.scope !== expect.scope || keys !== want) return { ok: false, reason: "wrong_scope" };
-        if (targeted && aad.target !== expect.target) return { ok: false, reason: "wrong_target" };
-      }
-      const chatKey = expect.group ? "group" : "conv";
-      if (aad[chatKey] !== (expect.group || expect.conv)) return { ok: false, reason: "wrong_conversation" };
+      const sharedItem = expect.scope === "story" || expect.scope === "file";
+      const chatKey = sharedItem ? "att" : expect.group ? "group" : "conv";
+      const targeted = expect.scope === "vote" || expect.scope === "react";
+      const want = ["client_id", chatKey, "scope", "sender_device", "ts", "v"].concat(targeted ? ["target"] : []).sort().join(",");
+      if (aad.scope !== expect.scope || keys !== want) return { ok: false, reason: "wrong_scope" };
+      if (targeted && aad.target !== expect.target) return { ok: false, reason: "wrong_target" };
+      if (aad[chatKey] !== (sharedItem ? expect.att : expect.group || expect.conv)) return { ok: false, reason: "wrong_conversation" };
       if (typeof aad.ts !== "number" || !Number.isInteger(aad.ts)) return { ok: false, reason: "shape" };
       // 3. no replays: one client_id, one message (or one vote slot)
       const prev = seen.get(aad.client_id);
@@ -431,32 +375,24 @@
       // 4. unwrap our copy of the message key, then the message
       const mine = env.recipients.find((r) => r.device_id === me.deviceId);
       if (!mine) return { ok: false, reason: "not_for_this_device" };
-      let myPriv = me.xPriv, myPub = b64d(me.xPub, 32), wrapAad = enc.encode(me.deviceId);
-      if (v === 3) {
-        // the private half of the daily key it was wrapped to; NEVER the
-        // permanent key
-        if (typeof mine.prekey_id !== "string" || !ID16.test(mine.prekey_id)) return { ok: false, reason: "shape" };
-        const pk = me.prekey ? await me.prekey(mine.prekey_id) : null;
-        if (!pk) return { ok: false, reason: "prekey_deleted" };
-        myPriv = pk.priv; myPub = b64d(pk.pub, 32); wrapAad = enc.encode(me.deviceId + mine.prekey_id);
-      }
+      // the private half of the daily key it was wrapped to; NEVER the
+      // permanent key
+      if (typeof mine.prekey_id !== "string" || !ID16.test(mine.prekey_id)) return { ok: false, reason: "shape" };
+      const pk = me.prekey ? await me.prekey(mine.prekey_id) : null;
+      if (!pk) return { ok: false, reason: "prekey_deleted" };
+      const myPriv = pk.priv, myPub = b64d(pk.pub, 32), wrapAad = enc.encode(me.deviceId + mine.prekey_id);
       const ephPub = b64d(mine.eph_pub, 32);
       const ephKey = await subtle.importKey("raw", ephPub, { name: "X25519" }, false, []);
       const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: ephKey }, myPriv, 256));
-      const kek = await kekFor(shared, ephPub, myPub, "decrypt", WRAP_INFOS[v]);
+      const kek = await kekFor(shared, ephPub, myPub, "decrypt", WRAP_INFO_V3);
       const msgKeyBytes = new Uint8Array(await subtle.decrypt(
         { name: "AES-GCM", iv: b64d(mine.wrap_nonce, 12), additionalData: wrapAad }, kek, b64d(mine.wrapped, 48)));
       const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
       msgKeyBytes.fill(0);
       const pt = await subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, ct);
-      let plain = JSON.parse(dec.decode(pt));
-      if (v === 1) {
-        // E1 DM text: {kind:"text", body, reply_to, fuse}
-        if (!plain || typeof plain !== "object" || plain.kind !== "text" || typeof plain.body !== "string") return { ok: false, reason: "shape" };
-        plain = { kind: "text", body: plain.body, reply_to: typeof plain.reply_to === "string" ? plain.reply_to : null };
-      } else if (validatePlain(plain, expect.scope, expect.limits)) {
-        return { ok: false, reason: "shape" };
-      }
+      const plain = JSON.parse(dec.decode(pt));
+      if (validatePlain(plain, expect.scope, expect.limits)) return { ok: false, reason: "shape" };
+      if (sharedItem && plain.att_id !== aad.att) return { ok: false, reason: "wrong_conversation" };
       if (expect.kind && plain.kind !== expect.kind) return { ok: false, reason: "wrong_kind" };
       seen.set(aad.client_id, seenKey);
       return { ok: true, plain, aad };
@@ -494,6 +430,8 @@
   function validatePlain(p, scope, limits) {
     const L = Object.assign({}, LIMITS, limits || {});
     if (!p || typeof p !== "object" || Array.isArray(p)) return "not_object";
+    if (scope === "story") return validStory(p, L);
+    if (scope === "file") return validSharedFile(p, L);
     if (scope === "vote") {
       if (!exactKeys(p, ["kind", "choice"]) || p.kind !== "vote") return "keys";
       const c = p.choice;
@@ -695,6 +633,52 @@
     return p.reply_to === null || (typeof p.reply_to === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(p.reply_to)) ? null : "reply_to";
   }
 
+  // ---------- Phase E4: stories and Files-tab files ----------
+  // L.storyMax / L.fileMax: the server's limits (plaintext bytes);
+  // L.storyVideoMs: the longest story video, in ms.
+  const STORY_KEYS = ["kind", "type", "att_id", "key", "nonce", "chunks", "size", "mime", "width", "height", "duration_ms", "thumb"];
+  const FILE_KEYS = ["kind", "att_id", "key", "nonce", "chunks", "size", "mime", "name"];
+  const STORY_VIDEO_TOLERANCE_MS = 250;   // phones often record 15.03 s for "15 s"
+  function sharedKey(p, max) {
+    if (typeof p.att_id !== "string" || !ATT_ID.test(p.att_id)) return "att_id";
+    try { b64d(p.key, 32); b64d(p.nonce, 12); } catch (_e) { return "key"; }
+    if (!Number.isInteger(p.size) || p.size < 0 || p.size > max) return "size";
+    if (p.chunks !== chunkCount(p.size)) return "chunks";
+    return null;
+  }
+  function validThumb(t) {
+    if (t === null) return null;
+    let b;
+    try { b = b64d(t); } catch (_e) { return "thumb"; }
+    return b.length > THUMB_MAX || b.length < 4 || b[0] !== 0xFF || b[1] !== 0xD8 || b[2] !== 0xFF ? "thumb" : null;
+  }
+  function validStory(p, L) {
+    if (!exactKeys(p, STORY_KEYS) || p.kind !== "story") return "keys";
+    if (p.type !== "photo" && p.type !== "video") return "type";
+    const bad = sharedKey(p, L.storyMax || 50 * 1024 * 1024);
+    if (bad) return bad;
+    if (p.size === 0) return "size";
+    if (p.type === "photo") {
+      if (p.mime !== "image/jpeg") return "mime";
+      if (!dim(p.width) || !dim(p.height)) return "size_px";
+      if (p.duration_ms !== null) return "duration";
+    } else {
+      if (p.mime !== "video/mp4" && p.mime !== "video/quicktime") return "mime";
+      if (!((p.width === null && p.height === null) || (dim(p.width) && dim(p.height)))) return "size_px";
+      const maxMs = (L.storyVideoMs || 15000) + STORY_VIDEO_TOLERANCE_MS;
+      if (!Number.isInteger(p.duration_ms) || p.duration_ms < 0 || p.duration_ms > maxMs) return "duration";
+    }
+    return validThumb(p.thumb);
+  }
+  function validSharedFile(p, L) {
+    if (!exactKeys(p, FILE_KEYS) || p.kind !== "file") return "keys";
+    const bad = sharedKey(p, L.fileMax || 2 * 1024 * 1024 * 1024);
+    if (bad) return bad;
+    if (typeof p.mime !== "string" || !/^[a-z]+\/[a-z0-9][a-z0-9.+-]{0,80}$/.test(p.mime)) return "mime";
+    if (!line(p.name, 180, true) || /[/\\]/.test(p.name)) return "name";
+    return null;
+  }
+
   // ---------- safety code ----------
   // SHA-256 over BOTH people's device Ed25519 public keys (32 bytes each),
   // sorted bytewise and concatenated. The first 30 bytes (240 bits) become
@@ -712,8 +696,8 @@
   }
 
   const api = {
-    supported, generateDevice, generateDeviceForStorage, importDeviceKeys, checkDeviceKeys, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
-    encryptV2, encryptV3, openEnvelope, generatePrekey, verifyPrekey, usablePrekey, recipientsV3, importPrekey, checkPrekeyPair,
+    supported, generateDevice, generateDeviceForStorage, importDeviceKeys, checkDeviceKeys, verifyBundle, safetyCode, b64e, b64d, bundleBytes,
+    encryptV3, openEnvelope, generatePrekey, verifyPrekey, usablePrekey, recipientsV3, importPrekey, checkPrekeyPair,
     prekeyBytes, PREKEY_WINDOW, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
     ATT_CHUNK, ATT_MAX, ATT_TYPES, ATT_ID, chunkCount, ciphertextSize, ctRange, newAttachmentSecret, importAttKey,
     encryptChunk, decryptChunk, encryptBlob, decryptChunks,

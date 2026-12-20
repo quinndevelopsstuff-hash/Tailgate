@@ -154,6 +154,13 @@ GROUP_MAX_RECIPIENTS = 250             # 50 members x 5 devices
 # characters -> ~11 KB of base64 ciphertext) a group envelope is ~72 KB.
 # 88 KB leaves ~20% headroom. DMs keep 64 KB.
 MAX_GROUP_ENVELOPE_BYTES = 88 * 1024
+# Phase E4: a story or a Files-tab file goes to its audience (at most 50
+# people) and the poster: up to 51 x 5 devices. Its plaintext (the file key,
+# type, size, name, dimensions and a <= 4 KB thumbnail) is at most ~6 KB, so
+# the envelope stays under the same 88 KB cap.
+AUDIENCE_MAX = 50
+AUDIENCE_MAX_RECIPIENTS = (AUDIENCE_MAX + 1) * MAX_DEVICES
+AUDIENCE_SCOPES = ("story", "file")
 
 
 def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict[str, str], *,
@@ -161,16 +168,18 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
     """Shape only, for envelope v3 (Phase E3.5; v1 and v2 are no longer
     accepted for anything new).
 
-    scope: what is being sent ("dm" or "group" message, "vote", "react").
-    The aad must say exactly that, name chat_id (as "conv" in a DM, "group"
-    in a group; `group` says which), and for vote/react name `target`, the
-    message id. sender_devices: the sender's ACTIVE device ids.
+    scope: what is being sent ("dm" or "group" message, "vote", "react",
+    or Phase E4's "story" / "file"). The aad must say exactly that, name
+    chat_id (as "conv" in a DM, "group" in a group; `group` says which; for a
+    story or file "att", the encrypted upload's id, so the key can't be moved
+    to other ciphertext), and for vote/react name `target`, the message id. sender_devices: the sender's ACTIVE device ids.
     recipients: {device_id: its current prekey_id}, the devices it must be
     addressed to, exactly, each with exactly that daily key. Returns (stored
     JSON text, None) or (None, error code). Never looks at what the message
     says. known: every active device of the people involved (stale ones
     included); naming one that isn't is "unknown_device"."""
-    group = group or scope == "group"
+    audience = scope in AUDIENCE_SCOPES
+    group = group or scope == "group" or audience
     if not isinstance(env, dict) or set(env) != {"v", "aad", "nonce", "ciphertext", "recipients", "sig"}:
         return None, "bad_envelope"
     try:
@@ -194,7 +203,7 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
         aad = json.loads(aad_raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None, "bad_envelope"
-    chat_key = "group" if group else "conv"
+    chat_key = "att" if audience else "group" if group else "conv"
     want = {"v", "scope", chat_key, "sender_device", "client_id", "ts"}
     if scope in ("vote", "react"):
         want.add("target")
@@ -215,7 +224,7 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
     recips = env["recipients"]
     if not isinstance(recips, list) or not recips:
         return None, "bad_envelope"
-    if len(recips) > (GROUP_MAX_RECIPIENTS if group else 2 * MAX_DEVICES):
+    if len(recips) > (AUDIENCE_MAX_RECIPIENTS if audience else GROUP_MAX_RECIPIENTS if group else 2 * MAX_DEVICES):
         return None, "too_long"
     named = {}
     for r in recips:
@@ -415,6 +424,35 @@ def install(socketio, cfg, db, allow, h):
                 return None, "members_changed"
         return check_envelope(env, gid, sender_devs, required, scope=scope, target=target, group=True, known=active)
 
+    @socketio.on("audience_keys_for")
+    def on_audience_keys_for(data):
+        """Phase E4: public bundles of the people a story or file is about to
+        be shared with, and the caller's own. The audience is checked exactly
+        as it will be when posting (allowed, not blocked, at most 50)."""
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        aud, err = h.audience(login, data.get("audience") if isinstance(data, dict) else None)
+        if err:
+            return {"ok": False, "error": err}
+        return {"ok": True, "members": [h.uid(lg) for lg in [login] + aud],
+                "devices": bundles_out(db.dev_for([login] + aud)), "server_time": h.now_ms()}
+
+    def check_audience_envelope(env, att_id: str, sender: str, audience: list[str], scope: str):
+        """Recipients: every active, non-stale device of every audience member
+        and of the poster, no more, no less, each with its current daily key.
+        Someone with no current daily key (or no device yet) is left out, as
+        in E3.5: they won't see it."""
+        sender_rows = db.dev_list(sender)
+        if not sender_rows:
+            return None, "no_device"
+        rows = db.dev_for(sorted(set(audience) | {sender}))
+        required = required_recipients(rows)
+        if not required:
+            return None, "no_device"
+        return check_envelope(env, att_id, {r["device_id"] for r in sender_rows}, required, scope=scope,
+                              known={r["device_id"] for r in rows if r["removed_at"] is None})
+
     def on_user_removed(login: str) -> None:
         if db.dev_delete_login(login):
             log.info("Deleted the devices of a removed user")
@@ -428,6 +466,7 @@ def install(socketio, cfg, db, allow, h):
 
     return type("E2EE", (), {
         "check_dm_envelope": staticmethod(check_dm_envelope), "check_group_envelope": staticmethod(check_group_envelope),
+        "check_audience_envelope": staticmethod(check_audience_envelope),
         "on_user_removed": staticmethod(on_user_removed), "tell_partners": staticmethod(tell_partners),
         "sweep": staticmethod(sweep),
     })()

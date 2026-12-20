@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -156,40 +156,6 @@ CREATE TABLE IF NOT EXISTS seen (
     seen_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_seen_message ON seen(message_id);
-
-CREATE TABLE IF NOT EXISTS files (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner_login   TEXT    NOT NULL,
-    storage_name  TEXT    NOT NULL UNIQUE,
-    original_name TEXT    NOT NULL,
-    size_bytes    INTEGER NOT NULL,
-    preview_mime  TEXT,
-    created_at    INTEGER NOT NULL,
-    expires_at    INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
-CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_login);
-
-CREATE TABLE IF NOT EXISTS stories (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner_login  TEXT    NOT NULL,
-    kind         TEXT    NOT NULL,
-    storage_name TEXT    NOT NULL UNIQUE,
-    mime         TEXT    NOT NULL,
-    size_bytes   INTEGER NOT NULL,
-    duration_ms  INTEGER,
-    created_at   INTEGER NOT NULL,
-    expires_at   INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
-CREATE INDEX IF NOT EXISTS idx_stories_owner ON stories(owner_login);
-
-CREATE TABLE IF NOT EXISTS story_views (
-    story_id  INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
-    login     TEXT    NOT NULL,
-    viewed_at INTEGER NOT NULL,
-    PRIMARY KEY (story_id, login)
-);
 
 CREATE TABLE IF NOT EXISTS upload_events (
     login      TEXT    NOT NULL,
@@ -476,6 +442,64 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# Phase E4: Stories and the Files tab are end-to-end encrypted, each to an
+# audience the poster chose. The server keeps only ciphertext (in
+# <upload_dir>/chat/, uploaded like a chat attachment), the envelope that
+# carries its key to the audience's devices, and the audience (logins).
+# Created after the v12 migration, which drops the old plaintext tables.
+SCHEMA_E4 = """
+CREATE TABLE IF NOT EXISTS files (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_login  TEXT    NOT NULL,
+    att_id       TEXT    NOT NULL UNIQUE,
+    storage_name TEXT    NOT NULL UNIQUE,
+    size_bytes   INTEGER NOT NULL,
+    chunks       INTEGER NOT NULL,
+    envelope     TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_login);
+
+CREATE TABLE IF NOT EXISTS file_audience (
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    login   TEXT    NOT NULL,
+    PRIMARY KEY (file_id, login)
+);
+CREATE INDEX IF NOT EXISTS idx_file_audience_login ON file_audience(login);
+
+CREATE TABLE IF NOT EXISTS stories (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_login  TEXT    NOT NULL,
+    kind         TEXT    NOT NULL,
+    att_id       TEXT    NOT NULL UNIQUE,
+    storage_name TEXT    NOT NULL UNIQUE,
+    size_bytes   INTEGER NOT NULL,
+    chunks       INTEGER NOT NULL,
+    envelope     TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at);
+CREATE INDEX IF NOT EXISTS idx_stories_owner ON stories(owner_login);
+
+CREATE TABLE IF NOT EXISTS story_audience (
+    story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    login    TEXT    NOT NULL,
+    PRIMARY KEY (story_id, login)
+);
+CREATE INDEX IF NOT EXISTS idx_story_audience_login ON story_audience(login);
+
+CREATE TABLE IF NOT EXISTS story_views (
+    story_id  INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+    login     TEXT    NOT NULL,
+    viewed_at INTEGER NOT NULL,
+    PRIMARY KEY (story_id, login)
+);
+"""
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -531,6 +555,20 @@ class Database:
                 n += conn.execute(f"DELETE FROM dm_messages WHERE kind IN {kinds}").rowcount
                 if n:
                     self.dirty = True
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 12:
+                # Phase E4: Stories and the Files tab are end-to-end encrypted
+                # to a chosen audience from now on. The old plaintext ones are
+                # wiped: their rows here (views go with them), their files on
+                # disk by the upload sweeper at startup (nothing refers to
+                # them any more).
+                n = 0
+                for table in ("story_views", "stories", "files"):
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone():
+                        n += conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                        conn.execute(f"DROP TABLE {table}")
+                if n:
+                    self.dirty = True
+            conn.executescript(SCHEMA_E4)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             conn.close()
@@ -795,19 +833,16 @@ class Database:
 
     # ---- files ------------------------------------------------------------
 
-    _FILE_SELECT = (
-        "SELECT f.id, f.owner_login, f.storage_name, f.original_name, f.size_bytes, f.preview_mime, "
-        "f.created_at, f.expires_at, u.display_name, u.nickname "
-        "FROM files f LEFT JOIN users u ON u.login = f.owner_login "
-    )
-
     _USAGE = ("SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?) "
               "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE owner_login = ? AND expires_at > ?) "
-              "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM att_uploads WHERE owner_login = ?)")
+              "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM att_uploads WHERE owner_login = ? AND scope != 'story')")
+    _STORY_USAGE = ("SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM stories WHERE owner_login = ? AND expires_at > ?) "
+                    "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM att_uploads WHERE owner_login = ? AND scope = 'story')")
 
     def file_usage(self, login: str) -> int:
         """Bytes counted toward the files quota: the Files tab, chat
-        attachments, and encrypted uploads still in progress."""
+        attachments, and encrypted uploads still in progress (stories have
+        their own quota)."""
         t = now_ms()
         with self.tx() as conn:
             return conn.execute(self._USAGE, (login, t, login, t, login)).fetchone()[0]
@@ -824,7 +859,9 @@ class Database:
         with self.tx() as conn:
             if conn.execute("SELECT COUNT(*) FROM att_uploads WHERE owner_login = ?", (owner,)).fetchone()[0] >= max_pending:
                 return "too_many_uploads"
-            if conn.execute(self._USAGE, (owner, t, owner, t, owner)).fetchone()[0] + size > quota:
+            used = (conn.execute(self._STORY_USAGE, (owner, t, owner)) if scope == "story"
+                    else conn.execute(self._USAGE, (owner, t, owner, t, owner))).fetchone()[0]
+            if used + size > quota:
                 return "quota"
             conn.execute("INSERT INTO att_uploads (id, owner_login, scope, kind, storage_name, size_bytes, chunks, "
                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -935,40 +972,107 @@ class Database:
         with self.tx() as conn:
             return {r[0] for r in conn.execute("SELECT storage_name FROM attachments")}
 
-    def add_file(self, login: str, storage_name: str, name: str, size: int,
-                 preview_mime: str | None, lifetime_s: int) -> sqlite3.Row:
+    # ---- Files tab and Stories (Phase E4): encrypted, with an audience ------
+
+    _FILE_SELECT = (
+        "SELECT f.id, f.owner_login, f.att_id, f.storage_name, f.size_bytes, f.chunks, f.envelope, "
+        "f.created_at, f.expires_at, u.display_name, u.nickname "
+        "FROM files f LEFT JOIN users u ON u.login = f.owner_login "
+    )
+    _STORY_SELECT = (
+        "SELECT s.id, s.owner_login, s.kind, s.att_id, s.storage_name, s.size_bytes, s.chunks, s.envelope, "
+        "s.created_at, s.expires_at, u.display_name, u.nickname, "
+        "(SELECT COUNT(*) FROM story_views v WHERE v.story_id = s.id) AS view_count "
+        "FROM stories s LEFT JOIN users u ON u.login = s.owner_login "
+    )
+    _AUD = {"files": ("file_audience", "file_id", "f"), "stories": ("story_audience", "story_id", "s")}
+
+    def add_shared(self, table: str, owner: str, att_id: str, envelope: str, audience: list[str],
+                   lifetime_s: int, video_limit: int | None = None) -> tuple[sqlite3.Row | None, str | None]:
+        """Turn a finished encrypted upload (scope "file" or "story") into a
+        Files-tab file or a story, with its envelope and audience, in ONE
+        transaction: the upload must still be the owner's, finished and of
+        the right scope; a video story must still fit the daily limit.
+        Returns (row, None) or (None, error code)."""
+        assert table in self._AUD
+        aud_table, col, alias = self._AUD[table]
+        scope = "file" if table == "files" else "story"
         t = now_ms()
         with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO files (owner_login, storage_name, original_name, size_bytes, preview_mime, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (login, storage_name, name, size, preview_mime, t, t + lifetime_s * 1000),
-            )
-            return conn.execute(self._FILE_SELECT + "WHERE f.id = ?", (cur.lastrowid,)).fetchone()
+            up = conn.execute("SELECT * FROM att_uploads WHERE id = ?", (att_id,)).fetchone()
+            if up is None or up["owner_login"] != owner or up["scope"] != scope:
+                return None, "bad_attachment"
+            if up["finished_at"] is None:
+                return None, "not_finished"
+            if table == "stories" and up["kind"] == "video" and video_limit is not None:
+                n = conn.execute("SELECT COUNT(*) FROM upload_events WHERE login = ? AND kind = 'story_video' "
+                                 "AND created_at > ?", (owner, t - 24 * 3600 * 1000)).fetchone()[0]
+                if n >= video_limit:
+                    return None, "video_limit"
+            conn.execute("DELETE FROM att_uploads WHERE id = ?", (att_id,))
+            if table == "files":
+                cur = conn.execute(
+                    "INSERT INTO files (owner_login, att_id, storage_name, size_bytes, chunks, envelope, created_at, "
+                    "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (owner, att_id, up["storage_name"], up["size_bytes"], up["chunks"], envelope, t, t + lifetime_s * 1000))
+            else:
+                cur = conn.execute(
+                    "INSERT INTO stories (owner_login, kind, att_id, storage_name, size_bytes, chunks, envelope, "
+                    "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (owner, up["kind"], att_id, up["storage_name"], up["size_bytes"], up["chunks"], envelope, t,
+                     t + lifetime_s * 1000))
+                if up["kind"] == "video":
+                    conn.execute("INSERT INTO upload_events (login, kind, created_at) VALUES (?, 'story_video', ?)", (owner, t))
+            conn.executemany(f"INSERT INTO {aud_table} ({col}, login) VALUES (?, ?)",
+                             [(cur.lastrowid, lg) for lg in audience])
+            sel = self._FILE_SELECT if table == "files" else self._STORY_SELECT
+            return conn.execute(sel + f"WHERE {alias}.id = ?", (cur.lastrowid,)).fetchone(), None
 
-    def list_files(self) -> list[sqlite3.Row]:
+    def _visible(self, table: str) -> str:
+        aud_table, col, alias = self._AUD[table]
+        return (f"({alias}.owner_login = ? OR EXISTS (SELECT 1 FROM {aud_table} a WHERE a.{col} = {alias}.id "
+                f"AND a.login = ?))")
+
+    def list_files(self, login: str | None = None) -> list[sqlite3.Row]:
+        """Unexpired files; with login, only the ones they posted or are in
+        the audience of. (Blocks are checked by the caller.)"""
         with self.tx() as conn:
-            return conn.execute(self._FILE_SELECT + "WHERE f.expires_at > ? ORDER BY f.id DESC", (now_ms(),)).fetchall()
+            if login is None:
+                return conn.execute(self._FILE_SELECT + "WHERE f.expires_at > ? ORDER BY f.id DESC", (now_ms(),)).fetchall()
+            return conn.execute(self._FILE_SELECT + "WHERE f.expires_at > ? AND " + self._visible("files")
+                                + " ORDER BY f.id DESC", (now_ms(), login, login)).fetchall()
 
     def get_file(self, file_id: int) -> sqlite3.Row | None:
         with self.tx() as conn:
             return conn.execute(self._FILE_SELECT + "WHERE f.id = ? AND f.expires_at > ?", (file_id, now_ms())).fetchone()
 
-    # ---- stories ----------------------------------------------------------
+    def audience(self, table: str, item_id: int) -> set[str]:
+        assert table in self._AUD
+        aud_table, col, _ = self._AUD[table]
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute(f"SELECT login FROM {aud_table} WHERE {col} = ?", (item_id,))}
 
-    _STORY_SELECT = (
-        "SELECT s.id, s.owner_login, s.kind, s.storage_name, s.mime, s.size_bytes, s.duration_ms, "
-        "s.created_at, s.expires_at, u.display_name, u.nickname, "
-        "(SELECT COUNT(*) FROM story_views v WHERE v.story_id = s.id) AS view_count "
-        "FROM stories s LEFT JOIN users u ON u.login = s.owner_login "
-    )
+    def audiences(self, table: str, ids: list[int]) -> dict[int, set[str]]:
+        """{id: owner + audience} for removal notices."""
+        assert table in self._AUD
+        aud_table, col, _ = self._AUD[table]
+        out: dict[int, set[str]] = {}
+        if not ids:
+            return out
+        with self.tx() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                q = ",".join("?" * len(chunk))
+                for r in conn.execute(f"SELECT id, owner_login FROM {table} WHERE id IN ({q})", chunk):
+                    out.setdefault(r[0], set()).add(r[1])
+                for r in conn.execute(f"SELECT {col}, login FROM {aud_table} WHERE {col} IN ({q})", chunk):
+                    out.setdefault(r[0], set()).add(r[1])
+        return out
 
     def story_usage(self, login: str) -> int:
+        """Bytes counted toward the story quota, uploads in progress included."""
         with self.tx() as conn:
-            return conn.execute(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM stories WHERE owner_login = ? AND expires_at > ?",
-                (login, now_ms()),
-            ).fetchone()[0]
+            return conn.execute(self._STORY_USAGE, (login, now_ms(), login)).fetchone()[0]
 
     def videos_last_24h(self, login: str) -> int:
         with self.tx() as conn:
@@ -977,22 +1081,12 @@ class Database:
                 (login, now_ms() - 24 * 3600 * 1000),
             ).fetchone()[0]
 
-    def add_story(self, login: str, kind: str, storage_name: str, mime: str, size: int,
-                  duration_ms: int | None, lifetime_s: int) -> sqlite3.Row:
-        t = now_ms()
+    def list_stories(self, login: str | None = None) -> list[sqlite3.Row]:
         with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO stories (owner_login, kind, storage_name, mime, size_bytes, duration_ms, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (login, kind, storage_name, mime, size, duration_ms, t, t + lifetime_s * 1000),
-            )
-            if kind == "video":
-                conn.execute("INSERT INTO upload_events (login, kind, created_at) VALUES (?, 'story_video', ?)", (login, t))
-            return conn.execute(self._STORY_SELECT + "WHERE s.id = ?", (cur.lastrowid,)).fetchone()
-
-    def list_stories(self) -> list[sqlite3.Row]:
-        with self.tx() as conn:
-            return conn.execute(self._STORY_SELECT + "WHERE s.expires_at > ? ORDER BY s.id", (now_ms(),)).fetchall()
+            if login is None:
+                return conn.execute(self._STORY_SELECT + "WHERE s.expires_at > ? ORDER BY s.id", (now_ms(),)).fetchall()
+            return conn.execute(self._STORY_SELECT + "WHERE s.expires_at > ? AND " + self._visible("stories")
+                                + " ORDER BY s.id", (now_ms(), login, login)).fetchall()
 
     def get_story(self, story_id: int) -> sqlite3.Row | None:
         with self.tx() as conn:
@@ -1003,7 +1097,8 @@ class Database:
             return {r[0] for r in conn.execute("SELECT story_id FROM story_views WHERE login = ?", (login,))}
 
     def add_story_view(self, story_id: int, login: str) -> bool:
-        """Record a view. Returns True if it's a new viewer."""
+        """Record a view. Returns True if it's a new viewer. The caller
+        checked that login is in the story's audience."""
         with self.tx() as conn:
             row = conn.execute("SELECT owner_login FROM stories WHERE id = ? AND expires_at > ?", (story_id, now_ms())).fetchone()
             if row is None or row[0] == login:
@@ -1032,11 +1127,6 @@ class Database:
         assert table in self._UPLOAD_TABLES
         with self.tx() as conn:
             return conn.execute(f"SELECT id, storage_name FROM {table} WHERE expires_at <= ?", (now_ms(),)).fetchall()
-
-    def upload_row(self, table: str, row_id: int) -> sqlite3.Row | None:
-        assert table in self._UPLOAD_TABLES
-        with self.tx() as conn:
-            return conn.execute(f"SELECT id, owner_login, storage_name FROM {table} WHERE id = ?", (row_id,)).fetchone()
 
     def delete_upload_rows(self, table: str, ids: list[int]) -> None:
         assert table in self._UPLOAD_TABLES

@@ -319,7 +319,7 @@ class E2EETest(unittest.TestCase):
         raw.close()
         dbmod.Database(self.cfg.data_dir / "tailgate.db")   # reopen: runs the migration
         raw = self.raw_db()
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 12)
         kinds = sorted(k for (k,) in raw.execute("SELECT kind FROM dm_messages"))
         self.assertEqual(kinds, ["dice", "enc"])   # old plaintext text gone; the rest kept
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM dm_messages WHERE body LIKE ?", ("%" + SECRET + "%",)).fetchone()[0], 0)

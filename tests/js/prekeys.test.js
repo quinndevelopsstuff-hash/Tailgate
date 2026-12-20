@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 const E = require("../../tailgate/static/js/e2ee.js");
 const PK = require("../../tailgate/static/js/prekeystore.js");
 const KW = require("../../tailgate/static/js/keywatch.js");
+const { asOldVersion } = require("./v3_helpers.js");
 
 const DAY = 24 * 60 * 60 * 1000, HOUR = 60 * 60 * 1000;
 const LIFETIME = 24 * HOUR;   // what the server's hello says (lifetime_ms)
@@ -240,11 +241,11 @@ test("with a frozen clock, the sender picks by the SERVER's time", async () => {
   }
 });
 
-test("older v1/v2 messages still open with the permanent key", async () => {
+test("older v1/v2 messages are refused (Phase E4): the permanent key never decrypts", async () => {
   const alice = await phone(T0), bob = await phone(T0);
-  const recips = [alice, bob].map((p) => ({ device_id: p.dev.deviceId, x25519_pub: p.dev.xPub }));
-  const v2 = await E.encryptV2("dm", { conv: CONV }, alice.dev, recips, TEXT);
-  assert.equal((await E.openEnvelope(v2, { scope: "dm", conv: CONV }, bob.me, senderKeys(alice), new Map(), "x")).ok, true);
-  const v1 = await E.encryptDM(CONV, alice.dev, recips, { kind: "text", body: "old", reply_to: null, fuse: null });
-  assert.equal((await E.openEnvelope(v1, { scope: "dm", conv: CONV }, bob.me, senderKeys(alice), new Map(), "y")).plain.body, "old");
+  const { recipients } = await E.recipientsV3([alice.bundleAt(T0), bob.bundleAt(T0)], T0);
+  const env = await E.encryptV3("dm", { conv: CONV }, alice.dev, recipients, TEXT);
+  for (const v of [1, 2]) {
+    assert.equal((await E.openEnvelope(asOldVersion(env, v), { scope: "dm", conv: CONV }, bob.me, senderKeys(alice), new Map(), "x")).reason, "old_format");
+  }
 });

@@ -4,6 +4,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const E = require("../../tailgate/static/js/e2ee.js");
+const { withPrekey } = require("./v3_helpers.js");
 
 const MiB = E.ATT_CHUNK;
 const ATT = "AttachmentId0123456789";   // 22 characters
@@ -143,15 +144,15 @@ test("attachment plaintext: anything off is refused", () => {
 });
 
 test("an attachment envelope round-trips and its kind is checked", async () => {
-  const d = await E.generateDevice();
-  const me = { deviceId: d.deviceId, xPriv: d.xPriv, xPub: d.bundle.x25519_pub, edPriv: d.edPriv };
+  const d = await withPrekey(await E.generateDevice());
+  const me = d.me;
   const p = plain();
-  const env = await E.encryptV2("group", { group: "groupAAAAAAAAAAAAAAAAAAAAA" }, me, [{ device_id: d.deviceId, x25519_pub: d.bundle.x25519_pub }], p);
+  const env = await E.encryptV3("group", { group: "groupAAAAAAAAAAAAAAAAAAAAA" }, d.sender, [d.rcpt], p);
   const keys = new Map([[d.deviceId, d.bundle.ed25519_pub]]);
   const r = await E.openEnvelope(env, { scope: "group", group: "groupAAAAAAAAAAAAAAAAAAAAA", kind: "attachment" }, me, keys, new Map(), "m1");
   assert.ok(r.ok, r.reason);
   assert.deepEqual(r.plain, p);
   const r2 = await E.openEnvelope(env, { scope: "group", group: "groupAAAAAAAAAAAAAAAAAAAAA", kind: "text" }, me, keys, new Map(), "m1");
   assert.equal(r2.ok, false);
-  await assert.rejects(E.encryptV2("group", { group: "g" }, me, [], plain({ size: 0 })));
+  await assert.rejects(E.encryptV3("group", { group: "g" }, d.sender, [], plain({ size: 0 })));
 });

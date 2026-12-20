@@ -8,6 +8,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const E = require("../../tailgate/static/js/e2ee.js");
+const { withPrekey } = require("./v3_helpers.js");
 const STORE_PATH = require.resolve("../../tailgate/static/js/devicestore.js");
 // A relaunch: drop the module from require's cache and load it again.
 function freshStore() {
@@ -28,7 +29,6 @@ function memBackend() {
   };
 }
 
-const me = (d) => ({ deviceId: d.deviceId, xPriv: d.xPriv, xPub: d.bundle.x25519_pub });
 const sender = (d) => ({ deviceId: d.deviceId, edPriv: d.edPriv });
 const CONV = "AAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -55,16 +55,19 @@ test("save -> relaunch (fresh module) -> same device, keys work", async () => {
   assert.equal(r.device.xPriv.extractable, false);
   assert.equal(r.device.edPriv.extractable, false);
 
-  // a message sealed by the device before the relaunch opens after it, and
-  // one signed after it verifies against the same bundle
-  const recips = [{ device_id: created.deviceId, x25519_pub: created.bundle.x25519_pub }];
+  // the reloaded keys still pass the self-check (a signature and an X25519
+  // agreement), and what the device signed before the relaunch verifies
+  // against the same bundle as what it signs after: daily keys made before
+  // and after carry valid signatures
+  assert.ok(await E.checkDeviceKeys(r.device));
+  const before = (await E.generatePrekey(created, 1700000000000)).prekey;
+  const after = (await E.generatePrekey(r.device, 1700000000000)).prekey;
+  for (const pk of [before, after]) assert.ok(await E.verifyPrekey(pk, created.deviceId, created.bundle.ed25519_pub));
+  // and a message it seals verifies for the other side
+  const rcv = await withPrekey(await E.generateDevice());
   const keys = new Map([[created.deviceId, created.bundle.ed25519_pub]]);
-  const env = await E.encryptDM(CONV, sender(created), recips, { kind: "text", body: "hi" });
-  const out = await E.decryptDM(env, CONV, me(r.device), keys, new Map(), "m1");
-  assert.equal(out.ok, true);
-  assert.equal(out.plain.body, "hi");
-  const env2 = await E.encryptDM(CONV, sender(r.device), recips, { kind: "text", body: "again" });
-  assert.equal((await E.decryptDM(env2, CONV, me(created), keys, new Map(), "m2")).plain.body, "again");
+  const env = await E.encryptV3("dm", { conv: CONV }, sender(r.device), [rcv.rcpt], { kind: "text", body: "again", reply_to: null });
+  assert.equal((await E.openEnvelope(env, { scope: "dm", conv: CONV }, rcv.me, keys, new Map(), "m2")).plain.body, "again");
 
   // and again: loading is repeatable
   assert.equal((await freshStore().load(E, be)).device.deviceId, created.deviceId);

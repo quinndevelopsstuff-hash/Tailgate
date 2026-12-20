@@ -31,7 +31,10 @@
   const UNDECRYPTABLE = "Couldn't decrypt this message";
   const EXPIRED_KEY = "This message can't be decrypted on this device any more";
   const RETRY = new Set(["devices_changed", "members_changed", "unknown_device", "no_keys", "prekeys_changed"]);
-  const KEYS_FRESH_MS = 60 * 1000;   // a stale device in keys older than this: refetch before sending
+  const KEYS_FRESH_MS = 60 * 1000;
+  // its daily key is gone (forward secrecy), or it's an E1/E2 envelope this
+  // phone no longer opens (Phase E4): not an error, just past its time
+  const pastItsTime = (reason) => reason === "prekey_deleted" || reason === "old_format";   // a stale device in keys older than this: refetch before sending
   const me = () => (state.me ? state.me.uid : null);
   const activeB = (list) => (list || []).filter((b) => !b.removed);
   const limits = () => ({
@@ -121,7 +124,7 @@
           data: c.kind === "poll" ? Object.assign({}, c.data, { closed: !!meta.closed }) : c.data });
       }
       const type = meta.type || "text";   // E1 DM text carries no type
-      const fail = (reason) => Object.assign({}, m, { kind: "text", body: reason === "prekey_deleted" ? EXPIRED_KEY : UNDECRYPTABLE,
+      const fail = (reason) => Object.assign({}, m, { kind: "text", body: pastItsTime(reason) ? EXPIRED_KEY : UNDECRYPTABLE,
         reply_to: null, reply: null,
         data: meta.fuse ? { fuse: meta.fuse } : null, undecryptable: reason });
       if (!D.ready()) return fail("no_device");   // not cached: retried once keys are ready
@@ -428,7 +431,7 @@
       if (e.data.not_encrypted) return res;
       // not for this device (sent before it existed) and daily key already
       // deleted (forward secrecy) aren't failures
-      if (e.data.undecryptable && e.data.undecryptable !== "not_for_this_device" && e.data.undecryptable !== "prekey_deleted") return res;
+      if (e.data.undecryptable && e.data.undecryptable !== "not_for_this_device" && !pastItsTime(e.data.undecryptable)) return res;
     }
     res.active = true;
     return res;
@@ -513,7 +516,7 @@
   }
   // One line for the chat lists
   function previewOf(d) {
-    if (d.undecryptable) return d.undecryptable === "prekey_deleted" ? EXPIRED_KEY : UNDECRYPTABLE;
+    if (d.undecryptable) return pastItsTime(d.undecryptable) ? EXPIRED_KEY : UNDECRYPTABLE;
     if (d.data && d.data.secret) {
       const t = d.data.secret.type;
       return ({ photo: "\uD83D\uDCF7 Photo", video: "\uD83C\uDFA5 Video", voice: "\uD83C\uDFA4 Voice message",

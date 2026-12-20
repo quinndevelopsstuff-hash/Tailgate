@@ -387,10 +387,6 @@ class E3AttachmentTest(unittest.TestCase):
                     attachment={"id": f"att{scope}{i}", "kind": kind, "storage_name": name, "mime": "text/plain",
                                 "name": "a.txt", "size": 10})
         dice = self.alice.emit("g_post", {"group": self.gid, "type": "dice", "dice": "d6"}, callback=True)["id"]
-        # a file in the Files tab and a story: E4, untouched
-        r = self.http.post("/api/files", data=b"files tab", headers={
-            "Tailscale-User-Login": ALICE, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": "keep.txt"})
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         raw = self.raw_db()
         raw.execute("PRAGMA user_version=9")
         raw.commit()
@@ -400,11 +396,9 @@ class E3AttachmentTest(unittest.TestCase):
         self.assertEqual(gk, ["dice", "enc"])
         self.assertEqual(dk, [])
         self.assertEqual({r[0] for r in raw.execute("SELECT id FROM g_messages")} >= {enc, dice}, True)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertTrue(self.wait(lambda: self.files() == [], 10), self.files())
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
-        self.assertEqual(raw.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
-        self.assertEqual(len(self.files("files")), 1)
 
 
 if __name__ == "__main__":

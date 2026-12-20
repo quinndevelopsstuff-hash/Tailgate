@@ -191,10 +191,6 @@ class Push:
                 self._last[(login, kind)] = now
             self._enqueue(login, kind)
 
-    def notify_all(self, kind: str, actor: str) -> None:
-        """Stories: everyone with a subscription (prefs decide)."""
-        self.notify(kind, actor, self.db.push_logins())
-
     def send_test(self, login: str) -> bool:
         now = time.monotonic()
         with self._lock:

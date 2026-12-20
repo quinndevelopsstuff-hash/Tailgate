@@ -1,16 +1,16 @@
-"""Files tab and Stories: HTTP routes for the bytes, Socket.IO for the rest.
+"""Encrypted uploads: chat attachments, the Files tab and Stories. HTTP
+routes for the bytes, Socket.IO for the rest. Since Phase E4 the server never
+handles readable media: every upload is ciphertext made on the phone.
 
 HTTP (all behind the same Tailscale identity gate as every page):
-  POST /api/files                raw body = the file, X-Filename header
-  POST /api/stories              raw body = photo/video, X-Filename header
-  GET  /files/<id>/download      always Content-Disposition: attachment
-  GET  /files/<id>/preview       inline, only for JPEG/PNG/GIF/WebP (magic bytes)
-  GET  /stories/<id>/media       inline (media we produced ourselves)
-  Chat attachments ("+" menu), end-to-end encrypted on the phone (Phase E3):
-  POST /api/attach/start         JSON {group | conv, kind, size}: reserve an
-                                 upload of `size` ciphertext bytes -> att id
+  POST /api/attach/start         JSON {group | conv | scope: "story"|"file",
+                                 kind, total_ciphertext_size}: reserve an
+                                 upload of that many ciphertext bytes -> att id
   PUT  /api/attach/<id>/<i>      raw body = ciphertext chunk i (1 MiB + 16)
   POST /api/attach/<id>/finish   every chunk arrived, the total matches
+  GET  /files/<id>/ct, /stories/<id>/ct  a Files-tab file's or a story's
+                                 ciphertext (octet-stream), only for its poster
+                                 and its audience; anyone else gets a 404
   GET  /a/<attachment id>        the ciphertext, ALWAYS as an octet-stream
                                  download (the server can't tell what it is);
                                  only for CURRENT members of that group or DM
@@ -18,15 +18,21 @@ HTTP (all behind the same Tailscale identity gate as every page):
   GET  /admin/report/<id>/attachment  a reported attachment, decrypted with
                                  the key the reporter's phone gave (admin only)
 
-Uploads are raw request bodies, not multipart forms, so nothing parses or
-buffers them: they're streamed straight to disk. Uploads must carry
+Chunks are raw request bodies, not multipart forms. Uploads must carry
 `X-Tailgate: 1` and a matching Origin, so another website can't make a
 friend's browser upload (a custom header can't be sent cross-site without a
 CORS preflight, which we never approve).
 
-Socket.IO events: files_state, file_delete, stories_state, story_view,
-story_viewers, story_delete, upload_check. Broadcasts: file_added,
-files_removed, story_added, stories_removed, and story_views (owner only).
+Socket.IO events: file_post, files_state, file_delete, story_post,
+stories_state, story_view, story_viewers, story_delete. Sent only to the
+poster and the audience: file_added, files_removed, story_added,
+stories_removed; story_views goes to the poster only.
+
+Audience (Phase E4): every file and story names the people who may see it
+(1 to 50, allowed, no block either way), stored as logins. Listing, the
+ciphertext, views and viewers are all checked against it on every request,
+and a block between poster and viewer hides it again. Not being in the
+audience looks exactly like it not existing.
 """
 
 from __future__ import annotations
@@ -40,14 +46,13 @@ import shutil
 import threading
 import time
 import uuid
-from urllib.parse import unquote
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from flask import abort, current_app, g, jsonify, request, send_file
 
-from . import extras, media
-from .uploads import Storage, UploadError, clean_filename, fmt_gb
+from . import extras
+from .uploads import Storage, UploadError, fmt_gb
 from .dms import CONV_ID
 
 log = logging.getLogger("tailgate.uploads")
@@ -55,6 +60,7 @@ log = logging.getLogger("tailgate.uploads")
 ORPHAN_SWEEP_EVERY_S = 10 * 60
 VIEW_TOKEN_TTL_S = 60         # a view token is good for one fetch, within a minute
 FILE_CSP = "default-src 'none'; sandbox"
+MAX_AUDIENCE = 50             # the same recipient budget as a group
 PREVIEW_CSP = "default-src 'none'; img-src 'self'; sandbox"
 
 # ---- encrypted chat attachments (Phase E3) ----
@@ -71,6 +77,20 @@ ATT_MAX_PLAIN = {   # the phone checks the same limits on the plaintext
 ATT_MAX_PENDING = 8           # uploads in flight per person
 ATT_STALE_MS = 3600 * 1000    # unfinished (or never sent) uploads are deleted after an hour
 REPORT_FILE_MIN_AGE_S = 60
+SHARED_KINDS = {"story": ("photo", "video"), "file": ("file",)}   # what each scope may upload
+
+
+def sniff_image(head: bytes) -> str | None:
+    """Magic-byte check. Only these four raster formats; never SVG."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def att_chunks(ct_size: int) -> int:
@@ -109,27 +129,33 @@ def b64url(s, n: int) -> bytes | None:
 def install(app, socketio, cfg, db, h):
     storage = Storage(cfg.upload_dir, cfg.upload_dir_explicit, cfg.min_free_disk_bytes)
     att_lock = threading.Lock()   # serializes writes into one upload's file
-    media_lock = threading.Lock()   # one Pillow/ffmpeg job at a time: bounded memory/CPU
     state = {"last_orphan_sweep": float("-inf")}   # first sweep runs at startup
-    if not media.FFPROBE or not media.FFMPEG:
-        log.warning("ffprobe/ffmpeg not found: video stories are disabled (sudo apt install ffmpeg)")
 
     # ---- payloads -------------------------------------------------------
 
-    def file_payload(r) -> dict:
-        return {
-            "id": r["id"], "name": r["original_name"], "size": r["size_bytes"],
-            "owner": h.uid(r["owner_login"]), "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
-            "preview": bool(r["preview_mime"]), "created_at": r["created_at"], "expires_at": r["expires_at"],
-        }
-
-    def story_payload(r, me: str | None = None, seen: set | None = None) -> dict:
+    def shared_payload(r, me: str | None) -> dict:
+        """What a client gets for a file or story it may see: who posted it,
+        when, the ciphertext's size and chunk count, the upload id (the
+        chunks' AAD) and the envelope that carries the key. The poster also
+        gets the audience."""
         p = {
             "id": r["id"], "owner": h.uid(r["owner_login"]),
             "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
-            "kind": r["kind"], "duration_ms": r["duration_ms"],
+            "att": r["att_id"], "ct_size": r["size_bytes"], "chunks": r["chunks"],
+            "envelope": extras.loads(r["envelope"]),
             "created_at": r["created_at"], "expires_at": r["expires_at"],
         }
+        if me is not None and r["owner_login"] == me:
+            table = "stories" if "kind" in r.keys() else "files"
+            p["audience"] = sorted(h.uid(lg) for lg in db.audience(table, r["id"]))
+        return p
+
+    def file_payload(r, me: str | None = None) -> dict:
+        return shared_payload(r, me)
+
+    def story_payload(r, me: str | None = None, seen: set | None = None) -> dict:
+        p = shared_payload(r, me)
+        p["kind"] = r["kind"]
         if me is not None:
             p["seen"] = r["owner_login"] == me or (seen is not None and r["id"] in seen)
             if r["owner_login"] == me:
@@ -144,33 +170,8 @@ def install(app, socketio, cfg, db, h):
             "story_max": cfg.story_max_bytes,
             "videos_today": db.videos_last_24h(login), "videos_per_day": cfg.story_videos_per_day,
             "video_max_seconds": cfg.story_video_max_seconds,
-            "video_ok": bool(media.FFPROBE and media.FFMPEG),
+            "max_audience": MAX_AUDIENCE,
         }
-
-    # ---- shared checks (used before the body is read, and by upload_check) ----
-
-    def precheck(kind: str, login: str, size: int | None, is_video: bool) -> None:
-        if not storage.enabled:
-            raise UploadError(503, "uploads_disabled", "Uploads are off: the server's upload folder isn't available.")
-        if not h.rules_ok(login):
-            raise UploadError(403, "rules", "Please agree to the house rules first.")
-        if kind == "file":
-            if size is not None and size > cfg.max_file_bytes:
-                raise UploadError(413, "too_big", f"Files can be at most {fmt_gb(cfg.max_file_bytes)}.")
-            if size is not None and db.file_usage(login) + size > cfg.file_quota_bytes:
-                raise quota_error("file")
-        else:
-            if size is not None and size > cfg.story_max_bytes:
-                raise UploadError(413, "too_big", f"Stories can be at most {fmt_gb(cfg.story_max_bytes)}.")
-            if size is not None and db.story_usage(login) + size > cfg.story_quota_bytes:
-                raise quota_error("story")
-            if is_video:
-                if not (media.FFPROBE and media.FFMPEG):
-                    raise UploadError(503, "no_ffprobe", "Video stories are unavailable on this server right now.")
-                if db.videos_last_24h(login) >= cfg.story_videos_per_day:
-                    raise video_limit_error()
-        if size is not None:
-            storage.check_disk(size)
 
     def quota_error(kind: str) -> UploadError:
         if kind == "file":
@@ -184,7 +185,7 @@ def install(app, socketio, cfg, db, h):
                                                "Try again later.")
 
     def check_origin() -> None:
-        """CSRF guard for the upload POSTs."""
+        """CSRF guard for the upload requests."""
         if request.headers.get("X-Tailgate") != "1":
             raise UploadError(403, "forbidden", "Forbidden.")
         origin = request.headers.get("Origin", "")
@@ -198,100 +199,41 @@ def install(app, socketio, cfg, db, h):
         resp.headers["Connection"] = "close"   # we may not have read the whole body
         return resp
 
-    def declared_length() -> int | None:
-        if request.content_length is not None:
-            return request.content_length
-        return None
+    # ---- audience (Phase E4) ---------------------------------------------
 
-    # ---- upload routes --------------------------------------------------
+    def blocked(a: str, b: str) -> bool:
+        x, y = db.dm_block_state(a, b)
+        return x or y
 
-    @app.post("/api/files")
-    def upload_file():
-        login = g.ident.login
-        try:
-            check_origin()
-            declared = declared_length()
-            precheck("file", login, declared, False)
-            name = clean_filename(unquote(request.headers.get("X-Filename", "")))
-            # This route's own limit (the global one is 64 KB). +1 so a chunked body
-            # of exactly the limit can still read its EOF; receive() enforces the exact cap.
-            request.max_content_length = cfg.max_file_bytes + 1
-            too_big = UploadError(413, "too_big", f"Files can be at most {fmt_gb(cfg.max_file_bytes)}.")
-            with storage.slot(login), storage.reservation(
-                ("files", login), db.file_usage(login), cfg.file_quota_bytes, declared or 0, quota_error("file")
-            ) as (grow, held):
-                tmp = storage.new_tmp()
-                try:
-                    size = storage.receive(request.stream, tmp, cfg.max_file_bytes, declared, grow, held, too_big)
-                    preview = media.preview_mime(tmp)   # magic bytes only; the file is never processed
-                    stored = storage.finalize(tmp, "files")
-                finally:
-                    storage.release_tmp(tmp)
-                try:
-                    row = db.add_file(login, stored, name, size, preview, cfg.message_lifetime_seconds)
-                except Exception:
-                    storage.unlink("files", stored)
-                    raise
-                storage.mark_stored(stored)
-        except UploadError as e:
-            return error_response(e)
-        payload = file_payload(row)
-        socketio.emit("file_added", payload)
-        return jsonify({"ok": True, "file": payload, "limits": limits(login)})
+    def parse_audience(login: str, uids) -> tuple[list[str] | None, str | None]:
+        """A list of 1..50 distinct uids of people on Orbit, not the poster,
+        none blocked either way -> (logins, None) or (None, error code)."""
+        if not isinstance(uids, list) or not uids:
+            return None, "audience_required"
+        if len(uids) > MAX_AUDIENCE:
+            return None, "audience_too_big"
+        out = []
+        for u in uids:
+            lg = h.login_for_uid(u) if isinstance(u, str) else None
+            if lg is None or lg == login or lg in out or blocked(login, lg):
+                return None, "bad_audience"
+            out.append(lg)
+        return out, None
 
-    @app.post("/api/stories")
-    def upload_story():
-        login = g.ident.login
-        try:
-            check_origin()
-            declared = declared_length()
-            hinted_video = request.headers.get("X-Media-Kind") == "video"
-            precheck("story", login, declared, hinted_video)
-            request.max_content_length = cfg.story_max_bytes + 1
-            too_big = UploadError(413, "too_big", f"Stories can be at most {fmt_gb(cfg.story_max_bytes)}.")
-            with storage.slot(login), storage.reservation(
-                ("stories", login), db.story_usage(login), cfg.story_quota_bytes, declared or 0, quota_error("story")
-            ) as (grow, held):
-                raw = storage.new_tmp()
-                out = storage.new_tmp()
-                try:
-                    storage.receive(request.stream, raw, cfg.story_max_bytes, declared, grow, held, too_big)
-                    kind = media.detect_story_kind(raw)
-                    with media_lock:
-                        duration_ms = None
-                        if kind == "video":
-                            if not (media.FFPROBE and media.FFMPEG):
-                                raise UploadError(503, "no_ffprobe", "Video stories are unavailable on this server right now.")
-                            if db.videos_last_24h(login) >= cfg.story_videos_per_day:
-                                raise video_limit_error()
-                            info = media.probe_video(raw)
-                            media.check_duration(info, cfg.story_video_max_seconds)
-                            mime = media.strip_video(raw, out, info)
-                            check = media.probe_video(out)          # verify what we produced
-                            media.check_duration(check, cfg.story_video_max_seconds)
-                            duration_ms = int(check.duration * 1000)
-                        else:
-                            media.process_photo(raw, out)
-                            mime = "image/jpeg"
-                        storage.release_tmp(raw)                     # raw input (with GPS) gone now
-                        size = out.stat().st_size
-                        if db.story_usage(login) + size > cfg.story_quota_bytes:
-                            raise quota_error("story")
-                        stored = storage.finalize(out, "stories")
-                        try:
-                            row = db.add_story(login, kind, stored, mime, size, duration_ms, cfg.message_lifetime_seconds)
-                        except Exception:
-                            storage.unlink("stories", stored)
-                            raise
-                        storage.mark_stored(stored)
-                finally:
-                    storage.release_tmp(raw)
-                    storage.release_tmp(out)
-        except UploadError as e:
-            return error_response(e)
-        socketio.emit("story_added", story_payload(row))
-        h.notify_story(login)   # zero-content push; prefs/blocks/visibility checked server-side
-        return jsonify({"ok": True, "story": story_payload(row, login), "limits": limits(login)})
+    def can_see(login: str, table: str, row) -> bool:
+        """The poster, or someone in the audience with no block either way.
+        Checked on every request."""
+        if row is None:
+            return False
+        if row["owner_login"] == login:
+            return True
+        return login in db.audience(table, row["id"]) and not blocked(login, row["owner_login"])
+
+    def tell(logins, event: str, payload_for) -> None:
+        """Send to each of these people's sockets (never a broadcast)."""
+        for lg in logins:
+            for s_ in h.presence.sids_for(lg):
+                socketio.emit(event, payload_for(lg), to=s_)
 
     # ---- chat attachments ("+" menu), end-to-end encrypted (Phase E3) ------
     # The phone strips metadata, checks durations, decides the type and
@@ -300,8 +242,13 @@ def install(app, socketio, cfg, db, h):
     # quotas, and serves the bytes back as an opaque download.
 
     def scope_of(data) -> tuple[str, str, str]:
-        """(scope, "group"|"dm", id) from {group} or {conv}: exactly one."""
-        gid, conv = data.get("group"), data.get("conv")
+        """(scope, "group"|"dm"|"shared", id) from {group}, {conv} or
+        {scope: "story"|"file"}: exactly one."""
+        gid, conv, shared = data.get("group"), data.get("conv"), data.get("scope")
+        if shared is not None:
+            if gid is not None or conv is not None or shared not in SHARED_KINDS:
+                raise UploadError(400, "bad_request", "Bad request.")
+            return shared, "shared", shared
         if (gid is None) == (conv is None):
             raise UploadError(400, "bad_request", "Pick a group or a DM to send this to.")
         target = gid if gid is not None else conv
@@ -310,7 +257,11 @@ def install(app, socketio, cfg, db, h):
         return ("g:" + target, "group", target) if gid is not None else (target, "dm", target)
 
     def check_writer(login: str, scope: str) -> None:
-        """The same membership / participant(write=True) checks as a message."""
+        """The same membership / participant(write=True) checks as a message.
+        A story or file upload has no audience yet (that comes with the
+        post); anyone who agreed to the rules may upload one."""
+        if scope in SHARED_KINDS:
+            return
         err = h.group_writer(login, scope[2:]) if scope.startswith("g:") else h.dm_writer(login, scope)
         if err:
             raise UploadError(404 if err == "not_found" else 403, err, "You can't send to this conversation.")
@@ -324,13 +275,17 @@ def install(app, socketio, cfg, db, h):
             return False   # the everyone room is gone
         return h.dm_reader(login, scope)
 
-    def max_ct(kind: str) -> int:
-        return ct_size_for(ATT_MAX_PLAIN.get(kind, cfg.max_file_bytes))
+    def max_plain(kind: str, scope: str) -> int:
+        if scope == "story":
+            return cfg.story_max_bytes
+        if scope == "file":
+            return cfg.max_file_bytes
+        return ATT_MAX_PLAIN.get(kind, cfg.max_file_bytes)
 
-    def too_big(kind: str) -> UploadError:
-        limit = ATT_MAX_PLAIN.get(kind, cfg.max_file_bytes)
-        what = {"photo": "Photos", "viewonce": "View-once photos", "doodle": "Doodles",
-                "voice": "Voice messages"}.get(kind, "Files")
+    def too_big(kind: str, scope: str) -> UploadError:
+        limit = max_plain(kind, scope)
+        what = "Stories" if scope == "story" else {"photo": "Photos", "viewonce": "View-once photos", "doodle": "Doodles",
+                                                   "voice": "Voice messages"}.get(kind, "Files")
         return UploadError(413, "too_big", f"{what} can be at most {fmt_gb(limit)}.")
 
     def own_upload(att_id: str, login: str):
@@ -356,12 +311,14 @@ def install(app, socketio, cfg, db, h):
             scope, _where, _target = scope_of(data)
             check_writer(login, scope)   # before any bytes arrive
             kind, size = data.get("kind"), data.get("total_ciphertext_size")
-            if kind not in ATT_KINDS:
+            if kind not in (SHARED_KINDS[scope] if scope in SHARED_KINDS else ATT_KINDS):
                 raise UploadError(400, "bad_request", "Bad request.")
             if not isinstance(size, int) or isinstance(size, bool) or not valid_ct_size(size, kind):
                 raise UploadError(400, "bad_size", "Bad request.")
-            if size > max_ct(kind):
-                raise too_big(kind)
+            if size > ct_size_for(max_plain(kind, scope)):
+                raise too_big(kind, scope)
+            if scope == "story" and kind == "video" and db.videos_last_24h(login) >= cfg.story_videos_per_day:
+                raise video_limit_error()
             storage.check_disk(size)
             att_id = secrets.token_urlsafe(16)
             name = uuid.uuid4().hex
@@ -371,14 +328,14 @@ def install(app, socketio, cfg, db, h):
                 with open(path, "xb") as f:
                     f.truncate(size)   # sparse: chunks are written in place
                 err = db.att_start(att_id, login, scope, kind, name, size, att_chunks(size),
-                                   cfg.file_quota_bytes, ATT_MAX_PENDING)
+                                   cfg.story_quota_bytes if scope == "story" else cfg.file_quota_bytes, ATT_MAX_PENDING)
             except Exception:
                 storage.unlink("chat", name)
                 raise
             if err:
                 storage.unlink("chat", name)
                 if err == "quota":
-                    raise quota_error("file")
+                    raise quota_error("story" if scope == "story" else "file")
                 raise UploadError(429, err, f"You already have {ATT_MAX_PENDING} uploads in progress.")
             storage.mark_stored(name)
         except UploadError as e:
@@ -442,7 +399,7 @@ def install(app, socketio, cfg, db, h):
         if not isinstance(att_id, str) or not ATT_ID.fullmatch(att_id):
             return None, None, "bad_attachment"
         row = db.att_get(att_id)
-        if row is None or row["owner_login"] != login or row["scope"] != scope:
+        if row is None or row["owner_login"] != login or row["scope"] != scope or scope in SHARED_KINDS:
             return None, None, "bad_attachment"   # someone else's, another chat, or already sent
         if row["finished_at"] is None:
             return None, None, "not_finished"
@@ -601,7 +558,7 @@ def install(app, socketio, cfg, db, h):
             resp.headers["X-Content-Type-Options"] = "nosniff"
             return resp
         with open(tmp, "rb") as f:
-            mime = media.sniff_image(f.read(32))
+            mime = sniff_image(f.read(32))
         # images inline (magic bytes, never SVG); anything else a download.
         # The decrypted copy is removed as soon as the response is done.
         resp = send_file(tmp, mimetype=mime or "application/octet-stream", as_attachment=not mime,
@@ -614,73 +571,122 @@ def install(app, socketio, cfg, db, h):
         resp.headers["Cache-Control"] = "no-store, private"
         return resp
 
-    # ---- serving --------------------------------------------------------
+    # ---- Files tab and Stories: ciphertext (Phase E4) ----------------------
 
-    @app.get("/files/<int:file_id>/download")
-    def download_file(file_id: int):
-        row = db.get_file(file_id)
-        if row is None:
-            abort(404)
-        path = storage.path("files", row["storage_name"])
+    def shared_ciphertext(table: str, row_id: int):
+        row = db.get_file(row_id) if table == "files" else db.get_story(row_id)
+        if not can_see(g.ident.login, table, row):
+            abort(404)   # not in the audience: the same answer as "doesn't exist"
+        path = storage.path("chat", row["storage_name"])
         if not path.is_file():
             abort(404)
-        resp = send_file(path, mimetype="application/octet-stream", as_attachment=True,
-                         download_name=row["original_name"], conditional=True, max_age=0)
-        resp.headers["Content-Security-Policy"] = FILE_CSP
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        return resp
+        return serve_ciphertext(path, True)   # Range requests on chunk boundaries
 
-    @app.get("/files/<int:file_id>/preview")
-    def preview_file(file_id: int):
-        row = db.get_file(file_id)
-        if row is None or row["preview_mime"] not in media.PREVIEW_MIMES:
-            abort(404)
-        path = storage.path("files", row["storage_name"])
-        if not path.is_file():
-            abort(404)
-        resp = send_file(path, mimetype=row["preview_mime"], conditional=True, max_age=0)
-        resp.headers["Content-Disposition"] = "inline"
-        resp.headers["Content-Security-Policy"] = PREVIEW_CSP
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        return resp
+    @app.get("/files/<int:file_id>/ct")
+    def file_ciphertext(file_id: int):
+        return shared_ciphertext("files", file_id)
 
-    @app.get("/stories/<int:story_id>/media")
-    def story_media(story_id: int):
-        row = db.get_story(story_id)
-        if row is None:
-            abort(404)
-        path = storage.path("stories", row["storage_name"])
-        if not path.is_file():
-            abort(404)
-        resp = send_file(path, mimetype=row["mime"], conditional=True, max_age=0)  # Range support for iOS video
-        resp.headers["Content-Disposition"] = "inline"
-        resp.headers["Content-Security-Policy"] = PREVIEW_CSP
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        return resp
+    @app.get("/stories/<int:story_id>/ct")
+    def story_ciphertext(story_id: int):
+        return shared_ciphertext("stories", story_id)
 
     # ---- socket events --------------------------------------------------
-
-    def remove_upload(table: str, sub: str, row_id: int, login: str) -> dict:
-        row = db.upload_row(table, row_id)
-        if row is None:
-            return {"ok": False, "error": "not_found"}
-        if row["owner_login"] != login and not h.is_admin(login):
-            return {"ok": False, "error": "forbidden"}
-        storage.unlink(sub, row["storage_name"])      # bytes first...
-        db.delete_upload_rows(table, [row_id])        # ...then the row
-        socketio.emit("files_removed" if table == "files" else "stories_removed", {"ids": [row_id]})
-        return {"ok": True}
 
     def int_arg(data, key="id"):
         v = data.get(key) if isinstance(data, dict) else None
         return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    def post_shared(table: str, data) -> dict:
+        """file_post / story_post: {att, audience: [uid], envelope}. The
+        upload must be the caller's finished "file" / "story" upload; the
+        envelope must be addressed to exactly the audience's and the poster's
+        current devices (E3.5 rules) and bound to this upload."""
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "bad_request"}
+        if not storage.enabled:
+            return {"ok": False, "error": "uploads_disabled"}
+        if not h.rules_ok(login):
+            return {"ok": False, "error": "rules"}
+        if not h.limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        scope = "file" if table == "files" else "story"
+        att_id = data.get("att")
+        if not isinstance(att_id, str) or not ATT_ID.fullmatch(att_id):
+            return {"ok": False, "error": "bad_attachment"}
+        up = db.att_get(att_id)
+        if up is None or up["owner_login"] != login or up["scope"] != scope:
+            return {"ok": False, "error": "bad_attachment"}
+        if up["finished_at"] is None:
+            return {"ok": False, "error": "not_finished"}
+        audience, err = parse_audience(login, data.get("audience"))
+        if err:
+            return {"ok": False, "error": err, "max": MAX_AUDIENCE}
+        text, err = h.check_audience_envelope(data.get("envelope"), att_id, login, audience, scope)
+        if err:
+            return {"ok": False, "error": err}
+        row, err = db.add_shared(table, login, att_id, text, audience, cfg.message_lifetime_seconds,
+                                 cfg.story_videos_per_day if table == "stories" else None)
+        if err:
+            if err == "video_limit":
+                e = video_limit_error()
+                return {"ok": False, "error": err, "message": e.message}
+            return {"ok": False, "error": err}
+        storage.mark_stored(row["storage_name"])
+        if table == "files":
+            tell(audience, "file_added", lambda lg: file_payload(row, lg))
+            for s_ in h.presence.sids_for(login):
+                socketio.emit("file_added", file_payload(row, login), to=s_)
+            return {"ok": True, "file": file_payload(row, login), "limits": limits(login)}
+        tell(audience, "story_added", lambda lg: story_payload(row, lg, set()))
+        for s_ in h.presence.sids_for(login):
+            socketio.emit("story_added", story_payload(row, login), to=s_)
+        h.notify_story(login, audience)   # zero-content push; prefs/blocks checked server-side
+        return {"ok": True, "story": story_payload(row, login), "limits": limits(login)}
+
+    def remove_upload(table: str, row_id: int, login: str) -> dict:
+        row = db.get_file(row_id) if table == "files" else db.get_story(row_id)
+        if row is None or not (can_see(login, table, row) or h.is_admin(login)):
+            return {"ok": False, "error": "not_found"}
+        if row["owner_login"] != login and not h.is_admin(login):
+            return {"ok": False, "error": "forbidden"}
+        removed(table, [row])
+        return {"ok": True}
+
+    def removed(table: str, rows, reason: str | None = None) -> None:
+        """Bytes first, then the rows; then tell the poster, the audience and
+        any admin (they may have it open on the admin page)."""
+        ids = [r["id"] for r in rows]
+        who = db.audiences(table, ids)
+        for r in rows:
+            storage.unlink("chat", r["storage_name"])
+        db.delete_upload_rows(table, ids)
+        event = "files_removed" if table == "files" else "stories_removed"
+        per: dict[str, list[int]] = {}
+        for i in ids:
+            for lg in who.get(i, set()):
+                per.setdefault(lg, []).append(i)
+        for lg, its in per.items():
+            for s_ in h.presence.sids_for(lg):
+                socketio.emit(event, {"ids": its, **({"reason": reason} if reason else {})}, to=s_)
+
+    @socketio.on("file_post")
+    def on_file_post(data):
+        return post_shared("files", data)
+
+    @socketio.on("story_post")
+    def on_story_post(data):
+        return post_shared("stories", data)
 
     @socketio.on("files_state")
     def on_files_state(*_args):
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
-        return {"ok": True, "files": [file_payload(r) for r in db.list_files()], "limits": limits(login)}
+        rows = [r for r in db.list_files(login) if r["owner_login"] == login or not blocked(login, r["owner_login"])]
+        return {"ok": True, "files": [file_payload(r, login) for r in rows], "limits": limits(login)}
 
     @socketio.on("file_delete")
     def on_file_delete(data):
@@ -688,7 +694,7 @@ def install(app, socketio, cfg, db, h):
         fid = int_arg(data)
         if not login or fid is None:
             return {"ok": False, "error": "bad_request"}
-        return remove_upload("files", "files", fid, login)
+        return remove_upload("files", fid, login)
 
     @socketio.on("stories_state")
     def on_stories_state(*_args):
@@ -696,14 +702,18 @@ def install(app, socketio, cfg, db, h):
         if not login:
             return {"ok": False, "error": "not_invited"}
         seen = db.stories_seen_by(login)
-        return {"ok": True, "stories": [story_payload(r, login, seen) for r in db.list_stories()], "limits": limits(login)}
+        rows = [r for r in db.list_stories(login) if r["owner_login"] == login or not blocked(login, r["owner_login"])]
+        return {"ok": True, "stories": [story_payload(r, login, seen) for r in rows], "limits": limits(login)}
 
     @socketio.on("story_view")
     def on_story_view(data):
         login = h.current_login()
         sid_ = int_arg(data)
         if not login or sid_ is None:
-            return {"ok": False}
+            return {"ok": False, "error": "bad_request"}
+        row = db.get_story(sid_)
+        if not can_see(login, "stories", row):
+            return {"ok": False, "error": "not_found"}
         if db.add_story_view(sid_, login):
             row = db.get_story(sid_)
             if row:
@@ -716,7 +726,7 @@ def install(app, socketio, cfg, db, h):
         login = h.current_login()
         sid_ = int_arg(data)
         row = db.get_story(sid_) if sid_ is not None else None
-        if not login or row is None:
+        if not login or not can_see(login, "stories", row):
             return {"ok": False, "error": "not_found"}
         if row["owner_login"] != login:
             return {"ok": False, "error": "forbidden"}   # only the poster sees who viewed
@@ -731,37 +741,19 @@ def install(app, socketio, cfg, db, h):
         sid_ = int_arg(data)
         if not login or sid_ is None:
             return {"ok": False, "error": "bad_request"}
-        return remove_upload("stories", "stories", sid_, login)
-
-    @socketio.on("upload_check")
-    def on_upload_check(data):
-        """Lets the client show a clear message before sending a big body."""
-        login = h.current_login()
-        if not login or not isinstance(data, dict):
-            return {"ok": False, "error": "bad_request", "message": "Bad request."}
-        kind = "story" if data.get("kind") == "story" else "file"
-        size = int_arg(data, "size")
-        try:
-            precheck(kind, login, size, bool(data.get("video")))
-        except UploadError as e:
-            return {"ok": False, "error": e.code, "message": e.message}
-        return {"ok": True}
+        return remove_upload("stories", sid_, login)
 
     # ---- sweeping + admin -----------------------------------------------
 
     def sweep() -> None:
         """Expired uploads: delete the bytes on disk first, then the rows.
         Every ORPHAN_SWEEP_EVERY_S also removes files no row refers to."""
-        for table, event in (("files", "files_removed"), ("stories", "stories_removed")):
+        for table in ("files", "stories"):
             rows = db.expired_uploads(table)
             if not rows:
                 continue
-            for r in rows:
-                storage.unlink(table, r["storage_name"])
-            ids = [r["id"] for r in rows]
-            db.delete_upload_rows(table, ids)
-            log.info("Expired %d %s", len(ids), table)
-            socketio.emit(event, {"ids": ids, "reason": "expired"})
+            removed(table, rows, "expired")
+            log.info("Expired %d %s", len(rows), table)
         dead = db.dead_attachments()   # expired, or their message was deleted
         if dead:
             for r in dead:
@@ -779,20 +771,35 @@ def install(app, socketio, cfg, db, h):
         storage.sweep_unlisted("reports", db.report_att_names(), REPORT_FILE_MIN_AGE_S)
         if time.monotonic() - state["last_orphan_sweep"] >= ORPHAN_SWEEP_EVERY_S:
             state["last_orphan_sweep"] = time.monotonic()
-            storage.sweep_orphans({"files": db.all_storage_names("files"),
-                                   "stories": db.all_storage_names("stories"),
-                                   "chat": db.all_attachment_names() | db.att_upload_names(),
+            # Phase E4: files and stories are ciphertext in chat/ like any
+            # attachment; the files/ and stories/ folders only ever held the
+            # old plaintext ones, which nothing refers to any more.
+            storage.sweep_orphans({"files": set(), "stories": set(),
+                                   "chat": db.all_attachment_names() | db.att_upload_names()
+                                   | db.all_storage_names("files") | db.all_storage_names("stories"),
                                    "reports": db.report_att_names()})
             db.prune_upload_events()
 
+    def admin_item(r) -> dict:
+        """The admin page sees only what the server knows: who, when, how
+        big, and for how many people. Never the envelope (it can't be read
+        anyway)."""
+        table = "stories" if "kind" in r.keys() else "files"
+        return {"id": r["id"], "owner": h.uid(r["owner_login"]),
+                "owner_name": h.display_name(r["owner_login"], r["display_name"], r["nickname"]),
+                "kind": r["kind"] if table == "stories" else "file", "size": r["size_bytes"],
+                "audience": len(db.audience(table, r["id"])),
+                "created_at": r["created_at"], "expires_at": r["expires_at"]}
+
     def admin_payload() -> dict:
         return {
-            "files": [file_payload(r) for r in db.list_files()],
-            "stories": [story_payload(r) for r in db.list_stories()],
+            "files": [admin_item(r) for r in db.list_files()],
+            "stories": [admin_item(r) for r in db.list_stories()],
             "uploads_enabled": storage.enabled,
             "uploads_error": storage.error,
         }
 
     return type("Uploads", (), {"sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
                                 "storage": storage, "issue_view_token": staticmethod(issue_view_token),
-                                "claim": staticmethod(claim), "report_attachment": staticmethod(report_attachment)})()
+                                "claim": staticmethod(claim), "report_attachment": staticmethod(report_attachment),
+                                "parse_audience": staticmethod(parse_audience)})()
