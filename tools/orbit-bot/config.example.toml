@@ -1,0 +1,17 @@
+# Orbit Bot configuration. Copy to /etc/orbit-bot/config.toml and edit.
+
+# The exact URL friends open (on fivepi: tailscale serve status).
+server = "https://fivepi.your-tailnet.ts.net:10443"
+
+# The bot's token, made on this device (chmod 600; never commit or paste it).
+token_file = "/etc/orbit-bot/token"
+
+# Its keys and small state (chmod 700). Created on first run.
+state_dir = "/var/lib/orbit-bot"
+
+# Whose DMs it answers: "admin" (default) or "everyone". Everything else is
+# ignored silently. Group invites are only ever accepted from the admin.
+allow_dms_from = "admin"
+
+# Biggest attachment it downloads and checks (at most 300).
+max_attachment_mb = 300

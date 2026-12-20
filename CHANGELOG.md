@@ -2,6 +2,9 @@
 
 Newest first. Each version is what you'll notice, in plain words.
 
+## Version 6 — 2026-12-20
+- Orbit Bot for testing: the admin can run a test account that checks encryption is working. It shows a "bot" badge wherever it appears, it isn't counted as online, and it can't be called or added to groups by anyone but the admin.
+
 ## Version 5 — 2026-12-20
 - Stories and shared files are now end-to-end encrypted, like your chats. Not even the server can see them.
 - When you post a story or share a file, you choose who can see it. Orbit remembers your last choice, and "Everyone" picks everyone at once.

@@ -1,0 +1,50 @@
+# Orbit Bot on zeropi. Install steps: tools/orbit-bot/README.md.
+[Unit]
+Description=Orbit Bot (end-to-end encrypted test user for Orbit)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orbit-bot
+Group=orbit-bot
+WorkingDirectory=/opt/orbit-bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/orbit-bot/.venv/bin/python -m orbit_bot --config /etc/orbit-bot/config.toml
+Restart=on-failure
+RestartSec=10
+
+# Keys and small state live here (created 0700, owned by orbit-bot)
+StateDirectory=orbit-bot
+StateDirectoryMode=0700
+
+# A Pi Zero 2 W has 512 MB: stay small
+MemoryHigh=120M
+MemoryMax=150M
+CPUWeight=50
+Nice=5
+
+# Hardening: everything read-only except the state dir
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/orbit-bot
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

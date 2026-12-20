@@ -859,6 +859,30 @@ Opening one, the phone fetches the ciphertext chunk by chunk (`Range`), decrypts
 
 **Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages, stories and files aren't re-encrypted for a new device, a new group member or someone added to the guest list later, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device. Forward secrecy depends on the phone actually deleting old daily keys, which happens only while Orbit runs there; and the permanent signing key isn't rotated, so someone with a phone's storage can still sign as that device (but not read messages whose daily keys are gone). Orbit asks the browser to keep its storage (`navigator.storage.persist()`), but the browser decides.
 
+## Orbit Bot (a test user)
+
+Orbit Bot is a small Python program (`tools/orbit-bot/`) that the admin can run on another of their own devices (it's built for a Raspberry Pi Zero 2 W, "zeropi", on the admin's own Tailscale account). It joins Orbit as a **separate user**, "Orbit Bot", and speaks the real protocol: its own device keys, a week of daily keys, envelope v3, chunked attachments. It answers each message it gets with what it saw, encrypted like any other message, for example:
+
+`✓ decrypted · signature OK · from device a1b2c3 · encrypted to 4 devices · daily key 9f8e… · 1.2 KB envelope / 18 B text · arrived 0.4 s after sending`
+
+For a photo, video or file it also downloads and decrypts it chunk by chunk, says what it really is (by its first bytes), its size, dimensions or length and the start of its SHA-256, and checks for leftover location or device metadata ("✓ no location or device metadata found" or "⚠ found: …"). Commands: `!help`, `!ping`, `!keys`, `!echo <text>`, `!quiet` / `!loud`. Setup on zeropi: [tools/orbit-bot/README.md](tools/orbit-bot/README.md).
+
+**No backdoor.** The bot is an ordinary participant: it reads only the DMs and groups it's in, decrypts only what was encrypted to its own device, and can never act as anyone else. It answers DMs only from the admin by default (`allow_dms_from = "everyone"` in the bot's config to change that), accepts group invites only from the admin, and ignores everything else silently. Safety codes are written to the bot's own log (`journalctl -u orbit-bot`), never into a chat. It never writes decrypted message text to disk and logs only metadata.
+
+**How the server knows it's the bot.** Off unless `config.toml` on fivepi has a `[bot]` section with `token_sha256` set. A request (a page load or the Socket.IO connection) is the bot **only if** all three hold: the `Tailscale-User-Login` header is the admin's login, it carries an `X-Orbit-Bot` header whose SHA-256 matches `token_sha256` (compared in constant time), and the feature is on. Then it's the user `orbit-bot@bot.invalid` with the configured name. An `X-Orbit-Bot` header with any check failing gets a 403 and is logged (without the token); it is **never** treated as the admin. Only the token's hash is stored on the server.
+
+**What the bot can and can't do** (enforced by the server):
+
+| | |
+|---|---|
+| Can | Register devices, upload daily keys, read and send in DMs and in groups it's a member of, accept or decline group invites, agree to the house rules, download attachment ciphertext |
+| Can't | Post stories or files, start or accept calls (and nobody can call it), create groups, invite anyone, react, vote, post polls or plans, report, block, change its nickname, upload attachments, subscribe to push, open the admin page |
+| Who can invite it | Only the admin. Anyone else gets "not_allowed", and it isn't in anyone else's invite list |
+
+It's never admin, and the normal rate limits apply. Everywhere people are listed (the online sheet, the new-message list, DM rows and headers, group members and invite lists) it has a small **bot** badge. It isn't counted in the ONLINE number, but it's listed in the online sheet. It's never in a story's or shared file's audience.
+
+**Turning it off.** Remove the `[bot]` section from `config.toml` on fivepi (or empty `token_sha256`) and restart Orbit: `sudo systemctl restart tailgate`. From then on any `X-Orbit-Bot` request gets a 403, the bot can't sign in, and it disappears from everyone's lists (its old DMs say "user removed"). On zeropi: `sudo systemctl disable --now orbit-bot`.
+
 ## Configuration
 
 `config.toml` (see `config.example.toml` for comments):
@@ -893,6 +917,8 @@ Opening one, the phone fetches the ciphertext chunk by chunk (`Range`), decrypts
 | `calls.turn_host` | – | fivepi's Tailscale IPv4 address (`tailscale ip -4`). Must be in `100.64.0.0/10`. Calls are also off unless this and `turn_secret` are set |
 | `calls.turn_port` | `3478` | coturn's port |
 | `calls.turn_secret` | – | The same secret as `/etc/turnserver-secret`. Keep `config.toml` at `chmod 600` |
+| `bot.name` | `Orbit Bot` | Orbit Bot's display name (only used while `bot.token_sha256` is set) |
+| `bot.token_sha256` | – | SHA-256 (64 hex characters) of Orbit Bot's token. Empty or no `[bot]` section: the bot feature is off. See "Orbit Bot" above |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
 Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat videos and files use the Files tab's per-file limit (`uploads.max_file_mb`); photos and view once are capped at 25 MB, voice at 10 MB and doodles at 4 MB; `uploads.file_quota_mb` covers attachments and the Files tab together. DMs and groups share one rate limit: messages sent anywhere count toward the same per-person budget.
@@ -1341,7 +1367,7 @@ tailgate/
   config.py        config.toml + env vars (stdlib tomllib)
   allowlist.py     allowlist file, hot-reloaded, comment-preserving edits
   rules.py         house rules: tiny, safe Markdown → plain-text blocks
-  identity.py      Tailscale header parsing (incl. RFC 2047 names)
+  identity.py      Tailscale header parsing (incl. RFC 2047 names) and the Orbit Bot check (admin login + X-Orbit-Bot token hash)
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
   groups.py        invite-only groups: membership checks, per-group rooms, invites, owner controls, system lines, expiry
@@ -1358,7 +1384,8 @@ tailgate/
                    e2ee.js is the encryption (WebCrypto only), devicestore.js saves, reads back and checks this device's keys (record format v2), prekeystore.js plans, saves, checks and deletes its daily keys, devices.js registers them, tops up daily keys and keeps the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions); attach.js prepares, encrypts, uploads and decrypts attachments, with media-prep.js (photo redraw, JPEG segment filter, magic bytes), mp4strip.js (MP4/MOV metadata filter) and attach-worker.js (the Worker: photos, videos, OPFS); shared.js is the audience picker and encrypts/decrypts stories and files (sharedcore.js: the picker's rules, preview gating and What's new logic, tested in Node); ui.js draws the chat header, the Menu sheet, Settings and What's new
 rules.example.md   default house rules (copy to rules.md)
 CHANGELOG.md       what changed in each version, in plain words (shown in What's new)
-tests/             unit tests: end-to-end encryption (key directory, daily keys, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); encrypted attachments (upload protocol, claiming, sweeping, serving, reports, migration; tests/js for the chunk format, the MP4/MOV stripper and the photo redraw); view once; encrypted stories and files with an audience, the E4 wipe and the changelog parser (tests/js/e4_shared.test.js for the picker, round trips, previews and What's new)
+tests/             unit tests: end-to-end encryption (key directory, daily keys, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); encrypted attachments (upload protocol, claiming, sweeping, serving, reports, migration; tests/js for the chunk format, the MP4/MOV stripper and the photo redraw); view once; encrypted stories and files with an audience, the E4 wipe and the changelog parser (tests/js/e4_shared.test.js for the picker, round trips, previews and What's new); Orbit Bot's identity and limits (test_bot.py) and its Python crypto against the real e2ee.js under Node, its daily-key store and its metadata checks (test_orbit_bot.py)
+tools/orbit-bot/   Orbit Bot: an end-to-end encrypted test user in Python (orbit_bot/crypto.py is the Python port of e2ee.js, store.py its device and daily keys, media.py its attachment checks, bot.py the rest), its README, requirements and systemd unit (deploy/orbit-bot.service)
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure

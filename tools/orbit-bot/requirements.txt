@@ -1,0 +1,5 @@
+# Orbit Bot (Python 3.11+). Pinned; install into a venv: see README.md.
+python-socketio[client]==5.20.0
+websocket-client==1.9.2
+requests==2.34.2
+cryptography==51.0.1
