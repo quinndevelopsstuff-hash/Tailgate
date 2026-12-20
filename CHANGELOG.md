@@ -10,6 +10,7 @@ Newest first. Each version is what you'll notice, in plain words.
 - The tab bar is smaller and shows the name only on the tab you're on.
 - Tapping your picture opens a new menu with Settings, What's new and House rules.
 - New: this "What's new" page. An orange dot on the menu means there's something you haven't seen yet.
+- The house rules now say that stories and files are encrypted too, so you'll be asked to agree again.
 
 ## Version 4 — 2026-12-20
 - Your phone now uses a fresh encryption key every day and deletes old ones about a day after they're used, so even someone who later gets your phone can't read older messages.

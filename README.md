@@ -14,11 +14,12 @@ Internally the code, service and config are still named tailgate; that's intenti
 - Typing indicators: a gray bubble with three dots.
 - "Seen by Sam" (or "Seen by 3") under your latest message.
 - **DMs:** private one-on-one conversations with the same bubbles, reactions, replies and typing indicator, plus "Seen". Includes an unread badge, block, and report-to-admin. They burn out after 24 hours too.
-- **End-to-end encryption:** each phone has its own keys. Messages, polls, plans, votes and reactions, in DMs and in groups, are encrypted on the sender's phone for every device of everyone in the chat (the sender's own included). The server stores only scrambled data. A safety code lets two people check nobody is in the middle. Photos, videos, files, voice messages and doodles aren't encrypted yet and say so; dice are rolled by the server and say that. See "End-to-end encryption" below.
+- **End-to-end encryption:** each phone has its own keys. Messages, polls, plans, votes, reactions and attachments in DMs and groups, and stories and shared files, are encrypted on the sender's phone for every device of everyone who should see them (the sender's own included). The server stores only scrambled data. A safety code lets two people check nobody is in the middle. Dice are rolled by the server and say so. See "End-to-end encryption" below.
 - House rules that everyone agrees to on their first visit.
-- **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
-- **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
-- An admin page for deleting files and stories, handling reported messages, and managing the guest list. The admin can't read DMs or groups; they only see a message someone reports.
+- **Files:** share anything up to 1 GB (1.5 GB per person) with the people you pick, end-to-end encrypted, with an upload progress bar and a quota meter. Files burn out after 24 hours too.
+- **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer, end-to-end encrypted and seen only by the people you pick. Location and other metadata are stripped on your phone before anything is sent. The poster can see who viewed.
+- **What's new:** tap your picture, then **What's new** for each version's changes in plain words (an orange dot means there's something you haven't seen).
+- An admin page for deleting files and stories (it can't open them: they're encrypted), handling reported messages, and managing the guest list. The admin can't read DMs or groups; they only see a message someone reports.
 - **Voice calls:** 1:1 audio calls in DMs (tap the phone button). Audio is relayed through a TURN server (coturn) on the Pi over Tailscale, never phone to phone, so nobody learns anyone's home IP. Each call leaves a line in the DM ("Missed call", "Declined" or "Voice call · 4:12") that burns out like a message. **Off by default:** the server switch `[calls] enabled` starts as `false`. See "Voice calls" below.
 - **Notifications:** optional web push for DMs and group invites, messages in your groups (both on by default once enabled, and each group can be muted) and stories (off by default). Notifications never contain what was said, who said it, the group's name, file names or anything else: just "New DM", "New group invite", "New message in a group", "New story" or "Incoming call".
 - **Home Screen app only:** everyone, the admin included, adds Orbit to their Home Screen and opens it from there. In a normal browser tab they get an "Install Orbit" page with steps for their phone or computer, and no chat loads. Only the `/admin` page works in a browser tab.
@@ -43,10 +44,10 @@ iPhone ──tailnet──▶ tailscale serve (:10443, HTTPS) ──▶ 127.0.0.
 
 Every command below is one line. Run them over SSH, in order.
 
-**1. Install prerequisites.** Raspberry Pi OS Bookworm or newer ships Python 3.11+, which this needs. `ffmpeg` provides `ffprobe`, which checks story video length, and `ffmpeg`, which strips video metadata. Neither one ever re-encodes anything.
+**1. Install prerequisites.** Raspberry Pi OS Bookworm or newer ships Python 3.11+, which this needs. Nothing else: photos and videos are cleaned up on the phones, so the Pi needs no image or video tools.
 
 ```bash
-sudo apt update && sudo apt install -y git python3-venv ffmpeg
+sudo apt update && sudo apt install -y git python3-venv
 ```
 
 **2. Get the code.** The repo is public, so no GitHub login is needed.
@@ -55,7 +56,7 @@ sudo apt update && sudo apt install -y git python3-venv ffmpeg
 cd ~ && git clone https://github.com/quinndevelopsstuff-hash/tailgate.git && cd tailgate
 ```
 
-**3. Create a virtualenv and install the dependencies** (Flask, Flask-SocketIO, simple-websocket, Pillow for stripping photo metadata, and pywebpush for notifications).
+**3. Create a virtualenv and install the dependencies** (Flask, Flask-SocketIO, simple-websocket, and pywebpush for notifications).
 
 ```bash
 python3 -m venv .venv
@@ -364,6 +365,52 @@ Everyone sees a full-screen "Welcome to Orbit" card with the rules on their firs
   sudo systemctl restart tailgate
   ```
 
+### Upgrading to encrypted Stories and Files (Phase E4)
+
+Phase E4 end-to-end encrypts **Stories** and the **Files** tab, and each story or file goes only to the people its poster picks. It also brings the new chat header, the smaller tab bar, the new Menu (tap your picture) and **What's new**. Things to know **before** you pull:
+
+- **Updating to E4 wipes current stories and shared files.** On the first start the database deletes every story, story view and Files-tab file (schema version 12), and the next cleanup pass (at start, then every 10 minutes) deletes their bytes from disk. Chats, DMs, groups and attachments in chats are untouched. Stories and files would all have burned out within a day anyway.
+- **Pillow and ffmpeg aren't used any more.** The server can't open encrypted media, so photos are redrawn and videos stripped on the phone (the same code as chat attachments). Pillow is gone from `requirements.txt`. You can remove both from the Pi if nothing else there uses them:
+
+  ```bash
+  .venv/bin/pip uninstall -y Pillow
+  ```
+
+  ```bash
+  sudo apt remove -y ffmpeg
+  ```
+
+- **Phones stop opening E1/E2 messages (envelope v1 and v2).** Every message since E3.5 is v3, and older ones expired long ago, so the permanent X25519 key is never used to decrypt any more (it stays in each device's bundle only because the bundle format includes it). A leftover old message would say "This message can't be decrypted on this device any more".
+- **New house rule text, version 7.** Rule 8 now covers stories and files and says what the server still sees. If you use the example rules unchanged, copy them over:
+
+  ```bash
+  cp rules.example.md rules.md
+  ```
+
+  If you keep your own `rules.md`, replace rule 8 with the new one:
+
+  ```bash
+  sed -i "s/^8\. Messages, polls, plans, votes, reactions, photos.*/8. Messages, polls, plans, votes, reactions, attachments, stories and shared files are end-to-end encrypted: the server stores only scrambled data. Stories and files go only to the people the poster picks. The server still sees who talks to whom and when, who a story or file was shared with and who viewed a story, and because Orbit is a web app, whoever runs the server delivers the app's code./" rules.md && grep -n '^8\.' rules.md
+  ```
+
+  Then set `version = 7` under `[rules]` in `config.toml` so everyone reads and agrees again:
+
+  ```bash
+  sed -i 's/^version = 6$/version = 7/' config.toml && grep -n '^version' config.toml
+  ```
+
+Pull and restart, then check it started cleanly:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+```bash
+sudo journalctl -u tailgate -n 30 --no-pager
+```
+
+Then reload Orbit on each phone (close it from the app switcher and reopen it). Section U of the test plan checks it.
+
 ### Upgrading to rotating daily keys (Phase E3.5)
 
 Phase E3.5 adds forward secrecy: new messages are encrypted to short-lived daily keys that each phone deletes about a day after they end, instead of to each device's permanent key (see "Forward secrecy" under "End-to-end encryption"). No new dependencies and no wipe. Things to know:
@@ -389,7 +436,7 @@ E1 kept each phone's private keys in a form that an iPhone Home Screen app can f
 cd ~/tailgate && git pull && sudo systemctl restart tailgate
 ```
 
-Afterwards, open **Menu → Encryption devices** on each phone: "This device" is listed first, marked "in use here". Remove the extra entries that relaunches left behind. A phone whose E1 keys still load keeps using them. The first time they don't, Orbit says "This device's encryption keys couldn't be loaded, so Orbit set up new ones" (never silently) and saves the new ones in the new format.
+Afterwards, open **Menu → Settings → Encryption devices** on each phone: "This device" is listed first, marked "in use here". Remove the extra entries that relaunches left behind. A phone whose E1 keys still load keeps using them. The first time they don't, Orbit says "This device's encryption keys couldn't be loaded, so Orbit set up new ones" (never silently) and saves the new ones in the new format.
 
 ### Upgrading to encrypted attachments (Phase E3)
 
@@ -719,7 +766,7 @@ There's no everyone room. The **Chats** tab (the first tab) holds your **Invites
 - **Removed from Orbit:** taking someone off the guest list takes them out of every group and deletes their pending invites.
 - **Limits:** 50 members per group and 50 groups per person (see `[groups]` under Configuration). Invites can outnumber the free seats; accepting only works while there's room.
 
-Online (the pill), Stories and Files are still shared by everyone on Orbit.
+The online pill is shared by everyone on Orbit. Stories and Files go only to the people each poster picks (see "Stories and Files" under End-to-end encryption).
 
 ## The + menu
 
@@ -753,17 +800,17 @@ Photos, doodles and videos show inline only if the decrypted bytes really are JP
 
 ## End-to-end encryption
 
-Messages, polls, plans, votes, reactions and attachments are encrypted on the sender's phone and decrypted on the readers' phones, in DMs and in groups. The server passes them along and stores them, but can't read them. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
+Messages, polls, plans, votes, reactions and attachments (in DMs and in groups), and stories and shared files, are encrypted on the sender's phone and decrypted on the readers' phones. The server passes them along and stores them, but can't read them. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
 
 **What's encrypted, and what isn't.**
 
 | | |
 |---|---|
 | Encrypted | Text messages (and what they reply to), polls (question, options, multiple choice), plans (title, place, time), votes (what you picked), reactions (which emoji), and attachments: photos, videos, files, voice messages, doodles and view-once photos (the bytes, and their name, type, size, dimensions, length and thumbnail) |
-| Not encrypted yet | Stories and the Files tab (they're shared with everyone on Orbit) |
+| Encrypted, to a chosen audience | Stories (the photo or video, its type, size, dimensions, length and thumbnail) and Files-tab files (the bytes, name, type and size) |
 | Made by the server | Dice and coin flips: the server rolls so nobody can fake a roll. They say "rolled by the server" and don't hide the label |
 
-**Devices.** The first time Orbit opens on a phone (or computer), it makes two key pairs for that device: X25519 for encryption and Ed25519 for signing. The private keys are kept in the browser's IndexedDB as PKCS#8 bytes, and every time Orbit opens it imports them from those bytes as **non-extractable** keys, which is all the rest of the app ever uses. They're never sent anywhere, logged or put in localStorage. (E1 stored the keys themselves as non-extractable objects, but an iPhone Home Screen app can fail to read those back after it's force-closed, which silently made a new device on every relaunch. Plain bytes survive. The trade-off: the stored bytes are readable by code running in Orbit's page and by anyone who can read the phone's browser storage, where the old objects were wrapped by the system keychain. Against a malicious server the difference is small, since code it ships could already use the keys.) A newly made record is read back from storage and checked (a signature and an X25519 key agreement) before the device is registered; if that fails, Orbit says "Orbit couldn't save this device's encryption keys" and registers nothing, rather than a device that would be lost. If a record exists but can't be loaded, Orbit never replaces it silently: a status line and **Menu → Encryption devices** say "This device's encryption keys couldn't be loaded, so Orbit set up new ones", and the old entry can be removed there. The list shows "This device" first, marked "in use here". The public keys, a random device id and the creation time are signed and sent to the server's key directory, which checks the signature. Each person can have up to **5 devices**; a 6th is refused with a message until you remove an old one under **Menu → Encryption devices**. Removing a device (or deleting Orbit from a phone) means that device can't read new messages. Removing someone from the guest list deletes all of their devices.
+**Devices.** The first time Orbit opens on a phone (or computer), it makes two key pairs for that device: X25519 for encryption and Ed25519 for signing. The private keys are kept in the browser's IndexedDB as PKCS#8 bytes, and every time Orbit opens it imports them from those bytes as **non-extractable** keys, which is all the rest of the app ever uses. They're never sent anywhere, logged or put in localStorage. (E1 stored the keys themselves as non-extractable objects, but an iPhone Home Screen app can fail to read those back after it's force-closed, which silently made a new device on every relaunch. Plain bytes survive. The trade-off: the stored bytes are readable by code running in Orbit's page and by anyone who can read the phone's browser storage, where the old objects were wrapped by the system keychain. Against a malicious server the difference is small, since code it ships could already use the keys.) A newly made record is read back from storage and checked (a signature and an X25519 key agreement) before the device is registered; if that fails, Orbit says "Orbit couldn't save this device's encryption keys" and registers nothing, rather than a device that would be lost. If a record exists but can't be loaded, Orbit never replaces it silently: a status line and **Menu → Settings → Encryption devices** say "This device's encryption keys couldn't be loaded, so Orbit set up new ones", and the old entry can be removed there. The list shows "This device" first, marked "in use here". The public keys, a random device id and the creation time are signed and sent to the server's key directory, which checks the signature. Each person can have up to **5 devices**; a 6th is refused with a message until you remove an old one under **Menu → Settings → Encryption devices**. Removing a device (or deleting Orbit from a phone) means that device can't read new messages. Removing someone from the guest list deletes all of their devices.
 
 **Forward secrecy (daily keys).** Besides its permanent keys, each device keeps **daily keys**: one X25519 key pair per day, for the next 7 days. Each one covers a window of exactly 24 hours, back to back with no gaps, and the device signs it with its Ed25519 key (the signature covers the device id, a random key id, the public key and the window). Only the public half and the signature go to the server, which checks the signature against that device's key, that the window is exactly 24 hours and starts between an hour ago and 8 days from now, that it doesn't overlap another (beyond 5 minutes), and keeps at most 8 unexpired ones per device. The private half is saved in IndexedDB as PKCS#8 bytes in its own store, read back and checked (the pair matches, the signature verifies) **before** the public half is uploaded; if that fails, it's deleted and never uploaded, and Settings says "This device couldn't save its daily encryption keys, so it can't receive new messages right now. Make sure there's free storage, then reopen Orbit." Phones top up their daily keys every time Orbit opens, when it comes back to the screen, and every hour while it's open. New messages are encrypted to each device's **current** daily key, never to its permanent key.
 
@@ -780,6 +827,8 @@ Messages, polls, plans, votes, reactions and attachments are encrypted on the se
 **Attachments.** Each attachment gets a fresh random 256-bit key and a 12-byte base nonce. The phone reads the file one 1 MiB chunk at a time (`File.slice`), encrypts each chunk with AES-256-GCM and uploads only the ciphertext. Chunk *i*'s nonce is the base nonce with its last 8 bytes XORed with *i*, and its additional data is `"orbit/v1/att"`, the attachment's id, *i* as 8 bytes and a final-chunk flag, so a chunk that is reordered, dropped, swapped in from another attachment or moved to the end doesn't decrypt. Each chunk grows by 16 bytes. The key, the base nonce, the chunk count, the exact size, the type, the name, the dimensions, the length and the thumbnail go **inside** the message's encrypted envelope (the format is described at the top of `static/js/e2ee.js`). Uploading is three steps: `POST /api/attach/start` (the group or DM, the kind and the total ciphertext size: membership, kind, size, quota and disk space are checked before any bytes arrive, and the server gives back a random id), `PUT /api/attach/<id>/<i>` for each chunk (owner only, exact length, retries allowed) and `POST /api/attach/<id>/finish` (every chunk arrived). Then the encrypted message names that id; the server attaches it only if it's the sender's, finished, for this same group or DM, and not attached to anything else. Uploads that are never finished or never sent are deleted after an hour.
 
 Opening one, the phone fetches the ciphertext chunk by chunk (`Range`), decrypts and checks every chunk and the final flag; anything wrong shows "Couldn't decrypt this attachment" and nothing partial. Attachments up to 50 MB, and every photo, doodle and voice message, are decrypted in memory into a `blob:` URL. Bigger ones (long videos, big files) are decrypted by a Worker straight into the browser's private file storage (OPFS, through a sync access handle), so they never sit in memory; on a browser without OPFS they say "Too large to open on this device". Decrypted copies are dropped (blob URLs revoked, OPFS files deleted) when the message expires, is deleted or leaves the screen, and anything left in OPFS is swept when the app starts. View-once photos come through their single-use link and are decrypted in memory only, never OPFS, and dropped when the viewer closes.
+
+**Stories and Files (Phase E4).** Posting a story or sharing a file first opens a picker of the people on Orbit (the guest list, minus anyone you've blocked or who blocked you). You **must** pick: nothing is ticked the first time and **Post** stays disabled until you pick someone. Your phone remembers the last audience (only the people's opaque ids, in this phone's storage) and ticks it next time. **Everyone** ticks everyone listed right now; it's a shortcut, not a special mode, so someone who joins later isn't included. At most 50 people. The story or file is then prepared exactly like a chat attachment (photos redrawn without EXIF, videos through `mp4strip.js`; story videos are checked on the phone to be at most 15 seconds; files are sent as they are), encrypted in 1 MiB chunks and uploaded through the same `start`/`chunk`/`finish` routes with the scope `story` or `file`. Its key and details travel in an envelope v3 with the scope `story` or `file`, bound to that upload's id, addressed to every current device of everyone you picked plus your own devices; the server requires exactly that set (stale devices left out, as for messages). The server stores the audience and checks it on everything: the lists (`stories_state`, `files_state`), the ciphertext (`/stories/<id>/ct`, `/files/<id>/ct`), story views, the viewer list (poster only) and deletes (the poster or the admin). Someone outside the audience gets the same "not found" as for something that doesn't exist, and blocking someone later hides your earlier stories and files from them too. The admin can delete a story or file but can't open it (the admin isn't in the audience). The server can no longer process media at all: no thumbnails, no previews, no stripping. In the Files tab, a phone decrypts a file's name and size for the list, and shows a preview only when the decrypted bytes really are JPEG, PNG, GIF or WebP (at most 10 MB); everything else is a download, decrypted on tap. The server still counts story videos (10 a day) and checks sizes and quotas. Decrypted copies follow the attachment rules (memory up to 50 MB, OPFS above), and are dropped when the item expires or is deleted, or the story viewer closes.
 
 **Votes and reactions.** A vote or reaction is its own small encrypted envelope, tied to one message. The server keeps one per person per message and replaces it when you change your mind; it knows **that** you voted or reacted, not what. Each phone counts the votes itself: only the newest valid vote per person counts, only if it's signed by one of that person's devices, and choices that don't fit the poll are ignored. Closing a poll is still a flag on the server, and votes on a closed poll or an expired message are refused. You get one reaction per message (from the usual set of emoji); tapping it again removes it.
 
@@ -805,9 +854,10 @@ Opening one, the phone fetches the ciphertext chunk by chunk (`Range`), decrypts
 - each device's daily public keys and their windows, so roughly when each device last opened Orbit (and which devices are stale);
 - inside each envelope, which daily key each recipient entry used;
 - a reported message's text, as provided by the reporter, and a reported attachment (with the key the reporter's phone provided, until the report is deleted);
-- everything that isn't encrypted (see the table above): Stories and Files.
+- for each story and shared file: who posted it and when, **who it was shared with** (the audience list), its encrypted size and chunk count, whether a story is a photo or a video (for the daily video limit), and **who viewed** each story and when;
+- who is on each person's audience picker (everyone on the guest list minus blocks), but not who they last picked (that stays on the phone).
 
-**Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages aren't re-encrypted for a new device or a new group member, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device. Forward secrecy depends on the phone actually deleting old daily keys, which happens only while Orbit runs there; and the permanent signing key isn't rotated, so someone with a phone's storage can still sign as that device (but not read messages whose daily keys are gone). Orbit asks the browser to keep its storage (`navigator.storage.persist()`), but the browser decides.
+**Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages, stories and files aren't re-encrypted for a new device, a new group member or someone added to the guest list later, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device. Forward secrecy depends on the phone actually deleting old daily keys, which happens only while Orbit runs there; and the permanent signing key isn't rotated, so someone with a phone's storage can still sign as that device (but not read messages whose daily keys are gone). Orbit asks the browser to keep its storage (`navigator.storage.persist()`), but the browser decides.
 
 ## Configuration
 
@@ -946,52 +996,26 @@ Use two devices, for example your phone plus a laptop, or a friend, both in the 
 **H. Files**
 
 1. Open **Files**. The meter says `0 / 1.5 GB used`.
-2. Tap **Upload** and pick a photo and a big video from your phone. Each one shows a progress bar, then appears in the list with its name, size, your name, and `23h left`. The photo gets a thumbnail. The meter goes up.
-3. On the second device the files appear live. Tap the download button. The file downloads with its original name, and opens as a download, not in the browser.
-4. Your files have a trash button. Other people's files don't, except on the admin's screen and the Admin page. Delete one, and it disappears everywhere.
-5. Check the response headers from the Pi (use your own login and a file number from the list):
+2. Tap **Upload** and pick a photo and a big video from your phone. The **Who gets this file?** sheet opens with nobody ticked and **Share** disabled. Tick one person (or **Everyone**) and tap **Share**. Each file shows "Encrypting…" with a progress bar, then appears in the list with its name, size, your name and `23h left`. The photo gets a preview (decrypted on the phone). The meter goes up.
+3. On the device of someone you picked, the files appear live with their names. Tap the download button: it decrypts and downloads with its original name, as a download, not in the browser. On the device of someone you didn't pick, nothing appears.
+4. Your files have a trash button. Other people's files don't, except on the Admin page. Delete one, and it disappears for everyone who had it.
+5. The server only has ciphertext. Someone outside the audience gets a 404 (use their login and a file number from the database):
 
    ```bash
-   curl -sI -H "Tailscale-User-Login: you@example.com" http://127.0.0.1:8710/files/1/download
+   curl -s -o /dev/null -w "%{http_code}\n" -H "Tailscale-User-Login: notpicked@example.com" http://127.0.0.1:8710/files/1/ct
    ```
 
-   You should see `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
-6. Upload something until you're near 1.5 GB, then try one more file. You get an "over your limit" message right away, before any of the file is sent.
-7. Check that files on disk have random names:
-
-   ```bash
-   ls -l /mnt/hdd/tailgate-uploads/files
-   ```
-
-8. Watch memory while a big file uploads. It should stay roughly flat:
-
-   ```bash
-   systemctl status tailgate --no-pager | grep Memory
-   ```
+6. Upload something until you're near 1.5 GB, then try one more file. You get an "over your limit" message before any of the file is sent.
+7. Share an `.svg` or `.html` file: it shows no preview, only a download.
 
 **I. Stories**
 
-1. Open **Stories** and tap **Add**. Pick a photo taken with location on. Your ring appears. Then add a short video.
-2. On the second device your ring has an orange border. Tap it. The photo shows full screen with two progress segments at the top. It moves on after 5 seconds, or when you tap the right side. Tap the left side to go back. Press and hold to pause. Close it, and the ring is now gray.
+1. Open **Stories** and tap **Add**. Pick a photo taken with location on. The **Who sees this story?** sheet opens; the people you picked last time are ticked. Tap **Post**. Your ring appears. Then add a short video.
+2. On the device of someone you picked, your ring has an orange border. Tap it. The photo shows full screen (decrypted on the phone) with two progress segments at the top. It moves on after 5 seconds, or when you tap the right side. Tap the left side to go back. Press and hold to pause. Close it, and the ring is now gray. Someone you didn't pick sees no ring.
 3. Back on the first device, open your story. The eye button shows `1`. Tap it to see who viewed. Nobody else sees view counts.
-4. Try a video longer than 15 seconds. You get "Videos can be at most 15 seconds. This one is N seconds."
-5. Check that location data is gone. Download a story photo (the number comes from the Admin page's **View** link) and inspect it:
-
-   ```bash
-   curl -s -H "Tailscale-User-Login: you@example.com" -o /tmp/story.jpg http://127.0.0.1:8710/stories/1/media
-   ```
-
-   ```bash
-   .venv/bin/python -c "from PIL import Image; print(dict(Image.open('/tmp/story.jpg').getexif()) or 'no EXIF')"
-   ```
-
-   For a video, there should be no `location` or `creation_time` tags:
-
-   ```bash
-   curl -s -H "Tailscale-User-Login: you@example.com" -o /tmp/story.mp4 http://127.0.0.1:8710/stories/2/media && ffprobe -v error -show_entries format_tags:stream_tags -of compact /tmp/story.mp4
-   ```
-
-6. On the Admin page, delete someone's story. It disappears for everyone.
+4. Try a video longer than 15 seconds. The upload row says "videos can be at most 15 seconds" and nothing is uploaded.
+5. Check that location data is gone: on the second device, save the story photo and look at its info: no location.
+6. On the Admin page, delete someone's story (it shows "Encrypted photo · shared with N people", with no way to open it). It disappears for everyone.
 
 **J. Upload expiry and cleanup**
 
@@ -1000,7 +1024,7 @@ Use two devices, for example your phone plus a laptop, or a friend, both in the 
 3. The bytes are gone from the HDD, and so are the rows:
 
    ```bash
-   ls /mnt/hdd/tailgate-uploads/files /mnt/hdd/tailgate-uploads/stories
+   ls /mnt/hdd/tailgate-uploads/chat
    ```
 
    ```bash
@@ -1083,10 +1107,10 @@ Use an iPhone on iOS 16.4+ with Orbit added from Safari, signed in as a friend (
 
 Use an iPhone with a Dynamic Island if you can, in the Home Screen app.
 
-1. **Header.** One row: the online pill on the left, the orange title in the middle of the screen, and the person button on the right, all on the same line. The title says **Orbit** on Chats, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
+1. **Header.** Inside a DM or group it's one slim row: a round Back button, a glass pill with the avatar, name, lock (when encrypted), Call (DMs only) and **⋯**, and the online faces on the right; tapping the avatar or name opens the same sheet as **⋯**, and there's no person button there. On the tab screens it's one row: the online pill on the left, the orange title in the middle of the screen, and your picture on the right, all on the same line. The title says **Orbit** on Chats, and **DMs**, **Stories** or **Files** on the other tabs. The pill shows up to three small faces and the count (and the word **ONLINE** when there's room, e.g. on a Pro Max). Each person keeps the same pastel color everywhere. Tap the pill: a sheet titled **ONLINE** lists everyone, and tapping a friend opens a DM. On a small phone (iPhone SE) the title never overlaps the pill or the button.
 2. **Glass.** Open a group with plenty of messages and scroll up: messages slide under the header, the composer and the tab bar, frosted behind them. Nothing overlaps the newest message when you're scrolled to the bottom.
 3. **Bubbles.** Send three quick messages: they stack 3px apart, and only the last one has the small corner (bottom right for yours, bottom left for friends'). A friend's name shows once above their group. After a 30-minute gap there's a centered timestamp such as `Today 7:42 PM`.
-4. **Composer and tabs.** The **+** button opens the + menu (see test plan O). The tab bar shows icons only, except the current tab, which shows its name in a lighter pill. VoiceOver reads every tab's name.
+4. **Composer and tabs.** The **+** button opens the + menu (see test plan O). The tab bar is a slim capsule inset from both sides and shows icons only, except the current tab, which shows its name in a lighter pill. The composer sits just above it. VoiceOver reads every tab's name.
 5. **Reduced motion.** Turn on Settings → Accessibility → Motion → Reduce Motion: the typing dots stop moving but stay visible, and dice don't spin.
 6. **No keyboard pop-ups.** Open the person menu, the online sheet, the new-message sheet and the poll and plan sheets: the keyboard stays down until you tap a text field. VoiceOver starts at each sheet's title.
 
@@ -1176,7 +1200,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 
 **R. Encryption (two or three phones)**
 
-1. **Keys.** Open the new version on both phones. **Menu → Encryption devices** lists "This device".
+1. **Keys.** Open the new version on both phones. **Menu → Settings → Encryption devices** lists "This device".
 2. **The label.** Open a DM between you: a small lock with "end-to-end encrypted" sits at the top, and a lock next to the name in the header. Send a message: it arrives with a small lock in the bubble. Reload: it still reads normally.
 3. **The server can't read it.** On the Pi, from `~/tailgate`, print the newest DM row. It's `enc` and an envelope of base64 text, not your words:
 
@@ -1191,7 +1215,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 9. **Joining later.** Invite a third person. Their group starts with "Messages sent before you joined aren't visible to you." and none of the earlier messages; new ones read normally.
 10. **A member without keys.** Invite someone who hasn't opened the new version yet (or whose only device was removed). Once they've joined, the group says "<Name> hasn't set up encryption yet; messages can't be sent until they open the latest Orbit.", the label is gone and Send stays disabled.
 11. **Reports.** Report an encrypted message from the other phone, in the DM and in the group. The admin page shows it with "Provided by the reporter".
-12. **Keys survive a relaunch (iPhone Home Screen app).** Force-close Orbit (swipe it away) and reopen it, three times. **Menu → Encryption devices** still shows one "This device" entry (marked "in use here"), the same one, and the other phone's safety code with you doesn't change. Orbit never says "This device's encryption keys couldn't be loaded" here. A phone that used E1 keeps its device until its old-format keys fail to load once; then it says so, sets up new keys, and the old entry can be removed.
+12. **Keys survive a relaunch (iPhone Home Screen app).** Force-close Orbit (swipe it away) and reopen it, three times. **Menu → Settings → Encryption devices** still shows one "This device" entry (marked "in use here"), the same one, and the other phone's safety code with you doesn't change. Orbit never says "This device's encryption keys couldn't be loaded" here. A phone that used E1 keeps its device until its old-format keys fail to load once; then it says so, sets up new keys, and the old entry can be removed.
 13. **Too many devices.** With 5 devices, a 6th says it can't send encrypted messages; removing one under **Encryption devices** and reopening fixes it.
 14. **Old iOS.** On a phone older than iOS 17 Orbit shows "Update iOS to use Orbit" and nothing else.
 15. **Automated checks.** `tests/test_e2ee_groups.py` covers groups, votes and reactions: plaintext text, polls, plans, votes and reactions refused (`encryption_required`); exact recipients (an extra or missing device, a removed member, a non-member's device); a non-member can't fetch keys, send, vote or react; one vote and one reaction row per person, replaced; closed polls refused; a vote's target must exist in that group; a new member's history starts at their join; the migration; and that the log never contains envelope contents. `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) and the key-change notices (a device added to your account or theirs) are tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed). `tests/js/devicestore.test.js` covers device key storage: saved keys load again from a fresh module instance with the same device id and still decrypt and sign, the v2 record holds exactly its documented fields, a corrupted or mismatched record is reported as broken instead of being silently replaced, a read-back that fails stops registration, and E1 records keep working until they fail. `tests/js/e2ee_v2.test.js` adds envelope v2: round trips for every kind; a tampered signature, the wrong group, the wrong target, a vote moved to another message and an invalid choice all fail; tallies count only the newest vote per person and ignore a vote signed by someone else's device; the per-person notices (an E1 record carries over without a warning, a changed device warns); and it prints how long encrypting to 250 devices takes:
@@ -1242,6 +1266,20 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
    node --test tests/js/prekeys.test.js
    ```
 
+**U. Encrypted Stories and Files, the new Menu and What's new (three phones)**
+
+1. **The wipe.** After updating, Stories and Files are empty for everyone, and nothing is left on disk except chat attachments: `ls /mnt/hdd/tailgate-uploads/stories /mnt/hdd/tailgate-uploads/files` shows nothing.
+2. **Picker.** Post a story: nobody is ticked the first time and **Post** is disabled. Tick one person and post. Next time, they're ticked already. **Everyone** ticks everyone listed. Someone you blocked (or who blocked you) isn't listed.
+3. **Audience.** The person you picked sees the story and can view it; the third phone sees nothing. Share a file with **Everyone**: both other phones see it with its name; a PNG shows a preview, a PDF doesn't.
+4. **Menu.** Tap your picture: a frosted sheet with your initials, nickname and "Signed in with Tailscale", then **Settings**, **What's new** (with "Version 5" and an orange dot) and **House rules**; the admin also sees **Admin** under "Admin only". The version is at the bottom.
+5. **Settings.** It slides in from the right with Back and **Done**. Change your nickname and tap **Done**: it's saved. Notifications, **Encryption devices**, **Blocked people** and **What Orbit can and can't see** (this README's encryption section, as plain text) are all there.
+6. **What's new.** Open it: every version has a NEW pill the first time, with its date. Go back: the orange dot is gone. Open it again: no NEW pills.
+7. **Automated checks.** `tests/test_e4_shared.py` covers the server: an audience is required, at most 50, and can't include yourself, strangers, duplicates or blocked people; someone outside the audience can't list, fetch, view or see viewers (404 / not found), an audience member can't delete, the poster and the admin can; live updates go only to the audience; a later block hides it; the envelope must address exactly the audience's and the poster's current devices (a stale device left out, scope and upload bound, v1/v2 refused); plaintext uploads and the old routes are gone; story video count, quota and sizes are enforced; the picker list and the poster's keys; the E4 migration wipes stories and files (rows and disk); and `/api/changelog` parses strictly and ignores junk. `tests/js/e4_shared.test.js` covers the phone: the picker needs a choice and remembers the last one (uids only), story and file round trips, previews only for magic-byte-confirmed images, and the What's new dot and NEW pills:
+
+   ```bash
+   node --test tests/js/e4_shared.test.js
+   ```
+
 ## Security notes
 
 - User text is only ever rendered with `textContent`, never `innerHTML`.
@@ -1252,14 +1290,15 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - Reactions and seen receipts are tied to their message with `ON DELETE CASCADE`, so expiry and admin deletes remove them too. A reply's quote is built when it's displayed, by looking up the original. The original's text is never copied into the reply.
 - Typing pings are throttled on both sides: the client sends at most one every 2s, and the server drops anything faster than 1 per second. Reactions are rate-limited (30 per 10s) and only the fixed emoji set is accepted.
 - Deletes are real `DELETE`s. SQLite runs with `secure_delete=ON` (freed pages are zeroed), the WAL is checkpointed and truncated after each delete, and `VACUUM` runs periodically and at startup.
-- **Uploads stream to disk.** The upload routes take the raw request body (not a multipart form) and write it to disk in 1 MB chunks, so a 1 GB file never sits in memory. Only the upload routes accept big bodies. Everything else keeps the 64 KB limit.
-- **Limits are checked twice.** The file size, the per-person quota and the video count are checked from `Content-Length` before any of the body is accepted. They're enforced again while streaming, so a missing or false length doesn't help. Quota space is reserved for uploads in progress, so parallel uploads can't overshoot it. Each person gets at most 3 uploads at a time, and uploads stop when the disk is nearly full.
-- **Uploaded files are never processed.** No unzipping, decompressing, thumbnailing or scanning. Files are stored under random `uuid4` names in a `0700` folder. The original filename lives only in the database, cleaned of paths and control characters.
-- **Downloads are always attachments**, served as `application/octet-stream` with `X-Content-Type-Options: nosniff` and a `default-src 'none'; sandbox` CSP. The only inline content is image previews. Those are only for files whose first bytes really are JPEG, PNG, GIF or WebP (never SVG), with an image-only sandbox CSP.
+- **Uploads are chunked ciphertext.** Every upload (chat attachments, stories, Files) goes through `/api/attach/start`, one raw `PUT` per 1 MiB chunk and `finish`, so a 1 GB file never sits in memory. Only the chunk route accepts big bodies. Everything else keeps the 64 KB limit. The old plaintext routes (`/api/files`, `/api/stories`, `/files/<id>/download`, `/files/<id>/preview`, `/stories/<id>/media`) are gone.
+- **Limits are checked up front.** The size, the per-person quota (files and stories separately) and the story video count are checked at `start`, before any bytes arrive, and every chunk must be exactly the right length. Quota space is reserved for uploads in progress, so parallel uploads can't overshoot it, and uploads stop when the disk is nearly full. The video count is checked again when the story is posted.
+- **Uploaded files are never processed.** The server only ever has ciphertext: no unzipping, decompressing, thumbnailing or scanning, and no Pillow or ffmpeg. Files are stored under random names in a `0700` folder. File names exist only inside the encrypted envelope.
+- **Downloads are always opaque ciphertext**, served as `application/octet-stream` with `X-Content-Type-Options: nosniff` and a `default-src 'none'; sandbox` CSP. Previews and inline media exist only on the phone, after decrypting, and only for bytes that really are JPEG, PNG, GIF or WebP (and MP4/QuickTime for videos), never SVG or HTML.
 - **Upload requests can't be forged** from another website: they need a custom `X-Tailgate: 1` header (which a cross-site form can't send) and an `Origin` matching `public_origin`.
-- **Stories have their metadata stripped.** Photos are decoded by Pillow with its decompression-bomb limit kept on, and anything it refuses is rejected. They're rotated upright, then re-saved as a new JPEG with no EXIF, GPS, XMP or comments. Only the color profile is kept. Videos are checked with `ffprobe` (metadata only) and stream-copied with `ffmpeg -map_metadata -1 -c copy`, so there's no re-encode. Container, stream and chapter metadata are dropped. Both tools only read local MP4/MOV/WebM files (`-protocol_whitelist file`, `-format_whitelist`), so a disguised playlist can't make them fetch URLs or read other files. The original upload is deleted as soon as it's processed. HEIC photos are refused with a hint to use "Most Compatible".
+- **Stories and Files are end-to-end encrypted to an audience** (Phase E4). Metadata is stripped on the phone before encrypting (the attachment pipeline: photo redraw plus the JPEG segment filter, `mp4strip.js` for videos), and if a step fails nothing is posted. The server requires an explicit audience of 1–50 people on the guest list (not yourself, no duplicates, nobody blocked either way), checks the envelope is addressed to exactly the audience's and your current devices and bound to that upload, and checks the audience again on every list, download, view, viewer list and delete, answering "not found" to anyone outside it. New stories and files are announced only to their audience (and the poster's own sockets); story notifications go only to the audience.
 - **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
-- View counts and the list of viewers are only ever sent to the story's poster.
+- View counts and the list of viewers are only ever sent to the story's poster, and only audience members can mark a story viewed.
+- **What's new and the about page are text only.** `CHANGELOG.md` is read at startup by a strict parser (only `## Version N — YYYY-MM-DD` headings and `- ` bullets; anything else, bad dates, duplicates and control characters are dropped) and served as JSON at `/api/changelog`. The encryption section of this README is served as `text/plain` (`nosniff`) at `/api/about-encryption`. The phone draws both with `textContent` only (headings, bullets, **bold** and `code`; links are shown as their text), never as HTML.
 - **The + menu's messages are built by the server.** Polls, plans and dice are validated (lengths, 2–6 distinct options, a strict date/time format) and stored as server-made JSON; nothing in them is ever rendered as HTML. Dice and coin results come from Python's `secrets` module, and there's no event that edits a message, so a roll can't be redone quietly. Votes are stored one row per person per choice, so one person can't vote twice. Only a poll's creator can close it. Short-fuse times are clamped between 1 minute and the normal lifetime, and the server, not the browser, sets `expires_at`. The sweeper wakes up for the next expiry, so a short-fuse message is deleted within seconds of its time.
 - **Chat attachments are ciphertext only** (Phase E3). They're stripped and encrypted on the phone and uploaded in chunks as raw bodies (no multipart), with the same `X-Tailgate`/Origin check, streaming writes, disk-space check and quota (reserved at start, together with the Files tab and other uploads in progress; at most 8 uploads in flight per person). Every chunk must be in range and exactly the right length, only its owner can upload it, and nothing is accepted after `finish`. The server serves them only as `application/octet-stream` downloads (`Content-Disposition: attachment`, `nosniff`, a `default-src 'none'; sandbox` CSP), never inline, with `Range` for chunk fetches. Attachment ids are random. A DM attachment is checked against that DM's participants, and a group attachment against the group's current members, on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted. The page's own CSP allows `blob:` only for `img-src` and `media-src`, for the decrypted copies.
 - **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation or group membership, marks the photo opened for that person and serves its ciphertext as an opaque download with `Cache-Control: no-store`; the phone decrypts it in memory. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
@@ -1288,7 +1327,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). On top of that, an nftables table (`deploy/orbit-turn.nft`, loaded at boot) lets coturn's own packets reach that IP only on the relay ports 49160-49200, because `allowed-peer-ip` is by address and would otherwise let the relay reach any UDP port on the Pi. It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
 - **No fixed TURN password.** coturn uses `use-auth-secret`: Orbit mints credentials as username `<unix expiry>:<random id>` and password `base64(HMAC-SHA1(secret, username))`, valid for 1 hour. They're sent only in socket events to the two participants of an answered call (never in the page HTML or the hello payload), and the random id means coturn's log doesn't say who called. The secret lives in `/etc/turnserver-secret`, `/etc/turnserver.conf` (both `root:turnserver 0640`) and `config.toml` (`0600`), never in the repo. `turn_host` must be a Tailscale address (`100.64.0.0/10`) or Orbit refuses to start.
 - **Calls use the microphone only after a tap** on Call or Accept, and every way a call ends stops the microphone and closes the connection. Remote audio plays through a plain `<audio>` element. The page's CSP and `Permissions-Policy` are unchanged (WebRTC isn't governed by `connect-src`, and `microphone=(self)` was already there for voice messages).
-- **Messages, polls, plans, votes and reactions are end-to-end encrypted**, in DMs and groups, with WebCrypto only (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM), with private keys stored in IndexedDB as PKCS#8 bytes and used only as non-extractable keys imported from them (read back and checked before a device is registered; a record that can't be loaded is reported, never silently replaced). If X25519 or Ed25519 is missing, the app doesn't start ("Update iOS to use Orbit"); it never falls back to weaker crypto, and a chat where someone has no keys can't send at all. The server checks device bundle signatures, keeps at most 5 devices per person, answers `keys_for` only for a participant of that DM and `g_keys_for` only for a member of that group, refuses plaintext, and checks each envelope's shape and exact recipients without reading it. New messages are wrapped to signed daily keys that phones delete 26 hours after their window ends (with the default lifetime; only while Orbit runs), never to the permanent key; the server checks each daily key's signature and window and accepts only envelope v3 for new messages. Envelope contents are never logged; the key directory logs only "a device was added/removed". See "End-to-end encryption" for exactly what the server still sees, and for the limit that matters most: the server delivers the app's code.
+- **Messages, polls, plans, votes, reactions, attachments, stories and files are end-to-end encrypted**, with WebCrypto only (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM), with private keys stored in IndexedDB as PKCS#8 bytes and used only as non-extractable keys imported from them (read back and checked before a device is registered; a record that can't be loaded is reported, never silently replaced). If X25519 or Ed25519 is missing, the app doesn't start ("Update iOS to use Orbit"); it never falls back to weaker crypto, and a chat where someone has no keys can't send at all. The server checks device bundle signatures, keeps at most 5 devices per person, answers `keys_for` only for a participant of that DM and `g_keys_for` only for a member of that group, refuses plaintext, and checks each envelope's shape and exact recipients without reading it. New messages are wrapped to signed daily keys that phones delete 26 hours after their window ends (with the default lifetime; only while Orbit runs), never to the permanent key; the server checks each daily key's signature and window and accepts only envelope v3; since E4 phones also refuse to open v1/v2, so the permanent X25519 key is never used to decrypt. Envelope contents are never logged; the key directory logs only "a device was added/removed". See "End-to-end encryption" for exactly what the server still sees, and for the limit that matters most: the server delivers the app's code.
 - **The calls switch is on the server.** With `[calls] enabled = false`, `call_start`, `call_accept`, `call_turn` and `call_resume` are refused with `calls_disabled` and no TURN credentials are minted; hiding a button isn't the check.
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
 
@@ -1297,7 +1336,8 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 ```
 tailgate/
   __main__.py      entry point (python -m tailgate)
-  app.py           routes, identity gate, Socket.IO events, expiry sweeper
+  app.py           routes, identity gate, Socket.IO events, expiry sweeper, /api/changelog and /api/about-encryption
+  docs.py          strict CHANGELOG.md parser and the README's encryption section for the about page
   config.py        config.toml + env vars (stdlib tomllib)
   allowlist.py     allowlist file, hot-reloaded, comment-preserving edits
   rules.py         house rules: tiny, safe Markdown → plain-text blocks
@@ -1305,25 +1345,31 @@ tailgate/
   db.py            SQLite schema + queries
   dms.py           direct messages: participant checks, per-conversation rooms, block, report, expiry
   groups.py        invite-only groups: membership checks, per-group rooms, invites, owner controls, system lines, expiry
-  e2ee.py          the key directory (device bundles, signature check, 5 per person), daily keys (prekeys_upload), keys_for, envelope shape checks
+  e2ee.py          the key directory (device bundles, signature check, 5 per person), daily keys (prekeys_upload), keys_for, g_keys_for, audience_keys_for, shared_sender_keys, envelope shape checks (incl. a story's or file's exact audience)
   calls.py         1:1 voice calls: call state, signaling relay, TURN credentials, ring timeout, reconnect grace, DM log lines
   extras.py        the + menu's polls, plans, dice and short fuse: validation, server-side rolls
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
-  uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
-  uploads_api.py   upload/download routes and Socket.IO events for files and stories, and the encrypted chat attachment uploads (start/chunk/finish), ciphertext downloads, view-once tokens and reported attachments
-  media.py         story/file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg for story videos
+  uploads.py       upload folder, disk checks, orphan cleanup
+  uploads_api.py   encrypted uploads (start/chunk/finish) for chat attachments, stories and files; stories and files with their audience (picker, posting, lists, ciphertext, views, deletes); view-once tokens and reported attachments
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, media-prep.js, mp4strip.js, attach.js, attach-worker.js, devicestore.js, prekeystore.js, devices.js, keywatch.js, secure.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, media-prep.js, mp4strip.js, attach.js, attach-worker.js, devicestore.js, prekeystore.js, devices.js, keywatch.js, secure.js, dms.js, groups.js, sharedcore.js, shared.js, files.js, stories.js, plus.js, calls.js, ui.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, WebCrypto check ("Update iOS"), debug panel; it loads the chat scripts only in the app
-                   e2ee.js is the encryption (WebCrypto only), devicestore.js saves, reads back and checks this device's keys (record format v2), prekeystore.js plans, saves, checks and deletes its daily keys, devices.js registers them, tops up daily keys and keeps the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions); attach.js prepares, encrypts, uploads and decrypts attachments, with media-prep.js (photo redraw, JPEG segment filter, magic bytes), mp4strip.js (MP4/MOV metadata filter) and attach-worker.js (the Worker: photos, videos, OPFS)
+                   e2ee.js is the encryption (WebCrypto only), devicestore.js saves, reads back and checks this device's keys (record format v2), prekeystore.js plans, saves, checks and deletes its daily keys, devices.js registers them, tops up daily keys and keeps the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions); attach.js prepares, encrypts, uploads and decrypts attachments, with media-prep.js (photo redraw, JPEG segment filter, magic bytes), mp4strip.js (MP4/MOV metadata filter) and attach-worker.js (the Worker: photos, videos, OPFS); shared.js is the audience picker and encrypts/decrypts stories and files (sharedcore.js: the picker's rules, preview gating and What's new logic, tested in Node); ui.js draws the chat header, the Menu sheet, Settings and What's new
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: end-to-end encryption (key directory, daily keys, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); encrypted attachments (upload protocol, claiming, sweeping, serving, reports, migration; tests/js for the chunk format, the MP4/MOV stripper and the photo redraw); view once
+CHANGELOG.md       what changed in each version, in plain words (shown in What's new)
+tests/             unit tests: end-to-end encryption (key directory, daily keys, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); encrypted attachments (upload protocol, claiming, sweeping, serving, reports, migration; tests/js for the chunk format, the MP4/MOV stripper and the photo redraw); view once; encrypted stories and files with an audience, the E4 wipe and the changelog parser (tests/js/e4_shared.test.js for the picker, round trips, previews and What's new)
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure
 deploy/orbit-turn.nft        nftables table: coturn may reach fivepi's Tailscale IP only on its relay ports
 ```
+
+## Contributing
+
+- Keep every README command on a single line.
+- **Every phase adds a `CHANGELOG.md` entry**: a `## Version N — YYYY-MM-DD` heading (N one higher than the last, newest first) and plain-language `- ` bullets for friends, no jargon. The server reads it at startup (a malformed entry is skipped), and What's new shows it with a NEW pill and an orange dot until each phone has seen it.
+- Run the tests before pushing: `python -m unittest discover -s tests` (it also runs the Node tests in `tests/js`).
 
 ## Icons
 
