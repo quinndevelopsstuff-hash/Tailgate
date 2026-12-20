@@ -27,6 +27,27 @@
 // key from the directory, which must belong to the message's author) BEFORE
 // anything else is used; then aad.conv must be the conversation the message
 // arrived in, and a client_id already seen on another message is dropped.
+//
+// Daily keys (Phase E3.5, forward secrecy): each device publishes signed,
+// short-lived X25519 keys, one per 24-hour window, a week ahead:
+//   {device_id, prekey_id (16 random bytes), x25519_pub, not_before,
+//    not_after = not_before + 24h, sig}
+//   sig = Ed25519(device identity key) over "orbit/v1/prekey" ||
+//         device_id (16 raw) || prekey_id (16 raw) || x25519_pub (32) ||
+//         not_before (8 BE) || not_after (8 BE)
+// Envelope v3 = v2 with each recipient wrapped to that device's CURRENT
+// daily key (checked against the device's identity key and the server's
+// time first; a key that fails is treated as missing, never replaced by the
+// permanent key):
+//   shared = X25519(eph_priv, prekey_pub)
+//   kek = HKDF-SHA-256(shared, salt = eph_pub || prekey_pub, info = "orbit/v3/wrap")
+//   wrapped = AES-256-GCM(kek, wrap_nonce, msg_key, aad = UTF-8 device_id || prekey_id)
+//   recipient entry {device_id, prekey_id, eph_pub, wrap_nonce, wrapped};
+//   the signature (tag "orbit/v3/sig") covers each recipient's prekey_id
+//   right after its device_id. The aad is v2's with v:3.
+// Phones delete a daily key's private half 26 hours after its window ends
+// (prekeystore.js), so a stolen phone can't unwrap older messages: those
+// say "can't be decrypted on this device any more" (reason prekey_deleted).
 (function (root) {
   "use strict";
   const subtle = (root.crypto || globalThis.crypto).subtle;
@@ -37,6 +58,11 @@
   const SIG_TAG = enc.encode("orbit/v1/sig");
   const WRAP_INFO_V2 = enc.encode("orbit/v2/wrap");
   const SIG_TAG_V2 = enc.encode("orbit/v2/sig");
+  const WRAP_INFO_V3 = enc.encode("orbit/v3/wrap");
+  const SIG_TAG_V3 = enc.encode("orbit/v3/sig");
+  const PREKEY_TAG = enc.encode("orbit/v1/prekey");
+  const PREKEY_WINDOW = 24 * 60 * 60 * 1000;
+  const ID16 = /^[A-Za-z0-9_-]{22}$/;
 
   // ---------- encoding ----------
   function b64e(bytes) {
@@ -161,12 +187,80 @@
     }
   }
 
+  // ---------- daily keys (Phase E3.5) ----------
+  const prekeyBytes = (deviceId, prekeyId, xPub, nb, na) => concat(PREKEY_TAG, b64d(deviceId, 16), b64d(prekeyId, 16), xPub, u64(nb), u64(na));
+  // A new daily key for device {deviceId, edPriv} whose window starts at
+  // notBefore. -> { prekey (public, as uploaded), pkcs8 (the private half,
+  // for prekeystore.js only) }. The pair is extractable only so its private
+  // key can be exported once; it never leaves this function as a CryptoKey.
+  async function generatePrekey(device, notBefore) {
+    const x = await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+    const prekeyId = b64e(getRandom(16));
+    const xPub = await raw(x.publicKey);
+    const nb = notBefore, na = notBefore + PREKEY_WINDOW;
+    const sig = new Uint8Array(await subtle.sign({ name: "Ed25519" }, device.edPriv, prekeyBytes(device.deviceId, prekeyId, xPub, nb, na)));
+    return {
+      prekey: { device_id: device.deviceId, prekey_id: prekeyId, x25519_pub: b64e(xPub), not_before: nb, not_after: na, sig: b64e(sig) },
+      pkcs8: new Uint8Array(await subtle.exportKey("pkcs8", x.privateKey)),
+    };
+  }
+  // Is this a well-formed daily key of deviceId, signed by that device's
+  // identity key edPub (b64url, from the directory), with a 24-hour window?
+  async function verifyPrekey(pk, deviceId, edPub) {
+    try {
+      if (!pk || typeof pk !== "object" || pk.device_id !== deviceId || !ID16.test(pk.prekey_id)) return false;
+      if (!Number.isSafeInteger(pk.not_before) || pk.not_after !== pk.not_before + PREKEY_WINDOW) return false;
+      const key = await subtle.importKey("raw", b64d(edPub, 32), { name: "Ed25519" }, false, ["verify"]);
+      return await subtle.verify({ name: "Ed25519" }, key, b64d(pk.sig, 64),
+        prekeyBytes(deviceId, pk.prekey_id, b64d(pk.x25519_pub, 32), pk.not_before, pk.not_after));
+    } catch (_e) {
+      return false;
+    }
+  }
+  const inWindow = (pk, serverNow) => !!pk && pk.not_before <= serverNow && serverNow < pk.not_after;
+  // A directory bundle's daily key if it may be used now: the device is
+  // active, its key verifies against the device's identity key, and its
+  // window contains serverNow (the SERVER's time, never this phone's clock).
+  // -> the prekey, or null (the device is treated as having none).
+  async function usablePrekey(bundle, serverNow) {
+    if (!bundle || bundle.removed || !inWindow(bundle.prekey, serverNow)) return null;
+    return (await verifyPrekey(bundle.prekey, bundle.device_id, bundle.ed25519_pub)) ? bundle.prekey : null;
+  }
+  // Directory bundles -> { recipients: [{device_id, prekey}], stale: [bundle] }
+  async function recipientsV3(bundles, serverNow) {
+    const out = { recipients: [], stale: [] };
+    for (const b of bundles) {
+      if (b.removed) continue;
+      const pk = await usablePrekey(b, serverNow);
+      if (pk) out.recipients.push({ device_id: b.device_id, prekey: pk });
+      else out.stale.push(b);
+    }
+    return out;
+  }
+  // PKCS#8 bytes -> the NON-extractable private half of a daily key.
+  const importPrekey = (pkcs8) => subtle.importKey("pkcs8", pkcs8, { name: "X25519" }, false, ["deriveBits"]);
+  // Does this private key belong to the public key xPub (b64url)? Never throws.
+  async function checkPrekeyPair(priv, xPub) {
+    try {
+      const eph = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+      const pub = await subtle.importKey("raw", b64d(xPub, 32), { name: "X25519" }, false, []);
+      const a = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: eph.publicKey }, priv, 256));
+      const c = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: pub }, eph.privateKey, 256));
+      return a.length === 32 && compareBytes(a, c) === 0;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   // ---------- envelope ----------
   async function sigDigest(aadB, nonce, ct, recipients, tag) {
     const sorted = recipients.slice().sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
+    const v3 = tag === SIG_TAG_V3;
     const parts = [lp(tag || SIG_TAG), lp(aadB), lp(nonce), lp(ct), u32(sorted.length)];
     for (const r of sorted) {
-      parts.push(lp(enc.encode(r.device_id)), lp(b64d(r.eph_pub, 32)), lp(b64d(r.wrap_nonce, 12)), lp(b64d(r.wrapped, 48)));
+      parts.push(lp(enc.encode(r.device_id)));
+      if (v3) parts.push(lp(enc.encode(r.prekey_id)));
+      parts.push(lp(b64d(r.eph_pub, 32)), lp(b64d(r.wrap_nonce, 12)), lp(b64d(r.wrapped, 48)));
     }
     return new Uint8Array(await subtle.digest("SHA-256", concat(...parts)));
   }
@@ -188,23 +282,31 @@
     return seal(1, aadB, sender, recipients, plain);
   }
 
+  const WRAP_INFOS = { 1: WRAP_INFO, 2: WRAP_INFO_V2, 3: WRAP_INFO_V3 };
+  const SIG_TAGS = { 1: SIG_TAG, 2: SIG_TAG_V2, 3: SIG_TAG_V3 };
+  // v1/v2 recipients: [{device_id, x25519_pub}] (the permanent key).
+  // v3 recipients: [{device_id, prekey: {prekey_id, x25519_pub}}] (the
+  // current daily key; recipientsV3 picks and checks them).
   async function seal(v, aadB, sender, recipients, plain) {
-    const wrapInfo = v === 2 ? WRAP_INFO_V2 : WRAP_INFO, sigTag = v === 2 ? SIG_TAG_V2 : SIG_TAG;
+    const wrapInfo = WRAP_INFOS[v], sigTag = SIG_TAGS[v];
     const msgKeyBytes = getRandom(32);
     const nonce = getRandom(12);
     const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
     const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, enc.encode(JSON.stringify(plain))));
     const out = [];
     for (const r of recipients) {
-      const rPub = b64d(r.x25519_pub, 32);
+      if (v === 3 && !(r.prekey && ID16.test(r.prekey.prekey_id))) throw new Error("no daily key for a recipient");
+      const rPub = b64d(v === 3 ? r.prekey.x25519_pub : r.x25519_pub, 32);
       const rKey = await subtle.importKey("raw", rPub, { name: "X25519" }, false, []);
       const eph = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
       const ephPub = await raw(eph.publicKey);
       const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: rKey }, eph.privateKey, 256));
       const kek = await kekFor(shared, ephPub, rPub, "encrypt", wrapInfo);
       const wrapNonce = getRandom(12);
-      const wrapped = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: wrapNonce, additionalData: enc.encode(r.device_id) }, kek, msgKeyBytes));
-      out.push({ device_id: r.device_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
+      const wrapAad = enc.encode(v === 3 ? r.device_id + r.prekey.prekey_id : r.device_id);
+      const wrapped = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: wrapNonce, additionalData: wrapAad }, kek, msgKeyBytes));
+      if (v === 3) out.push({ device_id: r.device_id, prekey_id: r.prekey.prekey_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
+      else out.push({ device_id: r.device_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
     }
     msgKeyBytes.fill(0);
     const digest = await sigDigest(aadB, nonce, ct, out, sigTag);
@@ -222,8 +324,16 @@
   // "orbit/v2/sig". The plaintext is strict JSON by kind (validatePlain).
   // chat: { conv } or { group }. opts: { target, clientId, ts }.
   async function encryptV2(scope, chat, sender, recipients, plain, opts) {
+    return encryptWith(2, scope, chat, sender, recipients, plain, opts);
+  }
+  // ---------- envelope v3 (Phase E3.5): everything new is sent this way ----------
+  // recipients: recipientsV3(...).recipients.
+  async function encryptV3(scope, chat, sender, recipients, plain, opts) {
+    return encryptWith(3, scope, chat, sender, recipients, plain, opts);
+  }
+  async function encryptWith(v, scope, chat, sender, recipients, plain, opts) {
     opts = opts || {};
-    const aad = { v: 2, scope };
+    const aad = { v, scope };
     if (chat.group) aad.group = chat.group; else aad.conv = chat.conv;
     aad.sender_device = sender.deviceId;
     aad.client_id = opts.clientId || b64e(getRandom(16));
@@ -231,7 +341,7 @@
     if (scope === "vote" || scope === "react") aad.target = opts.target;
     const err = validatePlain(plain, scope, opts.limits);
     if (err) throw new Error("invalid plaintext: " + err);
-    return seal(2, enc.encode(JSON.stringify(aad)), sender, recipients, plain);
+    return seal(v, enc.encode(JSON.stringify(aad)), sender, recipients, plain);
   }
 
   // me: { deviceId, xPriv, xPub (b64url) }. senderKeys: Map device_id ->
@@ -278,7 +388,10 @@
     }
   }
 
-  // Decrypt v1 (DM text, E1) or v2. expect: { scope: "dm"|"group"|"vote"|"react",
+  // Decrypt v1 (DM text, E1), v2 or v3. For v3, me.prekey(prekey_id) must
+  // return this device's private daily key { priv, pub (b64url) }, or null
+  // once it's deleted (-> reason "prekey_deleted": forward secrecy working).
+  // expect: { scope: "dm"|"group"|"vote"|"react",
   // conv | group: where it arrived, target: the message a vote/reaction is
   // attached to, kind: the type the server says it is (messages only),
   // limits }. seenKey: the identity the replay check binds a client_id to
@@ -286,7 +399,7 @@
   // Returns {ok:true, plain, aad} or {ok:false, reason}. Never throws.
   async function openEnvelope(env, expect, me, senderKeys, seen, seenKey) {
     try {
-      if (!env || (env.v !== 1 && env.v !== 2) || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
+      if (!env || ![1, 2, 3].includes(env.v) || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
       const v = env.v;
       const aadB = b64d(env.aad);
       const aad = JSON.parse(dec.decode(aadB));
@@ -296,7 +409,7 @@
       const nonce = b64d(env.nonce, 12), ct = b64d(env.ciphertext);
       // 1. the signature, before anything is used
       const vKey = await subtle.importKey("raw", b64d(edPub, 32), { name: "Ed25519" }, false, ["verify"]);
-      const digest = await sigDigest(aadB, nonce, ct, env.recipients, v === 2 ? SIG_TAG_V2 : SIG_TAG);
+      const digest = await sigDigest(aadB, nonce, ct, env.recipients, SIG_TAGS[v]);
       if (!(await subtle.verify({ name: "Ed25519" }, vKey, b64d(env.sig, 64), digest))) return { ok: false, reason: "bad_signature" };
       // 2. it was written for THIS place: scope, chat, target
       const keys = Object.keys(aad).sort().join(",");
@@ -318,12 +431,21 @@
       // 4. unwrap our copy of the message key, then the message
       const mine = env.recipients.find((r) => r.device_id === me.deviceId);
       if (!mine) return { ok: false, reason: "not_for_this_device" };
-      const ephPub = b64d(mine.eph_pub, 32), myPub = b64d(me.xPub, 32);
+      let myPriv = me.xPriv, myPub = b64d(me.xPub, 32), wrapAad = enc.encode(me.deviceId);
+      if (v === 3) {
+        // the private half of the daily key it was wrapped to; NEVER the
+        // permanent key
+        if (typeof mine.prekey_id !== "string" || !ID16.test(mine.prekey_id)) return { ok: false, reason: "shape" };
+        const pk = me.prekey ? await me.prekey(mine.prekey_id) : null;
+        if (!pk) return { ok: false, reason: "prekey_deleted" };
+        myPriv = pk.priv; myPub = b64d(pk.pub, 32); wrapAad = enc.encode(me.deviceId + mine.prekey_id);
+      }
+      const ephPub = b64d(mine.eph_pub, 32);
       const ephKey = await subtle.importKey("raw", ephPub, { name: "X25519" }, false, []);
-      const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: ephKey }, me.xPriv, 256));
-      const kek = await kekFor(shared, ephPub, myPub, "decrypt", v === 2 ? WRAP_INFO_V2 : WRAP_INFO);
+      const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: ephKey }, myPriv, 256));
+      const kek = await kekFor(shared, ephPub, myPub, "decrypt", WRAP_INFOS[v]);
       const msgKeyBytes = new Uint8Array(await subtle.decrypt(
-        { name: "AES-GCM", iv: b64d(mine.wrap_nonce, 12), additionalData: enc.encode(me.deviceId) }, kek, b64d(mine.wrapped, 48)));
+        { name: "AES-GCM", iv: b64d(mine.wrap_nonce, 12), additionalData: wrapAad }, kek, b64d(mine.wrapped, 48)));
       const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
       msgKeyBytes.fill(0);
       const pt = await subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, ct);
@@ -591,7 +713,8 @@
 
   const api = {
     supported, generateDevice, generateDeviceForStorage, importDeviceKeys, checkDeviceKeys, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
-    encryptV2, openEnvelope, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
+    encryptV2, encryptV3, openEnvelope, generatePrekey, verifyPrekey, usablePrekey, recipientsV3, importPrekey, checkPrekeyPair,
+    prekeyBytes, PREKEY_WINDOW, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
     ATT_CHUNK, ATT_MAX, ATT_TYPES, ATT_ID, chunkCount, ciphertextSize, ctRange, newAttachmentSecret, importAttKey,
     encryptChunk, decryptChunk, encryptBlob, decryptChunks,
   };

@@ -26,10 +26,18 @@ def rand_id() -> str:
     return b64(os.urandom(16))
 
 
+# Phase E3.5: the identity key of every device made here (to sign daily
+# keys), and each device's daily keys as uploaded, newest last.
+SIGNING_KEYS: dict[str, Ed25519PrivateKey] = {}
+PREKEYS: dict[str, list[dict]] = {}
+DAY_MS = 24 * 60 * 60 * 1000
+
+
 def make_device(created_at: int | None = None) -> dict:
     """A device bundle exactly as the app sends it to device_register."""
     dev_raw = os.urandom(16)
     ed = Ed25519PrivateKey.generate()
+    SIGNING_KEYS[b64(dev_raw)] = ed
     x_pub = X25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     ed_pub = ed.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     created = created_at if created_at is not None else int(time.time() * 1000)
@@ -38,27 +46,69 @@ def make_device(created_at: int | None = None) -> dict:
             "created_at": created, "bundle_sig": b64(sig)}
 
 
+def make_prekey(device_id: str, not_before: int | None = None, *, window: int = DAY_MS,
+                key: Ed25519PrivateKey | None = None, prekey_id: str | None = None) -> dict:
+    """A daily key signed by the device's identity key, as the app uploads it.
+    By default its window started a minute ago (so it's current)."""
+    nb = not_before if not_before is not None else int(time.time() * 1000) - 60_000
+    pid = prekey_id or rand_id()
+    x_pub = X25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    msg = (b"orbit/v1/prekey" + base64.urlsafe_b64decode(device_id + "==") + base64.urlsafe_b64decode(pid + "==")
+           + x_pub + nb.to_bytes(8, "big") + (nb + window).to_bytes(8, "big"))
+    sig = (key or SIGNING_KEYS[device_id]).sign(msg)
+    return {"device_id": device_id, "prekey_id": pid, "x25519_pub": b64(x_pub), "not_before": nb,
+            "not_after": nb + window, "sig": b64(sig)}
+
+
+def upload_prekeys(client, prekeys: list[dict]) -> dict:
+    r = client.emit("prekeys_upload", {"prekeys": prekeys}, callback=True)
+    if r.get("ok"):
+        for p in prekeys:
+            PREKEYS.setdefault(p["device_id"], []).append(p)
+    return r
+
+
+def current_prekey_id(device_id: str) -> str:
+    """The prekey_id a phone would wrap to now: this device's newest uploaded
+    daily key whose window contains now (a random id for unknown devices)."""
+    now = int(time.time() * 1000)
+    mine = [p for p in PREKEYS.get(device_id, []) if p["not_before"] <= now < p["not_after"]]
+    return max(mine, key=lambda p: p["not_before"])["prekey_id"] if mine else rand_id()
+
+
 def envelope(conv: str, sender_device: str, recipient_ids, *, ciphertext: bytes | None = None,
-             client_id: str | None = None, aad: dict | None = None) -> dict:
-    """A shape-valid envelope v1 (random bytes where the crypto would go)."""
-    a = aad if aad is not None else {"v": 1, "scope": "dm", "conv": conv, "sender_device": sender_device,
+             client_id: str | None = None, aad: dict | None = None, v: int = 3,
+             prekeys: dict | None = None) -> dict:
+    """A shape-valid envelope (random bytes where the crypto would go): v3
+    (Phase E3.5, each recipient named with its current daily key, or the
+    prekey_id given in `prekeys`) unless v says otherwise."""
+    a = aad if aad is not None else {"v": v, "scope": "dm", "conv": conv, "sender_device": sender_device,
                                       "client_id": client_id or rand_id(), "ts": int(time.time() * 1000)}
+    recips = []
+    for d in recipient_ids:
+        r = {"device_id": d, "eph_pub": b64(os.urandom(32)), "wrap_nonce": b64(os.urandom(12)), "wrapped": b64(os.urandom(48))}
+        if v >= 3:
+            r = {"device_id": d, "prekey_id": (prekeys or {}).get(d) or current_prekey_id(d), **{k: r[k] for k in ("eph_pub", "wrap_nonce", "wrapped")}}
+        recips.append(r)
     return {
-        "v": 1,
+        "v": v,
         "aad": b64(json.dumps(a, separators=(",", ":")).encode()),
         "nonce": b64(os.urandom(12)),
         "ciphertext": b64(ciphertext if ciphertext is not None else os.urandom(64)),
-        "recipients": [{"device_id": d, "eph_pub": b64(os.urandom(32)), "wrap_nonce": b64(os.urandom(12)),
-                        "wrapped": b64(os.urandom(48))} for d in recipient_ids],
+        "recipients": recips,
         "sig": b64(os.urandom(64)),
     }
 
 
-def register(client, device: dict | None = None) -> dict:
-    """Register a fresh (or the given) device for this socket's user."""
+def register(client, device: dict | None = None, *, prekeys: bool = True) -> dict:
+    """Register a fresh (or the given) device for this socket's user, and
+    (unless prekeys=False: a stale device) upload a current daily key."""
     device = device or make_device()
     r = client.emit("device_register", device, callback=True)
     assert r["ok"], r
+    if prekeys:
+        r = upload_prekeys(client, [make_prekey(device["device_id"])])
+        assert r["ok"], r
     return device
 
 
@@ -72,17 +122,16 @@ def send_dm(client, conv: str, devices_of_both, sender_device: str, **extra):
 
 def envelope_v2(scope: str, chat: str, sender_device: str, recipient_ids, *, group: bool = False,
                 target: str | None = None, ciphertext: bytes | None = None, client_id: str | None = None,
-                aad: dict | None = None) -> dict:
-    """A shape-valid envelope v2. scope: "dm" | "group" | "vote" | "react";
+                aad: dict | None = None, v: int = 3, prekeys: dict | None = None) -> dict:
+    """A shape-valid envelope with v2's aad (scope, conv | group, target): v3
+    since Phase E3.5 unless v=2. scope: "dm" | "group" | "vote" | "react";
     chat: the conversation or group id (group=True names it "group")."""
     if aad is None:
-        aad = {"v": 2, "scope": scope, ("group" if group or scope == "group" else "conv"): chat,
+        aad = {"v": v, "scope": scope, ("group" if group or scope == "group" else "conv"): chat,
                "sender_device": sender_device, "client_id": client_id or rand_id(), "ts": int(time.time() * 1000)}
         if scope in ("vote", "react"):
             aad["target"] = target
-    env = envelope("", sender_device, recipient_ids, ciphertext=ciphertext, aad=aad)
-    env["v"] = 2
-    return env
+    return envelope("", sender_device, recipient_ids, ciphertext=ciphertext, aad=aad, v=v, prekeys=prekeys)
 
 
 def device_of(client) -> dict:
@@ -93,15 +142,16 @@ def device_of(client) -> dict:
 
 
 def group_devices(client, gid: str) -> list[str]:
+    """The devices a phone would encrypt to: active and with a current daily key."""
     r = client.emit("g_keys_for", {"group": gid}, callback=True)
     assert r["ok"], r
-    return [d["device_id"] for d in r["devices"] if not d["removed"]]
+    return [d["device_id"] for d in r["devices"] if not d["removed"] and d["prekey"]]
 
 
 def dm_devices(client, conv: str) -> list[str]:
     r = client.emit("keys_for", {"conv": conv}, callback=True)
     assert r["ok"], r
-    return [d["device_id"] for d in r["devices"] if not d["removed"]]
+    return [d["device_id"] for d in r["devices"] if not d["removed"] and d["prekey"]]
 
 
 def g_send(client, gid: str, *, event: str = "g_send", scope: str = "group", target: str | None = None,

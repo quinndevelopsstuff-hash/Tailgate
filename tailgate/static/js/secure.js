@@ -12,6 +12,11 @@
 // "rolled by the server", "not encrypted yet", "sending…"), decides whether
 // the "end-to-end encrypted" label may be shown, keeps the per-person key
 // change notices (keywatch.js) and opens the safety-code sheet.
+// Since Phase E3.5 everything new is sent as envelope v3, wrapped to each
+// device's current daily key (picked by the SERVER's time); a device with
+// no usable daily key is stale and is left out (never wrapped to its
+// permanent key). A message whose daily key this device has already
+// deleted says so: that's forward secrecy working, not an error.
 // User text only ever reaches the page through textContent.
 (() => {
   "use strict";
@@ -24,7 +29,9 @@
   const $ = (id) => document.getElementById(id);
 
   const UNDECRYPTABLE = "Couldn't decrypt this message";
-  const RETRY = new Set(["devices_changed", "members_changed", "unknown_device", "no_keys"]);
+  const EXPIRED_KEY = "This message can't be decrypted on this device any more";
+  const RETRY = new Set(["devices_changed", "members_changed", "unknown_device", "no_keys", "prekeys_changed"]);
+  const KEYS_FRESH_MS = 60 * 1000;   // a stale device in keys older than this: refetch before sending
   const me = () => (state.me ? state.me.uid : null);
   const activeB = (list) => (list || []).filter((b) => !b.removed);
   const limits = () => ({
@@ -54,17 +61,32 @@
         if (!byUid.has(b.uid)) byUid.set(b.uid, []);
         byUid.get(b.uid).push(b);
       }
-      return { id: ctx.id, members: [me()].concat(ctx.other ? [ctx.other] : []), byUid };
+      return { id: ctx.id, members: [me()].concat(ctx.other ? [ctx.other] : []), byUid, fetchedAt: ks.fetchedAt };
     }
     const ks = await D.keysForGroup(ctx.id);
-    return ks ? { id: ctx.id, members: ks.members, byUid: ks.byUid } : null;
+    return ks ? { id: ctx.id, members: ks.members, byUid: ks.byUid, fetchedAt: ks.fetchedAt } : null;
   }
   const invalidate = (ctx) => D.invalidate(ctx.scope === "dm" ? ctx.id : "g:" + ctx.id);
   const missingKeys = (keys) => keys.members.filter((u) => !activeB(keys.byUid.get(u)).length);
-  function recipientsOf(keys) {
-    const out = [];
-    for (const u of keys.members) out.push(...activeB(keys.byUid.get(u)));
-    return out;
+  // Every active device of every member, each with its current daily key
+  // checked against its identity key and the server's time ->
+  // { recipients, stale: [bundle] }
+  async function recipientsOf(keys) {
+    const all = [];
+    for (const u of keys.members) all.push(...activeB(keys.byUid.get(u)));
+    return E.recipientsV3(all, D.serverNow());
+  }
+  // People (not me) who have devices, but none with a current daily key:
+  // they won't get new messages until they open Orbit again. (Their keys
+  // were checked against their identity keys when fetched.)
+  function staleUsers(keys) {
+    if (!keys) return [];
+    const now = D.serverNow();
+    return keys.members.filter((u) => {
+      if (u === me()) return false;
+      const act = activeB(keys.byUid.get(u));
+      return act.length && !act.some((b) => b.prekey && b.prekey.not_before <= now && now < b.prekey.not_after);
+    });
   }
   // verify against the devices of THAT author only (removed ones included:
   // older messages were signed by them)
@@ -99,7 +121,8 @@
           data: c.kind === "poll" ? Object.assign({}, c.data, { closed: !!meta.closed }) : c.data });
       }
       const type = meta.type || "text";   // E1 DM text carries no type
-      const fail = (reason) => Object.assign({}, m, { kind: "text", body: UNDECRYPTABLE, reply_to: null, reply: null,
+      const fail = (reason) => Object.assign({}, m, { kind: "text", body: reason === "prekey_deleted" ? EXPIRED_KEY : UNDECRYPTABLE,
+        reply_to: null, reply: null,
         data: meta.fuse ? { fuse: meta.fuse } : null, undecryptable: reason });
       if (!D.ready()) return fail("no_device");   // not cached: retried once keys are ready
       let out = null;
@@ -238,14 +261,14 @@
         const missing = missingKeys(keys);
         if (missing.length && attempt === 0) { invalidate(ctx); continue; }
         if (missing.length) return { ok: false, error: "no_keys", missing };   // no plaintext fallback, ever
-        const recipients = recipientsOf(keys);
-        if (!recipients.some((b) => b.device_id === D.device.deviceId)) {
-          if (attempt === 0) { invalidate(ctx); continue; }
-          return { ok: false, error: "no_device" };
-        }
+        const { recipients, stale } = await recipientsOf(keys);
+        // a device without a usable daily key in keys fetched a while ago:
+        // it may have come back (or a key rotated) since; look again once
+        if (stale.length && attempt === 0 && !(Date.now() - (keys.fetchedAt || 0) < KEYS_FRESH_MS)) { invalidate(ctx); continue; }
+        if (!recipients.length) return { ok: false, error: "no_device" };
         let envelope;
         try {
-          envelope = await E.encryptV2(scope, where(ctx), D.device, recipients, plain, { target, limits: limits() });
+          envelope = await E.encryptV3(scope, where(ctx), D.device, recipients, plain, { target, limits: limits() });
         } catch (e) {
           return { ok: false, error: String(e && e.message).startsWith("invalid") ? "invalid" : "encrypt_failed" };
         }
@@ -403,7 +426,9 @@
     if (res.missing.length) return res;
     for (const e of view.msgs.values()) {
       if (e.data.not_encrypted) return res;
-      if (e.data.undecryptable && e.data.undecryptable !== "not_for_this_device") return res;
+      // not for this device (sent before it existed) and daily key already
+      // deleted (forward secrecy) aren't failures
+      if (e.data.undecryptable && e.data.undecryptable !== "not_for_this_device" && e.data.undecryptable !== "prekey_deleted") return res;
     }
     res.active = true;
     return res;
@@ -488,7 +513,7 @@
   }
   // One line for the chat lists
   function previewOf(d) {
-    if (d.undecryptable) return UNDECRYPTABLE;
+    if (d.undecryptable) return d.undecryptable === "prekey_deleted" ? EXPIRED_KEY : UNDECRYPTABLE;
     if (d.data && d.data.secret) {
       const t = d.data.secret.type;
       return ({ photo: "\uD83D\uDCF7 Photo", video: "\uD83C\uDFA5 Video", voice: "\uD83C\uDFA4 Voice message",
@@ -499,6 +524,6 @@
     return d.body;
   }
 
-  window.OrbitSecure = { createChat, decorate, labelState, checkKeys, changeNotices, openVerify, reportCopy, reportKey, previewOf,
+  window.OrbitSecure = { createChat, decorate, labelState, staleUsers, EXPIRED_KEY, checkKeys, changeNotices, openVerify, reportCopy, reportKey, previewOf,
     keysOf, lockIcon, UNDECRYPTABLE, store };
 })();

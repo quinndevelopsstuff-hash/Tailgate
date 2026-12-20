@@ -127,7 +127,7 @@ def create_app(cfg: Config):
         app,
         async_mode="threading",
         cors_allowed_origins=cfg.public_origins or None,
-        max_http_buffer_size=128 * 1024,   # a 76 KB encrypted group envelope (64 KB in DMs) plus framing
+        max_http_buffer_size=128 * 1024,   # an 88 KB encrypted group envelope (64 KB in DMs) plus framing
         logger=False,
         engineio_logger=False,
     )
@@ -542,7 +542,7 @@ def create_app(cfg: Config):
     # ---- end-to-end encryption: the public key directory ----------------------
 
     e2ee = e2eemod.install(socketio, cfg, db, allow, SimpleNamespace(
-        current_login=current_login, presence=presence, uid=uid, now_ms=now_ms,
+        current_login=current_login, presence=presence, uid=uid, now_ms=lambda: now_ms(),
         dm=dm, conversations_of=dm.conversations_of, group_member=grp.member,
     ))
 
@@ -583,7 +583,7 @@ def create_app(cfg: Config):
                 dm.sweep()   # expired DMs (to their own rooms only) and reports
                 up.sweep()   # expired files/stories: unlink on disk, then rows; plus orphans
                 push.sweep()  # subscriptions of people no longer on the allowlist
-                e2ee.sweep()  # devices of removed people; removed devices once their messages expired
+                e2ee.sweep()  # devices of removed people; removed devices once their messages expired; ended daily keys
                 if db.dirty and time.monotonic() - last_vacuum >= cfg.vacuum_interval_seconds:
                     db.vacuum()
                     last_vacuum = time.monotonic()
@@ -600,6 +600,7 @@ def create_app(cfg: Config):
     db.vacuum()  # start each run from a compact file
     socketio.start_background_task(sweeper)
     app.extensions["tailgate.wake_sweeper"] = wake_sweeper   # lets tests run a sweep now
+    app.extensions["tailgate.e2ee"] = e2ee   # lets tests run the key directory sweep
     push.start(socketio)
 
     return app, socketio

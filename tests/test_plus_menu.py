@@ -156,7 +156,7 @@ class PlusMenuTest(unittest.TestCase):
         msg = next(m for m in self.history() if m["id"] == pid)
         self.assertEqual(msg["data"], {"type": "poll", "closed": True})
         self.assertEqual(len(msg["sealed_votes"]), 2)
-        self.assertEqual({v["envelope"]["v"] for v in msg["sealed_votes"]}, {2})
+        self.assertEqual({v["envelope"]["v"] for v in msg["sealed_votes"]}, {3})
 
     def test_multi_poll_and_plan(self):
         alice, bob = self.client(ALICE), self.client(BOB)

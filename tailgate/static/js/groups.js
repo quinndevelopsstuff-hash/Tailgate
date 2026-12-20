@@ -134,7 +134,11 @@
         note = st.missing.filter((u) => u !== me()).map((u) => T.nameOf(u) + " hasn't set up encryption yet; messages can't be sent until they open the latest Orbit.").join("\n");
       }
     }
-    view.keepBottom(() => { ui.banner.textContent = note; ui.banner.hidden = !note; });
+    // members whose devices are all out of daily keys (Phase E3.5): a note
+    // only; sending still works and the label stays
+    const stale = current && !note && on ? S.staleUsers(keysNow).map((u) => T.nameOf(u) + " hasn't opened Orbit in a while, so they won't see new messages until they do.") : [];
+    const shown = note || stale.join("\n");
+    view.keepBottom(() => { ui.banner.textContent = shown; ui.banner.hidden = !shown; });
     view.canSend = !!current && !note && D.ready();
     view.updateSendState();
   }

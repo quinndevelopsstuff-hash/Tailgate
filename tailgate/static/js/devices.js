@@ -9,6 +9,13 @@
 // public bundle goes to the server (device_register), which checks its
 // signature and keeps it in the key directory.
 //
+// Daily keys (Phase E3.5): prekeystore.js keeps a week of signed,
+// short-lived X25519 keys ahead (private halves in their own IndexedDB
+// store, written, read back and checked before their public halves are
+// uploaded with prekeys_upload) and deletes each private half 26 hours
+// after its window ends. Both run when Orbit opens, when it comes back to
+// the foreground, and every hour while it's open; never otherwise.
+//
 // Also here: the keys_for cache (the public bundles of the two people in a
 // DM), the "Encryption devices" list in Settings, and the per-conversation
 // state that decides whether a DM may claim to be end-to-end encrypted.
@@ -18,28 +25,34 @@
   const T = window.Tailgate;
   const E = window.OrbitE2EE;
   const DS = window.OrbitDeviceStore;
-  if (!T || !E || !DS) return;
+  const PK = window.OrbitPrekeys;
+  if (!T || !E || !DS || !PK) return;
   const { socket, el } = T;
   const $ = (id) => document.getElementById(id);
 
   // ---------- IndexedDB ----------
-  const DB_NAME = "orbit-e2ee", STORE = "keys", KEY = "device";
+  // version 2 (Phase E3.5) adds the "prekeys" store next to "keys"
+  const DB_NAME = "orbit-e2ee", STORE = "keys", KEY = "device", PK_STORE = "prekeys";
   function idb() {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+      const req = indexedDB.open(DB_NAME, 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+        if (!db.objectStoreNames.contains(PK_STORE)) db.createObjectStore(PK_STORE);
+      };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
   }
   // A fresh connection per call, closed afterwards, so a read-back really
   // comes from storage.
-  async function idbReq(mode, fn) {
+  async function idbReq(mode, fn, store) {
     const db = await idb();
     try {
       return await new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, mode);
-        const r = fn(tx.objectStore(STORE));
+        const tx = db.transaction(store || STORE, mode);
+        const r = fn(tx.objectStore(store || STORE));
         let out;
         if (r) { r.onsuccess = () => { out = r.result; }; r.onerror = () => reject(r.error); }
         tx.oncomplete = () => resolve(out);
@@ -55,6 +68,13 @@
     put: (rec) => idbReq("readwrite", (st) => { st.put(rec, KEY); st.delete(MARK); }),
     mark: (m) => idbReq("readwrite", (st) => { st.put(m, MARK); }),
     getMark: async () => (await idbReq("readonly", (st) => st.get(MARK))) || null,
+  };
+  // the daily keys' private halves, one record per prekeyId
+  const pkBackend = {
+    list: async () => (await idbReq("readonly", (st) => st.getAll(), PK_STORE)) || [],
+    get: async (id) => (await idbReq("readonly", (st) => st.get(id), PK_STORE)) || null,
+    put: (rec) => idbReq("readwrite", (st) => { st.put(rec, rec.prekeyId); }, PK_STORE),
+    del: (id) => idbReq("readwrite", (st) => { st.delete(id); }, PK_STORE),
   };
 
   // ---------- this device ----------
@@ -98,6 +118,61 @@
     socket.timeout(8000).emit(ev, data, (err, res) => resolve(err ? { ok: false, error: "timeout" } : res));
   });
 
+  // ---------- daily keys (Phase E3.5) ----------
+  // prekeyId -> Promise<{priv, pub} | null>; forgotten when a key is deleted
+  const pkCache = new Map();
+  function prekeyOf(id) {
+    if (!pkCache.has(id)) {
+      const p = PK.open(E, pkBackend, id);
+      p.then((v) => { if (!v) pkCache.delete(id); }, () => pkCache.delete(id));
+      pkCache.set(id, p);
+    }
+    return pkCache.get(id);
+  }
+  // The server's time, as far as this phone knows it (app.js keeps the
+  // offset; it's refreshed from every answer that carries server_time).
+  function noteServerTime(t) { if (Number.isFinite(t)) T.state.offset = t - Date.now(); }
+  D.serverNow = () => T.now();
+  // D.prekeys: "ok" | "failed" (this device can't receive new messages
+  // until a top-up works) | "unknown"
+  D.prekeys = "unknown";
+  let refreshing = null;
+  // first: the run right after registering, before the status says ready
+  async function refreshPrekeys(first) {
+    if (!D.device || (D.status !== "ready" && !first)) return;
+    const dev = D.device;
+    // the server's time first: windows and deletion follow ITS clock
+    const t = await emitAck("prekeys_upload", { prekeys: [] });
+    if (!t || !t.ok) return;
+    noteServerTime(t.server_time);
+    const now = t.server_time;
+    try {
+      // 1. delete private halves 26 hours (lifetime + 2h) past their window
+      const gone = await PK.sweep(pkBackend, now, T.state.lifetime);
+      for (const id of gone) pkCache.delete(id);
+      // 2. a week ahead, each new key verified as saved before upload
+      const r = await PK.topUp(E, pkBackend, dev, now);
+      let ok = !r.failed;
+      if (r.upload.length) {
+        const res = await emitAck("prekeys_upload", { prekeys: r.upload });
+        if (res && res.ok) noteServerTime(res.server_time);
+        else ok = false;
+      }
+      const was = D.prekeys;
+      D.prekeys = ok ? "ok" : "failed";
+      if (was !== D.prekeys) document.dispatchEvent(new CustomEvent("orbit:e2ee", { detail: { status: D.status } }));
+    } catch (_e) {
+      D.prekeys = "failed";
+    }
+  }
+  function refreshSoon() {
+    if (!refreshing) refreshing = refreshPrekeys().finally(() => { refreshing = null; });
+    return refreshing;
+  }
+  D.refreshPrekeys = refreshSoon;
+  setInterval(refreshSoon, 60 * 60 * 1000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshSoon(); });
+
   let registering = null;
   async function register() {
     try {
@@ -109,8 +184,18 @@
         rec = await newDevice();
         res = await emitAck("device_register", rec.bundle);
       }
-      D.device = Object.assign({}, rec, { xPub: rec.bundle.x25519_pub, edPub: rec.bundle.ed25519_pub });
-      if (res.ok) { D.errorText = ""; setStatus("ready"); watchAccount(); }
+      D.device = Object.assign({}, rec, { xPub: rec.bundle.x25519_pub, edPub: rec.bundle.ed25519_pub, prekey: prekeyOf });
+      if (res.ok) {
+        D.errorText = "";
+        noteServerTime(res.server_time);
+        // daily keys before "ready": this device must be able to receive
+        // (and read its own messages) before anything is sent
+        if (refreshing) await refreshing;
+        refreshing = refreshPrekeys(true).finally(() => { refreshing = null; });
+        await refreshing;
+        setStatus("ready");
+        watchAccount();
+      }
       else if (res.error === "too_many_devices") { D.max = res.max || 5; setStatus("too_many"); }
       else if (D.status === "loading" || res.error !== "timeout") setStatus("error");
     } catch (e) {
@@ -129,6 +214,12 @@
   });
 
   // ---------- key directory ----------
+  // A daily key that doesn't verify against its device's identity key is
+  // dropped from the bundle right here: that device counts as having none
+  // (stale). The window is checked against the server's time at send time.
+  async function checkPrekey(b) {
+    if (b.prekey && !(await E.verifyPrekey(b.prekey, b.device_id, b.ed25519_pub))) b.prekey = null;
+  }
   // conv -> Promise<{ me: [bundle], other: [bundle] } | null>; bundles whose
   // own signature doesn't verify are dropped here, on top of the server's check.
   const keyCache = new Map();
@@ -138,10 +229,12 @@
       const p = (async () => {
         const res = await emitAck("keys_for", { conv });
         if (!res || !res.ok) return null;
+        noteServerTime(res.server_time);
         const meUid = T.state.me && T.state.me.uid;
-        const out = { me: [], other: [] };
+        const out = { me: [], other: [], fetchedAt: Date.now() };
         for (const b of res.devices) {
           if (!(await E.verifyBundle(b))) continue;
+          await checkPrekey(b);
           (b.uid === meUid ? out.me : out.other).push(b);
         }
         return out;
@@ -160,13 +253,15 @@
       const p = (async () => {
         const res = await emitAck("g_keys_for", { group: gid });
         if (!res || !res.ok || !Array.isArray(res.members)) return null;
+        noteServerTime(res.server_time);
         const members = res.members.filter((u) => typeof u === "string");
         const byUid = new Map(members.map((u) => [u, []]));
         for (const b of res.devices) {
           if (!byUid.has(b.uid) || !(await E.verifyBundle(b))) continue;
+          await checkPrekey(b);
           byUid.get(b.uid).push(b);
         }
-        return { members, byUid };
+        return { members, byUid, fetchedAt: Date.now() };
       })();
       p.then((v) => { if (!v) keyCache.delete(k); }, () => keyCache.delete(k));
       keyCache.set(k, p);
@@ -224,6 +319,7 @@
       const lines = [];
       if (D.status === "too_many") lines.push("This device can't use encrypted chats yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
       else if (D.status === "error") lines.push(D.errorText || "Encryption keys couldn't be set up on this device. Reopen Orbit to try again.");
+      if (D.status === "ready" && D.prekeys === "failed") lines.push("This device couldn't save its daily encryption keys, so it can't receive new messages right now. Make sure there's free storage, then reopen Orbit.");
       if (D.notice) lines.push(D.notice);
       showMsg(lines.join("\n"));
       // this device first, clearly marked, so old entries are easy to spot

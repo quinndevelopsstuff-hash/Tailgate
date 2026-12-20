@@ -313,8 +313,8 @@ def install(socketio, cfg, db, allow, h):
             attachment, meta, err = h.claim_attachment(login, conv["id"], data.get("att"))
             if err:
                 return {"ok": False, "error": err}
-        # an attachment's envelope is v2 only; text may still be E1's v1
-        text, err = h.check_envelope(data.get("envelope"), conv, login, other, allow_v1=attachment is None)
+        # every new envelope is v3 (Phase E3.5): wrapped to daily keys
+        text, err = h.check_envelope(data.get("envelope"), conv, login, other)
         if err:
             return {"ok": False, "error": err}
         if not h.limiter.allow(login):   # the SAME budget as group chat
@@ -372,7 +372,7 @@ def install(socketio, cfg, db, allow, h):
         if kind in ("poll", "plan"):
             if "question" in data or "title" in data or "body" in data:
                 return {"ok": False, "error": "encryption_required"}
-            text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope="dm", allow_v1=False)
+            text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope="dm")
             if err:
                 return {"ok": False, "error": err}
             if not h.limiter.allow(login):
@@ -423,8 +423,7 @@ def install(socketio, cfg, db, allow, h):
         target = msg_id_arg(data, "target")
         if target is None:
             return {"ok": False, "error": "bad_request"}
-        text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope=kind, target=target,
-                                     allow_v1=False)
+        text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope=kind, target=target)
         if err:
             return {"ok": False, "error": err}
         if not h.react_limiter.allow(login):

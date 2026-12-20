@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -275,6 +275,21 @@ CREATE TABLE IF NOT EXISTS devices (
     removed_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_devices_login ON devices(login);
+
+-- Daily keys (Phase E3.5): signed, short-lived X25519 PUBLIC keys
+-- ("prekeys"), each valid for one 24-hour window. Envelopes are wrapped to
+-- the recipient device's CURRENT one; phones delete the private halves on a
+-- schedule (forward secrecy). Rows go when their window ends (sweeper), or
+-- when the device or its owner is removed.
+CREATE TABLE IF NOT EXISTS prekeys (
+    prekey_id   TEXT    PRIMARY KEY,
+    device_id   TEXT    NOT NULL,
+    x25519_pub  TEXT    NOT NULL,
+    not_before  INTEGER NOT NULL,
+    not_after   INTEGER NOT NULL,
+    sig         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prekeys_device ON prekeys(device_id, not_before);
 
 -- Web push: one row per device (endpoint). Endpoint and keys are secrets.
 CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -1419,13 +1434,20 @@ class Database:
                                 logins).fetchall()
 
     def dev_remove(self, login: str, device_id: str) -> bool:
+        """Marks the device removed and deletes its daily keys (it can't
+        receive anything new)."""
         with self.tx() as conn:
-            return conn.execute("UPDATE devices SET removed_at = ? WHERE device_id = ? AND login = ? AND removed_at IS NULL",
-                                (now_ms(), device_id, login)).rowcount > 0
+            ok = conn.execute("UPDATE devices SET removed_at = ? WHERE device_id = ? AND login = ? AND removed_at IS NULL",
+                              (now_ms(), device_id, login)).rowcount > 0
+            if ok:
+                conn.execute("DELETE FROM prekeys WHERE device_id = ?", (device_id,))
+            return ok
 
     def dev_delete_login(self, login: str) -> int:
-        """Allowlist removal: every device row of that person, gone."""
+        """Allowlist removal: every device row of that person, and their
+        daily keys, gone."""
         with self.tx() as conn:
+            conn.execute("DELETE FROM prekeys WHERE device_id IN (SELECT device_id FROM devices WHERE login = ?)", (login,))
             n = conn.execute("DELETE FROM devices WHERE login = ?", (login,)).rowcount
         if n:
             self.dirty = True
@@ -1434,6 +1456,69 @@ class Database:
     def dev_logins(self) -> set[str]:
         with self.tx() as conn:
             return {r[0] for r in conn.execute("SELECT DISTINCT login FROM devices")}
+
+    # ---- daily keys (Phase E3.5) ----
+    def pk_add(self, device_id: str, rows: list[dict], now: int, max_unexpired: int, max_overlap_ms: int) -> str | None:
+        """Stores a device's new daily keys, all or nothing. A key already
+        stored with exactly the same fields is skipped (uploads are retried).
+        Refused: a prekey_id that exists with other fields ("conflict"),
+        windows overlapping another of this device's keys by more than
+        max_overlap_ms ("overlap"), or more than max_unexpired keys whose
+        window hasn't ended ("too_many_prekeys"). Returns an error or None."""
+        with self.tx() as conn:
+            have = [dict(r) for r in conn.execute(
+                "SELECT * FROM prekeys WHERE device_id = ? AND not_after > ?", (device_id, now))]
+            new = []
+            for r in rows:
+                old = conn.execute("SELECT * FROM prekeys WHERE prekey_id = ?", (r["prekey_id"],)).fetchone()
+                if old is not None:
+                    if any(old[k] != r[k] for k in ("device_id", "x25519_pub", "not_before", "not_after", "sig")):
+                        return "conflict"
+                    continue
+                if any(n["prekey_id"] == r["prekey_id"] for n in new):
+                    return "conflict"
+                new.append(r)
+            for i, a in enumerate(new):
+                for b in have + new[:i]:
+                    if min(a["not_after"], b["not_after"]) - max(a["not_before"], b["not_before"]) > max_overlap_ms:
+                        return "overlap"
+            if len(have) + len(new) > max_unexpired:
+                return "too_many_prekeys"
+            for r in new:
+                conn.execute("INSERT INTO prekeys (prekey_id, device_id, x25519_pub, not_before, not_after, sig) "
+                             "VALUES (?, ?, ?, ?, ?, ?)",
+                             (r["prekey_id"], device_id, r["x25519_pub"], r["not_before"], r["not_after"], r["sig"]))
+            return None
+
+    def pk_current(self, device_ids, now: int) -> dict[str, sqlite3.Row]:
+        """{device_id: its CURRENT daily key} (not_before <= now < not_after;
+        if two windows overlap by a few minutes, the newer one), for the
+        devices that have one."""
+        ids = list(device_ids)[:500]
+        if not ids:
+            return {}
+        q = ",".join("?" * len(ids))
+        out = {}
+        with self.tx() as conn:
+            for r in conn.execute(f"SELECT * FROM prekeys WHERE device_id IN ({q}) AND not_before <= ? AND not_after > ? "
+                                  "ORDER BY not_before, prekey_id", ids + [now, now]):
+                out[r["device_id"]] = r   # the latest not_before wins
+        return out
+
+    def pk_list(self, device_id: str) -> list[sqlite3.Row]:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM prekeys WHERE device_id = ? ORDER BY not_before", (device_id,)).fetchall()
+
+    def pk_purge_expired(self, now: int) -> int:
+        """Public daily keys whose window has ended aren't needed any more."""
+        with self.tx() as conn:
+            n = conn.execute("DELETE FROM prekeys WHERE not_after <= ?", (now,)).rowcount
+            # and any left behind by a device row that's gone
+            n += conn.execute("DELETE FROM prekeys WHERE device_id NOT IN "
+                              "(SELECT device_id FROM devices WHERE removed_at IS NULL)").rowcount
+        if n:
+            self.dirty = True
+        return n
 
     def dev_purge_removed(self, older_than_ms: int) -> int:
         """Removed devices are kept only while messages they signed can exist."""

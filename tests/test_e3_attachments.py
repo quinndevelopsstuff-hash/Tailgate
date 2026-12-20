@@ -400,7 +400,7 @@ class E3AttachmentTest(unittest.TestCase):
         self.assertEqual(gk, ["dice", "enc"])
         self.assertEqual(dk, [])
         self.assertEqual({r[0] for r in raw.execute("SELECT id FROM g_messages")} >= {enc, dice}, True)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
         self.assertTrue(self.wait(lambda: self.files() == [], 10), self.files())
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)

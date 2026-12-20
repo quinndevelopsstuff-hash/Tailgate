@@ -319,7 +319,7 @@ class E2EETest(unittest.TestCase):
         raw.close()
         dbmod.Database(self.cfg.data_dir / "tailgate.db")   # reopen: runs the migration
         raw = self.raw_db()
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
         kinds = sorted(k for (k,) in raw.execute("SELECT kind FROM dm_messages"))
         self.assertEqual(kinds, ["dice", "enc"])   # old plaintext text gone; the rest kept
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM dm_messages WHERE body LIKE ?", ("%" + SECRET + "%",)).fetchone()[0], 0)
@@ -367,7 +367,7 @@ class E2EETest(unittest.TestCase):
 
     def test_js_crypto_suite(self):
         node = shutil.which("node")
-        files = ["e2ee.test.js", "e2ee_v2.test.js", "keywatch.test.js", "e3_attach.test.js", "mp4strip.test.js", "devicestore.test.js", "jpegstrip.test.js"]
+        files = ["e2ee.test.js", "e2ee_v2.test.js", "keywatch.test.js", "e3_attach.test.js", "mp4strip.test.js", "devicestore.test.js", "jpegstrip.test.js", "prekeys.test.js"]
         if not node:
             self.skipTest("node is not installed; run: node --test " + " ".join("tests/js/" + f for f in files))
         r = subprocess.run([node, "--test", *(str(REPO / "tests" / "js" / f) for f in files)],

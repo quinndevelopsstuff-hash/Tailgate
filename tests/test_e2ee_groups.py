@@ -129,9 +129,9 @@ class E2EEGroupsTest(unittest.TestCase):
         self.assertEqual(bob.emit("dm_vote", {"conv": conv, "id": dpoll, "choice": 0}, callback=True), er)
         self.assertEqual(bob.emit("dm_react", {"conv": conv, "id": dpoll, "emoji": "❤️"}, callback=True), er)
         # an E1 (v1) envelope can't be used in a group, nor for DM polls
-        v1 = envelope(gid, self.dev(alice), group_devices(alice, gid))
+        v1 = envelope(gid, self.dev(alice), group_devices(alice, gid), v=1)
         self.assertEqual(alice.emit("g_send", {"group": gid, "envelope": v1}, callback=True)["error"], "bad_envelope")
-        v1 = envelope(conv, self.dev(alice), [self.dev(alice), self.dev(bob)])
+        v1 = envelope(conv, self.dev(alice), [self.dev(alice), self.dev(bob)], v=1)
         self.assertEqual(alice.emit("dm_post", {"conv": conv, "type": "poll", "envelope": v1}, callback=True)["error"],
                          "bad_envelope")
         # nothing plaintext was stored
@@ -378,7 +378,7 @@ class E2EEGroupsTest(unittest.TestCase):
         raw.close()
         dbmod.Database(self.cfg.data_dir / "tailgate.db")   # reopen: runs the migration
         raw = self.raw_db()
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
         gk = sorted(k for (k,) in raw.execute("SELECT kind FROM g_messages WHERE kind != 'system'"))
         dk = sorted(k for (k,) in raw.execute("SELECT kind FROM dm_messages"))
         # E2 kept plaintext attachments; E3's migration (run next) then wipes them

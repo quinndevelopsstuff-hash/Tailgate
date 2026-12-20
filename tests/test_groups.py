@@ -480,7 +480,7 @@ class GroupsTest(unittest.TestCase):
         raw.commit()
         self.app, self.sio = create_app(self.cfg)   # restart
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 11)
         self.assertTrue(self.wait(lambda: not old.exists()))
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
         self.assertEqual(self.get(ALICE, "/a/att1").status_code, 404)
@@ -494,7 +494,7 @@ class GroupsTest(unittest.TestCase):
         self.assertTrue(g["unread"])
         self.assertEqual(g["last"]["body"], "")            # encrypted: the phone decrypts its preview
         self.assertEqual(g["last"]["data"], {"type": "text"})
-        self.assertEqual(g["last"]["envelope"]["v"], 2)
+        self.assertEqual(g["last"]["envelope"]["v"], 3)
         self.assertTrue(bob.emit("g_seen", {"group": gid, "id": mid}, callback=True)["ok"])
         self.assertFalse(next(x for x in bob.emit("g_list", callback=True)["groups"] if x["id"] == gid)["unread"])
         seen = alice.emit("g_history", {"group": gid}, callback=True)["seen"]

@@ -268,6 +268,9 @@
       if (D.status === "too_many") note = "This device can't send encrypted messages: you already have " + D.max + " devices. Remove one in the menu, under Encryption devices.";
       else if (D.status === "error") note = "Encryption keys aren't set up on this device. Reopen Orbit to try again.";
       else if (keysNow && keysNow.id === h.id && S.labelState(keysNow, view).missing.includes(h.other)) note = h.other_name + " hasn't set up encryption yet; messages can't be sent until they open the latest Orbit.";
+      // all their devices are out of daily keys (Phase E3.5): sending still
+      // works, they just won't get it; the label stays
+      else if (keysNow && keysNow.id === h.id && S.staleUsers(keysNow).includes(h.other)) note = h.other_name + " hasn't opened Orbit in a while, so they won't see new messages until they do.";
     }
     view.keepBottom(() => { ui.banner.textContent = banner || note; ui.banner.hidden = !(banner || note); });
     ui.composer.hidden = !!banner;
