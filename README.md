@@ -364,6 +364,40 @@ Everyone sees a full-screen "Welcome to Orbit" card with the rules on their firs
   sudo systemctl restart tailgate
   ```
 
+### Upgrading to encrypted attachments (Phase E3)
+
+Phase E3 end-to-end encrypts everything sent from the **+** menu as an attachment: photos, videos, files, voice messages, view-once photos and doodles, in DMs and in groups. Stories and the Files tab don't change yet. No new dependencies. Things to know **before** you pull:
+
+- **Updating to E3 wipes existing photos, videos, files, voice messages and doodles in chats** (and view-once photos), in groups and DMs. On the first start the database deletes those messages and the next cleanup pass deletes their files from disk. Stories, the Files tab, text, polls, plans and dice are untouched. They'd all burn out within a day anyway.
+- **Everyone needs the new version** to send or open attachments. Sending to a group or DM is blocked while someone in it has no encryption keys, exactly like text.
+- **New house rule text, version 6.** Rule 8 now says attachments are encrypted too. If you use the example rules unchanged, copy them over:
+
+  ```bash
+  cp rules.example.md rules.md
+  ```
+
+  If you keep your own `rules.md` with E2's rule 8, replace that line with the new one:
+
+  ```bash
+  sed -i "s/^8\. Messages, polls, plans, votes and reactions are end-to-end encrypted.*/8. Messages, polls, plans, votes, reactions, photos, videos, files, voice messages and doodles are end-to-end encrypted, in DMs and in groups: the server stores only scrambled data. Stories and the Files tab aren't encrypted yet. The server still sees who talks to whom and when, and because Orbit is a web app, whoever runs the server delivers the app's code./" rules.md && grep -n '^8\.' rules.md
+  ```
+
+  Then set `version = 6` under `[rules]` in `config.toml` so everyone reads and agrees again:
+
+  ```bash
+  sed -i 's/^version = 5$/version = 6/' config.toml && grep -n '^version' config.toml
+  ```
+
+Pull and restart, then check it started cleanly:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+```bash
+sudo journalctl -u tailgate -n 30 --no-pager
+```
+
 ### Upgrading to encrypted groups, polls, plans, votes and reactions (Phase E2)
 
 Phase E2 extends E1's encryption to group chats, and to polls, plans, votes and reactions everywhere. No new dependencies. Things to know **before** you pull:
@@ -667,31 +701,39 @@ Tap **+** in the composer, in a group or in a DM. A menu slides up; tap outside 
 | Item | What it does | Limits |
 |---|---|---|
 | **Camera** | Take a photo or video right away and send it | Same as Attach file |
-| **Attach file** | Send photos, videos or any other file | 1 GB per file. Counts toward your 1.5 GB of files, together with the Files tab |
+| **Attach file** | Send photos, videos or any other file | Photos up to 25 MB (after Orbit re-saves them), videos and other files up to 1 GB. Counts toward your 1.5 GB of files, together with the Files tab |
 | **Poll** | A question with 2–6 options, optionally "allow multiple choices". Everyone votes (one vote each, or one per option), can change their vote, and sees live bars, counts and who voted for what. You can close your poll early | Question up to 200 characters, options up to 80 |
 | **Plan** | A title, an optional date and time, and an optional place. Everyone answers **In**, **Maybe** or **Out** (one answer each, changeable) and sees the counts and names | Title and place up to 120 characters |
 | **Short fuse** | Pick 10 minutes, 1 hour or 6 hours, then type and send. That message shows a fuse icon and a live countdown, and burns out at that time | The server sets the time (between 1 minute and the normal lifetime) and deletes it within seconds |
-| **View once** | Send a photo (from the camera or your library) that each person can open one time, full screen. The bubble only says "Photo · tap to view": no thumbnail, no preview, nothing in the notification. Closing the viewer ends the view, and it can't be reopened, not even by you; you see "Opened by …" instead. The viewer says plainly that screenshots can't be blocked | Photos only (same 1 GB / quota as Attach file). Deleted from the Pi as soon as everyone has opened it, or at 24 hours |
+| **View once** | Send a photo (from the camera or your library) that each person can open one time, full screen. The bubble only says "Photo · tap to view": no thumbnail, no preview, nothing in the notification. Closing the viewer ends the view, and it can't be reopened, not even by you; you see "Opened by …" instead. The viewer says plainly that screenshots can't be blocked | Photos only, up to 25 MB after Orbit re-saves it. Deleted from the Pi as soon as everyone has opened it, or at 24 hours |
 | **Voice message** | Tap to start recording (a bar shows a timer, **Cancel** and **Send**), or hold the item and let go to send. Plays inline with play/pause, a progress bar and the length | Up to 2 minutes (it stops and sends at 2:00) and 10 MB. Counts toward your files quota |
 | **Dice & coin** | Roll 1 die, 2 dice or a d20, or flip a coin. The server rolls, so nobody can fake or re-roll it | Counts toward the message rate limit |
 | **Doodle** | A full-screen canvas: draw with a finger or Apple Pencil, 6 colors, thin or thick brush, undo, clear, send. Shows inline like a photo | Up to 2048 × 2048 pixels and 4 MB. Counts toward your files quota |
 
-Photos and videos sent in a chat get the same cleanup as stories: photos are re-saved without EXIF/GPS by Pillow (with its decompression-bomb guard on), videos are stream-copied by `ffmpeg -map_metadata -1 -c copy` without re-encoding. Photos show inline (tap for full screen), videos get a player. Anything else, including videos the server can't clean, is stored untouched and only ever offered as a download, exactly like the Files tab.
+Everything sent from this menu as an attachment is **end-to-end encrypted** (Phase E3, see [End-to-end encryption](#end-to-end-encryption)), so the server can't clean it up any more: the **phone** does that before encrypting, and if it can't do a step safely it refuses to send. Nothing is ever sent unstripped or unencrypted. While it works, the upload row says "Preparing…", then "Encrypting & uploading 40%", then "Sent".
 
-View-once photos get the same stripping. Voice messages are recorded as AAC in an MP4 file on iPhone (WebM/Opus elsewhere); the server checks their length with `ffprobe`, refuses anything over 2 minutes, and copies the audio without metadata (`ffmpeg -map_metadata -1 -c copy`, no re-encode). Doodles are PNGs made in the browser; the server decodes them with Pillow (decompression-bomb guard on) and saves a fresh PNG.
+- **Photos and view-once photos** are decoded with their EXIF orientation applied (HEIC from the iPhone camera works), redrawn on a canvas at most 2560 px on the long edge (the same size as before) and saved as a new JPEG at quality 88. A canvas has no EXIF, GPS or camera details to save, and the result is checked for an EXIF/XMP segment anyway. A photo the phone can't decode isn't sent ("This photo can't be sent: Orbit couldn't open it on this phone."). A tiny blurred thumbnail (a JPEG of at most 4 KB) travels inside the encrypted message so the bubble shows something while the photo decrypts. View-once photos get no thumbnail.
+- **Videos (MP4 and .mov)** go through Orbit's own MP4 box filter, `static/js/mp4strip.js`, which runs in a Worker. It keeps only the boxes it knows are needed (an allowlist), so `udta`, `meta` (including Apple's `com.apple.quicktime.location.ISO6709` keys), XMP and anything unknown are dropped, at the movie level and in every track. It keeps only video and audio tracks; a timed-metadata or timecode track is removed and its sample bytes are zeroed. Creation dates are zeroed. Every `stco`/`co64` chunk offset is fixed for where the media data now sits (`moov` before `mdat`, removed boxes in front, and so on). The video isn't re-encoded, and the 1 GB file is never loaded into memory (it's rebuilt from slices of the original). Then it re-reads its own output and checks: no `udta`/`meta`/location strings left, the same duration, the same audio and video tracks, every offset inside the media data. If anything fails, or the file is unusual (fragmented MP4, a box it doesn't know at the top level), the video isn't sent ("This video can't be sent: Orbit couldn't safely remove its location and device details."). Chat videos had no length limit before E3 and still don't; the length shown comes from the file's `mvhd` box. *Why a purpose-built filter and not mp4box.js:* it's about 350 lines that do one thing, fully covered by tests on generated MP4 and MOV files, it drops what it doesn't know instead of needing to know every way metadata can hide, and it adds no third-party code to the page.
+- **Voice messages** are recorded as AAC in an MP4 file on iPhone (WebM/Opus elsewhere) and sent as recorded. The 2-minute limit is checked on the phone (the recorder stops at 2:00).
+- **Doodles** are the canvas's PNG, painted on the dark background so they're opaque.
+- **Other files** are sent as they are. Their type comes from the file's first bytes, never from its name.
+
+**Durations are only checked on the phone now.** The server can't open an encrypted file, so it can't measure a voice message or a video. It still checks the size of what's uploaded for each kind (photos and view once 25 MB, doodles 4 MB, voice 10 MB, videos and files 1 GB, each plus 16 bytes per MiB of encryption overhead) and your 1.5 GB quota.
+
+Photos, doodles and videos show inline only if the decrypted bytes really are JPEG, PNG, GIF, WebP, MP4 or QuickTime, and voice messages only if they're Orbit's recorded audio; never SVG or HTML. Everything else is only ever offered as a download.
 
 **Microphone permission:** voice messages are the only thing that uses the microphone. Orbit's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
 
 ## End-to-end encryption
 
-Messages, polls, plans, votes and reactions are encrypted on the sender's phone and decrypted on the readers' phones, in DMs and in groups. The server passes them along and stores them, but can't read them. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
+Messages, polls, plans, votes, reactions and attachments are encrypted on the sender's phone and decrypted on the readers' phones, in DMs and in groups. The server passes them along and stores them, but can't read them. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
 
 **What's encrypted, and what isn't.**
 
 | | |
 |---|---|
-| Encrypted | Text messages (and what they reply to), polls (question, options, multiple choice), plans (title, place, time), votes (what you picked), reactions (which emoji) |
-| Not encrypted yet | Photos, videos, files, voice messages, doodles and view once. They say "not encrypted yet", and the chat shows no encryption label while one is in view |
+| Encrypted | Text messages (and what they reply to), polls (question, options, multiple choice), plans (title, place, time), votes (what you picked), reactions (which emoji), and attachments: photos, videos, files, voice messages, doodles and view-once photos (the bytes, and their name, type, size, dimensions, length and thumbnail) |
+| Not encrypted yet | Stories and the Files tab (they're shared with everyone on Orbit) |
 | Made by the server | Dice and coin flips: the server rolls so nobody can fake a roll. They say "rolled by the server" and don't hide the label |
 
 **Devices.** The first time Orbit opens on a phone (or computer), it makes two key pairs for that device: X25519 for encryption and Ed25519 for signing. The private keys are created **non-extractable** and kept in the browser's IndexedDB: the page can use them, but nothing (not Orbit's own code, not the server) can read them out. The public keys, a random device id and the creation time are signed and sent to the server's key directory, which checks the signature. Each person can have up to **5 devices**; a 6th is refused with a message until you remove an old one under **Menu → Encryption devices**. Removing a device (or deleting Orbit from a phone) means that device can't read new messages. Removing someone from the guest list deletes all of their devices.
@@ -702,28 +744,33 @@ Messages, polls, plans, votes and reactions are encrypted on the sender's phone 
 
 **Groups.** Every message in a group is encrypted for every active device of every current member. Someone who joins a group only gets messages sent after they joined, with the line "Messages sent before you joined aren't visible to you." at the top; they can't see, vote on, react to or report anything older. If a member has no keys yet (they haven't opened the new version), the group says "<Name> hasn't set up encryption yet; messages can't be sent until they open the latest Orbit." and sending is blocked until they do. Groups can have up to 50 members with 5 devices each, so an envelope can have up to 250 recipients: the server accepts group envelopes up to 76 KB (DMs stay at 64 KB, text stays at 2,000 characters), and the socket's buffer is 128 KB. Encrypting to 250 devices took about 110–160 ms in the Node test on the dev machine (2,000-character text, a 54 KB envelope); a phone is slower, so if a send takes more than a quarter of a second the bubble shows "sending…" until it's done. History and the Chats list send each reader the whole envelope (the signature covers every recipient entry), so a very large group's history is bigger than a DM's.
 
+**Attachments.** Each attachment gets a fresh random 256-bit key and a 12-byte base nonce. The phone reads the file one 1 MiB chunk at a time (`File.slice`), encrypts each chunk with AES-256-GCM and uploads only the ciphertext. Chunk *i*'s nonce is the base nonce with its last 8 bytes XORed with *i*, and its additional data is `"orbit/v1/att"`, the attachment's id, *i* as 8 bytes and a final-chunk flag, so a chunk that is reordered, dropped, swapped in from another attachment or moved to the end doesn't decrypt. Each chunk grows by 16 bytes. The key, the base nonce, the chunk count, the exact size, the type, the name, the dimensions, the length and the thumbnail go **inside** the message's encrypted envelope (the format is described at the top of `static/js/e2ee.js`). Uploading is three steps: `POST /api/attach/start` (the group or DM, the kind and the total ciphertext size: membership, kind, size, quota and disk space are checked before any bytes arrive, and the server gives back a random id), `PUT /api/attach/<id>/<i>` for each chunk (owner only, exact length, retries allowed) and `POST /api/attach/<id>/finish` (every chunk arrived). Then the encrypted message names that id; the server attaches it only if it's the sender's, finished, for this same group or DM, and not attached to anything else. Uploads that are never finished or never sent are deleted after an hour.
+
+Opening one, the phone fetches the ciphertext chunk by chunk (`Range`), decrypts and checks every chunk and the final flag; anything wrong shows "Couldn't decrypt this attachment" and nothing partial. Attachments up to 50 MB, and every photo, doodle and voice message, are decrypted in memory into a `blob:` URL. Bigger ones (long videos, big files) are decrypted by a Worker straight into the browser's private file storage (OPFS, through a sync access handle), so they never sit in memory; on a browser without OPFS they say "Too large to open on this device". Decrypted copies are dropped (blob URLs revoked, OPFS files deleted) when the message expires, is deleted or leaves the screen, and anything left in OPFS is swept when the app starts. View-once photos come through their single-use link and are decrypted in memory only, never OPFS, and dropped when the viewer closes.
+
 **Votes and reactions.** A vote or reaction is its own small encrypted envelope, tied to one message. The server keeps one per person per message and replaces it when you change your mind; it knows **that** you voted or reacted, not what. Each phone counts the votes itself: only the newest valid vote per person counts, only if it's signed by one of that person's devices, and choices that don't fit the poll are ignored. Closing a poll is still a flag on the server, and votes on a closed poll or an expired message are refused. You get one reaction per message (from the usual set of emoji); tapping it again removes it.
 
-**The label.** A small lock with "end-to-end encrypted" sits at the top of a DM or group, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, everyone in the chat has at least one device with keys, and nothing in view is unencrypted user content or failed to decrypt (dice don't count). While keys are loading, if someone hasn't set up yet, if anything failed to decrypt, or while a photo, file, voice message or doodle is in view, there's no label.
+**The label.** A small lock with "end-to-end encrypted" sits at the top of a DM or group, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, everyone in the chat has at least one device with keys, and nothing in view is unencrypted user content or failed to decrypt (dice don't count). While keys are loading, if someone hasn't set up yet, or if anything failed to decrypt, there's no label. Attachments are encrypted, so they keep it.
 
 **Verifying.** In a DM, tap the label or **⋯ → Verify encryption**. In a group, tap the label (or **⋯**) to open the group info, then **Verify** next to a member. Either way you see the same safety code for the two of you: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones, and the same in your DM and in every group you share. **Mark as verified** remembers it on that phone. Phones remember each **person's** devices (not each chat's), so when someone's devices change (a new phone, a reinstall, a removed device), every DM and group with them shows "<Name>'s security code changed" (or "Your security code changed" for your own account) and their verified mark is cleared. You can keep chatting; compare the new code when you can. Updating from E1 carries over what each phone already knew, so it raises no false alarms.
 
 **New devices on your account.** Each phone remembers which devices your account had the last time it looked. When one it hasn't seen before shows up, it says "A new device was added to your account. If this wasn't you, remove it in Settings → Encryption devices." (A brand-new phone just records the list the first time.) That matters because a new device on your account can read your new messages.
 
-**Reports.** Reporting an encrypted message (in a DM or a group) sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text.
+**Reports.** Reporting an encrypted message (in a DM or a group) sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text. Reporting an attachment also sends the admin the key to **that one attachment** (its file key, base nonce and chunk count), and the confirm sheet says so. The server keeps the key and a copy of the ciphertext with the report, decrypts it only when the admin opens it from the admin page (marked "key provided by the reporter"), and deletes both with the report. A view-once photo that everyone has already opened is gone from the server, so its report has only the description.
 
 **What the server still sees** (metadata):
 
 - group names and emoji, and each group's member list, owner, invites and who joined, left or was removed when;
 - who talks to whom (a DM's two people, a group's members), who sent each message and when, and when it expires;
-- what kind of encrypted item each one is (text, poll or plan), whether a poll is closed, and a short fuse's duration (so it can delete it on time);
+- what kind of encrypted item each one is (text, poll, plan or attachment), whether a poll is closed, and a short fuse's duration (so it can delete it on time);
+- for each attachment: its kind (photo, video, file, voice message, doodle or view once, for the size limits and view-once rules), its encrypted size (the real size plus 16 bytes per MiB), its number of 1 MiB chunks, when it was uploaded, and who has opened a view-once photo;
 - who voted or reacted on which message, and when (but not what);
 - how many messages there are and roughly how long each is (the envelope's size);
 - inside each envelope, in readable form: which of the sender's devices sent it, which devices it's addressed to, a random message id and the sender's clock time;
 - typing, "Seen", blocks, mutes, and the push notification each message triggers (which carries no content);
 - each person's devices: their public keys, when they were added and last used;
-- a reported message's text, as provided by the reporter;
-- everything that isn't encrypted (see the table above), plus Stories and Files.
+- a reported message's text, as provided by the reporter, and a reported attachment (with the key the reporter's phone provided, until the report is deleted);
+- everything that isn't encrypted (see the table above): Stories and Files.
 
 **Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages aren't re-encrypted for a new device or a new group member, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device.
 
@@ -763,7 +810,7 @@ Messages, polls, plans, votes and reactions are encrypted on the sender's phone 
 | `calls.turn_secret` | – | The same secret as `/etc/turnserver-secret`. Keep `config.toml` at `chmod 600` |
 | `push.subject` | `mailto:admin@example.invalid` | Contact sent to push services in the VAPID token (`mailto:` or `https:`). Apple rejects tokens without a valid one |
 
-Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat attachments use the Files tab's limits (`uploads.max_file_mb`, and `uploads.file_quota_mb` covers both together). DMs and groups share one rate limit: messages sent anywhere count toward the same per-person budget.
+Files, stories, chat attachments, polls, plans, DMs and DM reports all use the same lifetime as messages (`chat.message_lifetime_minutes`); only short-fuse messages burn out sooner. Chat videos and files use the Files tab's per-file limit (`uploads.max_file_mb`); photos and view once are capped at 25 MB, voice at 10 MB and doodles at 4 MB; `uploads.file_quota_mb` covers attachments and the Files tab together. DMs and groups share one rate limit: messages sent anywhere count toward the same per-person budget.
 
 Environment variables:
 
@@ -1103,7 +1150,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
    ```
 4. **Safety code.** Tap the label on both phones: the same 12 groups of 5 digits. Tap **Mark as verified** on one.
 5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label (in the DM and in every group you share), and the verified mark is gone. That person's first phone shows "A new device was added to your account…" and "Your security code changed". The new device can read new messages; older ones there say "Couldn't decrypt this message".
-6. **Unencrypted items.** Roll a die in the DM: it says "rolled by the server" and the label stays. Send a photo: it says "not encrypted yet", and the label disappears until it burns out.
+6. **Dice and attachments.** Roll a die in the DM: it says "rolled by the server" and the label stays. Send a photo: it arrives with a lock, and the label stays.
 7. **Groups.** Start a group with the other phone. The label and the header lock show once both have opened the new version. Send a message, a poll and a plan; vote and react from the other phone: the counts and reactions update on both. Print the newest group row on the Pi: it's `enc` and base64, like the DM row in step 3 (`g_messages` instead of `dm_messages`).
 8. **Verify in a group.** Tap the group's label: the group info opens with **Verify** next to the other member, and the code is the same as in your DM.
 9. **Joining later.** Invite a third person. Their group starts with "Messages sent before you joined aren't visible to you." and none of the earlier messages; new ones read normally.
@@ -1115,6 +1162,31 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 
    ```bash
    node --test tests/js/e2ee.test.js tests/js/e2ee_v2.test.js tests/js/keywatch.test.js
+   ```
+
+**S. Encrypted attachments (two phones)**
+
+1. **Photo.** Send a photo with location on from the camera roll. It shows "Preparing…", "Encrypting & uploading …%", "Sent". On the other phone it appears blurred for a moment, then sharp and upright, with a lock. Save it and check its info: no location, no camera details.
+2. **The server can't read it.** On the Pi, from `~/tailgate`, the newest chat file is random bytes, not a JPEG:
+
+   ```bash
+   ls -t /mnt/hdd/tailgate-uploads/chat | head -1 | xargs -I{} sh -c 'head -c 16 /mnt/hdd/tailgate-uploads/chat/{} | xxd'
+   ```
+
+   (use your `upload_dir`). It doesn't start with `ffd8ff` (JPEG) or contain `ftyp` (MP4).
+3. **Video.** Send a video recorded with location on. The other phone shows its thumbnail; tap it to play. Save it and check its info: no location.
+4. **Files.** Send a PDF: the other phone shows a card; tapping it downloads the file with its name.
+5. **Voice, doodle, view once.** Send one of each. Voice plays, the doodle shows inline, and the view-once photo opens once and can't be reopened.
+6. **Big video.** Send a video over 50 MB. The other phone shows "Decrypting …%" when you tap it, then plays it.
+7. **Report.** Report a photo from the other phone: the sheet says your phone gives the admin the key to this one attachment. The admin page shows "Open the reported photo · key provided by the reporter", and opening it shows the photo. Dismiss the report: the link is gone.
+8. **Automated checks.** `tests/test_e3_attachments.py` covers the upload protocol (owner and members only, out-of-range, oversized, short, extra and missing chunks refused, nothing after finish, quotas and the per-kind sizes at start), claiming (someone else's upload, another chat, an unfinished one or one already sent are refused, and two claims can't both succeed), unfinished uploads swept after an hour, ciphertext never served inline (with `nosniff` and a sandbox CSP), reports keeping the reporter's key only as long as the report, and the migration wiping old chat attachments while Stories and Files stay. `tests/test_part_b.py` covers view once over the encrypted path. The phone side is tested with Node: chunk round trips (empty, 1 byte, exactly 1 MiB, 1 MiB + 1, several MiB), truncation, reordering, a chunk from another attachment and a flipped final flag all failing, strict validation of the attachment message, and the MP4/MOV stripper on generated files (location and Apple keys, `moov` before `mdat`, a timecode track): no `udta`/`meta`, offsets fixed, the same duration, malformed files refused. `tests/js/photo.test.js` checks in Chromium (Playwright) that a photo with EXIF orientation and GPS comes out upright, at most 2560 px and without EXIF:
+
+   ```bash
+   node --test tests/js/e3_attach.test.js tests/js/mp4strip.test.js
+   ```
+
+   ```bash
+   node --test tests/js/photo.test.js
    ```
 
 ## Security notes
@@ -1136,9 +1208,9 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Expired uploads are deleted** by the sweeper: the bytes first, then the database rows. Every 10 minutes it also removes files on disk that no row refers to, and stale partial uploads. Note that a file deleted from an HDD is unlinked, not securely overwritten.
 - View counts and the list of viewers are only ever sent to the story's poster.
 - **The + menu's messages are built by the server.** Polls, plans and dice are validated (lengths, 2–6 distinct options, a strict date/time format) and stored as server-made JSON; nothing in them is ever rendered as HTML. Dice and coin results come from Python's `secrets` module, and there's no event that edits a message, so a roll can't be redone quietly. Votes are stored one row per person per choice, so one person can't vote twice. Only a poll's creator can close it. Short-fuse times are clamped between 1 minute and the normal lifetime, and the server, not the browser, sets `expires_at`. The sweeper wakes up for the next expiry, so a short-fuse message is deleted within seconds of its time.
-- **Chat attachments use the Files tab's upload path**: the same streaming, `X-Tailgate`/Origin check, size limit, quota reservation and disk-space check. Photos and videos get the stories' metadata stripping; everything else is stored untouched and served only as an `application/octet-stream` download with a sandbox CSP. Attachment ids are random. A DM attachment is checked against that DM's participants, and a group attachment against the group's current members, on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted.
-- **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation or group membership, marks the photo opened for that person and serves it with `Cache-Control: no-store`. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
-- **Voice and doodles are checked server side.** Voice uploads are probed with `ffprobe` and refused over 2 minutes (if the file has no duration header, the audio is copied first and the copy is measured), then stream-copied without metadata. Doodles must be PNG, at most 2048 × 2048 and 4 MB, and are decoded by Pillow with the decompression-bomb guard on and re-encoded. The microphone is allowed for this origin only (`Permissions-Policy: microphone=(self)`), and recording starts only from a tap.
+- **Chat attachments are ciphertext only** (Phase E3). They're stripped and encrypted on the phone and uploaded in chunks as raw bodies (no multipart), with the same `X-Tailgate`/Origin check, streaming writes, disk-space check and quota (reserved at start, together with the Files tab and other uploads in progress; at most 8 uploads in flight per person). Every chunk must be in range and exactly the right length, only its owner can upload it, and nothing is accepted after `finish`. The server serves them only as `application/octet-stream` downloads (`Content-Disposition: attachment`, `nosniff`, a `default-src 'none'; sandbox` CSP), never inline, with `Range` for chunk fetches. Attachment ids are random. A DM attachment is checked against that DM's participants, and a group attachment against the group's current members, on every request (GET, HEAD and Range alike), and anyone else gets a 404. The bytes are deleted from disk when the message expires or is deleted. The page's own CSP allows `blob:` only for `img-src` and `media-src`, for the decrypted copies.
+- **View-once photos are fetched with single-use tokens.** They're never served by the normal attachment URL. Opening one asks the server for a token (24 random bytes, bound to that login, valid for 60 seconds); the sender and anyone who already opened it get no token. `/v/<token>` removes the token before it does anything else, refuses HEAD and any `Range` request outright, re-checks DM participation or group membership, marks the photo opened for that person and serves its ciphertext as an opaque download with `Cache-Control: no-store`; the phone decrypts it in memory. A refresh, a second tab or a replayed URL gets a 404. When everyone it was sent to has opened it, the file is deleted from disk straight away; otherwise it goes at 24 hours. The viewer says honestly that screenshots can't be blocked, and so do the house rules.
+- **Voice and doodles are checked on the phone** (the server only sees ciphertext): voice messages stop at 2 minutes, doodles are at most 2048 × 2048. The server still caps their encrypted size (10 MB and 4 MB). The microphone is allowed for this origin only (`Permissions-Policy: microphone=(self)`), and recording starts only from a tap.
 - **DM extras follow the DM rules.** `dm_post`, `dm_vote`, `dm_poll_close`, `dm_viewonce_open` and DM uploads all go through the same participant check as a text DM, and their updates go only to that conversation's room.
 - **DMs are checked on every request.** Every DM event (history, send, react, reply, typing, seen, report) loads the conversation and checks that the current login, re-checked against the allowlist, is one of its two people. Ids from the browser are never trusted on their own. A conversation you're not in gets the same `not_found` as one that doesn't exist, so ids can't be probed. Message, reaction, reply and read lookups are all scoped to that one conversation, so an id from another conversation does nothing.
 - **DM ids aren't guessable.** Conversation ids are random 144-bit tokens, and message ids are random too. The internal sequence number is never sent to browsers, so ids don't even reveal how many DMs exist.
@@ -1186,14 +1258,14 @@ tailgate/
   push.py          web push: VAPID keys, who gets notified (server-side), zero-content payloads, background sender
   keys.py          secret files in the data dir (0600, created once) and the opaque user ids
   uploads.py       upload folder, streaming writes, quota reservations, orphan cleanup
-  uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
-  media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
+  uploads_api.py   upload/download routes and Socket.IO events for files and stories, and the encrypted chat attachment uploads (start/chunk/finish), ciphertext downloads, view-once tokens and reported attachments
+  media.py         story/file sniffing, photo metadata stripping (Pillow), ffprobe/ffmpeg for story videos
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, devices.js, keywatch.js, secure.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, media-prep.js, mp4strip.js, attach.js, attach-worker.js, devices.js, keywatch.js, secure.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, WebCrypto check ("Update iOS"), debug panel; it loads the chat scripts only in the app
-                   e2ee.js is the encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions)
+                   e2ee.js is the encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions); attach.js prepares, encrypts, uploads and decrypts attachments, with media-prep.js (photo redraw, magic bytes), mp4strip.js (MP4/MOV metadata filter) and attach-worker.js (the Worker: photos, videos, OPFS)
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
+tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); encrypted attachments (upload protocol, claiming, sweeping, serving, reports, migration; tests/js for the chunk format, the MP4/MOV stripper and the photo redraw); view once
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure

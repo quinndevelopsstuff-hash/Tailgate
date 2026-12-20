@@ -3,12 +3,11 @@
 // new-message picker, block/unblock, report, and the unread badge.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
 //
-// Phase E1/E2: DM text, polls, plans, votes and reactions are end-to-end
-// encrypted. Messages arrive as envelopes (kind "enc"); secure.js decrypts
-// and checks them (keys from devices.js) before the chat view sees them,
-// and sends envelopes. Dice are rolled by the server ("rolled by the
-// server"); files, photos, voice, doodles and view-once stay plaintext until
-// E3 and carry a "not encrypted yet" tag.
+// Phases E1-E3: DM text, polls, plans, votes, reactions and attachments are
+// end-to-end encrypted. Messages arrive as envelopes (kind "enc"); secure.js
+// decrypts and checks them (keys from devices.js) before the chat view sees
+// them, and sends envelopes; attach.js encrypts and decrypts attachment
+// bytes. Dice are rolled by the server ("rolled by the server").
 (() => {
   "use strict";
   const T = window.Tailgate;
@@ -61,7 +60,10 @@
       vote: (id, choice, cb) => { reply(chat.vote(ctx(), id, choice)).then((res) => cb(null, res)); },
       closePoll: (id, cb) => socket.timeout(6000).emit("dm_poll_close", { conv: current.id, id }, cb),
       viewOnce: (id, cb) => socket.timeout(6000).emit("dm_viewonce_open", { conv: current.id, id }, cb),
-      attachHeaders: () => ({ "X-Conv": current.id }),
+      // E3: attachments are uploaded as ciphertext here, then sent as an envelope naming them
+      attachWhere: () => ({ conv: current.id }),
+      sendAttachment: (fields, size, up) => reply(chat.sendAttachment(ctx(), fields, size, up)),
+      attachReady: () => chat.sendable(ctx()).catch(() => "encrypt_failed"),
     },
     plusBtn: $("dm-attach-btn"), uploads: $("dm-uploads"),
     onSendError: (err) => {
@@ -447,12 +449,16 @@
     if (!current) return;
     if (entry.data.undecryptable) { T.showStatus("A message that couldn't be decrypted can't be reported.", 3000); return; }
     const enc = !!entry.data.e2ee;
-    const ok = window.confirm(enc
+    const key = S.reportKey(entry.data);
+    const ok = window.confirm(key
+      ? "Report this attachment to the admin? It's end-to-end encrypted, so your phone gives the admin the key to THIS ONE attachment (nothing else), so they can open it, marked as provided by you, with who sent it and when. Nothing else from this conversation."
+      : enc
       ? "Report this message to the admin? It's end-to-end encrypted, so your phone sends them a decrypted copy of this one message, marked as provided by you, with who sent it and when. Nothing else from this conversation."
       : "Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this conversation.");
     if (!ok) return;
     const data = { conv: current.id, id: entry.data.id };
     if (enc) data.copy = S.reportCopy(entry.data);
+    if (key) data.att_key = key;
     socket.timeout(8000).emit("dm_report", data, (err, res) => {
       if (err || !res.ok) T.showStatus(res && T.ERRORS[res.error] ? T.ERRORS[res.error] : "Couldn't report that.", 3000);
       else T.showStatus("Reported to the admin.", 2500);

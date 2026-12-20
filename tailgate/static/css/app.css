@@ -786,6 +786,21 @@ ol.install-steps, .install-steps ol { list-style: none; padding: 0; margin: 0; }
 .file-card-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .file-card-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-card-size { font-size: 13px; }
+button.file-card { width: 100%; padding: 0; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+/* Phase E3: encrypted attachments decrypt on the phone */
+.photo-btn.loading img { filter: blur(6px); transform: scale(1.06); }
+.att-video { width: 240px; max-width: 100%; }
+.video-poster {
+  position: relative; display: block; width: 100%; aspect-ratio: var(--ar, 16 / 9); max-height: 360px; min-height: 120px;
+  padding: 0; border: 0; border-radius: 15px; overflow: hidden; background: #000; color: #fff; font: inherit; cursor: pointer;
+}
+.video-poster img { display: block; width: 100%; height: 100%; object-fit: cover; filter: blur(4px); opacity: .75; }
+.video-info {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 8px 14px; border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6); font-size: 14px; font-weight: 600; white-space: nowrap;
+}
+.att-error { padding: 10px 12px; font-style: italic; color: var(--text-2); }
+.msg.mine .att-error { color: rgba(255, 255, 255, 0.8); }
 
 .card-kicker { display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; letter-spacing: .8px; text-transform: uppercase; }
 .card-title { margin: 4px 0 8px; font-size: 17px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }

@@ -206,8 +206,8 @@ def create_app(cfg: Config):
             "default-src 'none'; "
             "script-src 'self'; "
             "style-src 'self'; "
-            "img-src 'self' data:; "
-            "media-src 'self'; "
+            "img-src 'self' data: blob:; "   # blob: decrypted attachments (Phase E3)
+            "media-src 'self' blob:; "
             "font-src 'self'; "
             "manifest-src 'self'; "
             "worker-src 'self'; "

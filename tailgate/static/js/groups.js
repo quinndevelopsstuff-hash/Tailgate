@@ -6,10 +6,10 @@
 // this file only ever shows what it was sent.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
 //
-// Phase E2: text, polls, plans, votes and reactions are end-to-end encrypted
-// to every active device of every current member (secure.js, shared with
-// DMs). Dice are rolled by the server; photos, files, voice and doodles stay
-// plaintext until E3. Sending is blocked (never a plaintext fallback) while
+// Phases E2/E3: text, polls, plans, votes, reactions and attachments are
+// end-to-end encrypted to every active device of every current member
+// (secure.js, shared with DMs; attachment bytes by attach.js). Dice are
+// rolled by the server. Sending is blocked (never a plaintext fallback) while
 // a member has no encryption keys.
 (() => {
   "use strict";
@@ -95,7 +95,10 @@
       vote: (id, choice, cb) => { reply(chat.vote(ctx(), id, choice)).then((res) => cb(null, res)); },
       closePoll: (id, cb) => socket.timeout(6000).emit("g_poll_close", { group: current.id, id }, cb),
       viewOnce: (id, cb) => socket.timeout(6000).emit("g_viewonce_open", { group: current.id, id }, cb),
-      attachHeaders: () => ({ "X-Group": current.id }),
+      // E3: attachments are uploaded as ciphertext here, then sent as an envelope naming them
+      attachWhere: () => ({ group: current.id }),
+      sendAttachment: (fields, size, up) => reply(chat.sendAttachment(ctx(), fields, size, up)),
+      attachReady: () => chat.sendable(ctx()).catch(() => "encrypt_failed"),
     },
     plusBtn: $("attach-btn"), uploads: $("chat-uploads"),
     onSendError: (err) => {
@@ -620,12 +623,16 @@
     if (!current) return;
     if (entry.data.undecryptable) { T.showStatus("A message that couldn't be decrypted can't be reported.", 3000); return; }
     const enc = !!entry.data.e2ee;
-    const ok = window.confirm(enc
+    const key = S.reportKey(entry.data);
+    const ok = window.confirm(key
+      ? "Report this attachment to the admin? It's end-to-end encrypted, so your phone gives the admin the key to THIS ONE attachment (nothing else), so they can open it, marked as provided by you, with who sent it and when. Nothing else from this group."
+      : enc
       ? "Report this message to the admin? It's end-to-end encrypted, so your phone sends them a decrypted copy of this one message, marked as provided by you, with who sent it and when. Nothing else from this group."
       : "Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this group.");
     if (!ok) return;
     const data = { group: current.id, id: entry.data.id };
     if (enc) data.copy = S.reportCopy(entry.data);
+    if (key) data.att_key = key;
     socket.timeout(8000).emit("g_report", data, (err, res) => {
       if (err || !res.ok) T.showStatus(res && T.ERRORS[res.error] ? T.ERRORS[res.error] : "Couldn't report that.", 3000);
       else T.showStatus("Reported to the admin.", 2500);

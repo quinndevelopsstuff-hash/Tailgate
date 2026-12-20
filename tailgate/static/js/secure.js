@@ -1,8 +1,10 @@
 // Orbit end-to-end encrypted chats, shared by DMs (dms.js) and groups
-// (groups.js). Phase E2.
+// (groups.js). Phases E2 and E3.
 //
 // Everything a person types goes out as an envelope (static/js/e2ee.js):
-// text, polls, plans, votes and reactions. The server stores and forwards
+// text, polls, plans, votes and reactions; since E3 attachments too (the
+// envelope carries the attachment's key, the bytes are encrypted and
+// uploaded by attach.js). The server stores and forwards
 // envelopes it can't read. This file turns server messages into what the
 // chat view shows (decrypting and checking them first), tallies votes and
 // reactions from their decrypted envelopes, sends with one automatic retry
@@ -93,7 +95,7 @@
       const meta = m.data || {};
       if (results.has(k)) {
         const c = results.get(k);
-        return Object.assign({}, c, { expires_at: m.expires_at, name: m.name,
+        return Object.assign({}, c, { expires_at: m.expires_at, name: m.name, opened: m.opened,
           data: c.kind === "poll" ? Object.assign({}, c.data, { closed: !!meta.closed }) : c.data });
       }
       const type = meta.type || "text";   // E1 DM text carries no type
@@ -114,6 +116,19 @@
           } else if (p.kind === "poll") {
             out = Object.assign({}, m, base, { kind: "poll", body: p.question, reply_to: null,
               data: { question: p.question, options: p.options, multi: p.multi, closed: !!meta.closed } });
+          } else if (p.kind === "attachment") {
+            // the server's record of it (id, kind, ciphertext size, chunks)
+            // must match what the sender signed, else it isn't shown
+            if (meta.att !== p.att_id || meta.kind !== p.type || meta.chunks !== p.chunks
+                || meta.size !== E.ciphertextSize(p.size)) {
+              out = fail("attachment_mismatch");
+            } else {
+              out = Object.assign({}, m, base, { kind: p.type, body: "", reply_to: p.reply_to,
+                data: { att: p.att_id, w: p.width, h: p.height, name: p.name, size: p.size, mime: p.mime,
+                  duration_ms: p.duration_ms, thumb: p.thumb,
+                  secret: { att_id: p.att_id, key: p.key, nonce: p.nonce, chunks: p.chunks, size: p.size,
+                    ct_size: meta.size, mime: p.mime, type: p.type, name: p.name } } });
+            }
           } else {
             out = Object.assign({}, m, base, { kind: "plan", body: p.title, reply_to: null,
               data: { title: p.title, place: p.place, when: p.when } });
@@ -268,6 +283,29 @@
       }
     }
 
+    // An attachment already uploaded as ciphertext (attach.js): the envelope
+    // carries its key and details and names the upload; the server attaches
+    // it to this message. fields: attach.prepare's; up: { att, secret }.
+    function sendAttachment(ctx, fields, size, up) {
+      const plain = { kind: "attachment", type: fields.type, att_id: up.att, key: up.secret.key, nonce: up.secret.nonce,
+        chunks: E.chunkCount(size), size, mime: fields.mime, name: fields.name, width: fields.width,
+        height: fields.height, duration_ms: fields.duration_ms, thumb: fields.thumb, reply_to: null };
+      return seal(ctx, ctx.scope, plain, undefined,
+        (envelope) => ack(o.events.send, { [o.key]: ctx.id, envelope, att: up.att }, 15000));
+    }
+
+    // Before uploading an attachment: can this chat receive encrypted
+    // messages right now? (The send checks again; this just avoids
+    // uploading for nothing.) -> null or an error code.
+    async function sendable(ctx) {
+      await D.whenSettled();
+      if (!D.ready()) return D.status === "too_many" ? "too_many_devices" : "no_device";
+      let keys = await keysOf(ctx);
+      if (keys && missingKeys(keys).length) { invalidate(ctx); keys = await keysOf(ctx); }
+      if (!keys) return "encrypt_failed";
+      return missingKeys(keys).length ? "no_keys" : null;
+    }
+
     function post(ctx, payload) {
       if (payload.type === "dice") return ack(o.events.post, Object.assign({ [o.key]: ctx.id }, payload));   // server-made
       let plain;
@@ -314,7 +352,7 @@
     }
     const cached = (ctx, id) => results.get(ctx.id + ":" + id) || null;
 
-    return { prepare, onExtra, enqueue, sendText, post, vote, react, forget, cached, keysOf };
+    return { prepare, onExtra, enqueue, sendText, sendAttachment, sendable, post, vote, react, forget, cached, keysOf };
   }
 
   // ---------- bubble tags ----------
@@ -431,19 +469,36 @@
 
   // What the reporter's phone sends for an encrypted message: its own
   // decrypted copy of that ONE message, as text.
+  const ATT_WORDS = { photo: "Photo", video: "Video", file: "File", voice: "Voice message", doodle: "Doodle",
+    viewonce: "View-once photo" };
   function reportCopy(d) {
+    if (d.data && d.data.secret) {
+      const s = d.data.secret;
+      return ATT_WORDS[s.type] + " (" + s.mime + ", " + s.size + " bytes" + (s.type === "file" ? ", \u201C" + s.name + "\u201D" : "") + ")";
+    }
     if (d.kind === "poll") return "Poll: " + d.data.question + "\n" + d.data.options.map((x) => "\u2022 " + x).join("\n");
     if (d.kind === "plan") return "Plan: " + d.data.title + (d.data.when ? "\nWhen: " + d.data.when : "") + (d.data.place ? "\nWhere: " + d.data.place : "");
     return d.body;
   }
+  // For an encrypted attachment: the key to THIS ONE attachment, which the
+  // reporter's phone gives the admin. Null for anything else.
+  function reportKey(d) {
+    const s = d.data && d.data.secret;
+    return s ? { key: s.key, nonce: s.nonce, chunks: s.chunks } : null;
+  }
   // One line for the chat lists
   function previewOf(d) {
     if (d.undecryptable) return UNDECRYPTABLE;
+    if (d.data && d.data.secret) {
+      const t = d.data.secret.type;
+      return ({ photo: "\uD83D\uDCF7 Photo", video: "\uD83C\uDFA5 Video", voice: "\uD83C\uDFA4 Voice message",
+        doodle: "\u270F\uFE0F Doodle", viewonce: "\uD83D\uDCF7 Photo \u00B7 view once" })[t] || "\uD83D\uDCCE " + d.data.name;
+    }
     if (d.kind === "poll") return "\uD83D\uDCCA " + d.data.question;
     if (d.kind === "plan") return "\uD83D\uDCC5 " + d.data.title;
     return d.body;
   }
 
-  window.OrbitSecure = { createChat, decorate, labelState, checkKeys, changeNotices, openVerify, reportCopy, previewOf,
+  window.OrbitSecure = { createChat, decorate, labelState, checkKeys, changeNotices, openVerify, reportCopy, reportKey, previewOf,
     keysOf, lockIcon, UNDECRYPTABLE, store };
 })();

@@ -2,7 +2,10 @@
 // Plan, Short fuse, Dice & coin, Doodle.
 // Works for whichever chat view's "+" was tapped: the group chat or the open
 // DM. Everything is checked again on the server; for DMs that includes the
-// participant check on every event and upload.
+// participant check on every event and upload. Attachments (Phase E3) are
+// prepared, encrypted and uploaded as ciphertext by attach.js, then sent as
+// an envelope naming the upload; if the phone can't do a step safely, nothing
+// is sent.
 // User text only ever goes through textContent / input values.
 (() => {
   "use strict";
@@ -103,18 +106,19 @@
       const v = pickFor || T.activeView();
       pickFor = null;
       if (!v || !input.files.length) return;
-      const extra = input === viewOnceInput ? { "X-Kind": "viewonce" } : {};
       for (const f of [...input.files]) {
-        enqueue(v, f, input === viewOnceInput ? "View-once photo" : (f.name || "photo"), f.name || "photo", extra);
+        if (input === viewOnceInput) enqueue(v, f, "View-once photo", "viewonce");
+        else enqueue(v, f, f.name || "Photo", "auto");
       }
       input.value = "";
       if (v.o.plusBtn) v.o.plusBtn.focus({ preventScroll: true });
     });
   }
   // which chat (and which DM) is decided when it's queued, not when the upload starts
-  function enqueue(v, blob, label, filename, extra) {
-    const headers = Object.assign({}, v.o.backend.attachHeaders(), extra || {}, { "X-Filename": encodeURIComponent(filename) });
-    queue.push({ v, file: blob, headers, row: T.uploads.uploadRow(v.o.uploads, label, blob.size) });
+  function enqueue(v, blob, label, kind, extra) {
+    const where = v.o.backend.attachWhere();
+    const send = v.o.backend.sendAttachment, ready = v.o.backend.attachReady;
+    queue.push({ v, file: blob, kind, extra, where, send, ready, row: T.uploads.uploadRow(v.o.uploads, label, blob.size) });
     pump();
   }
   const queue = [];
@@ -127,16 +131,39 @@
     busy = true;
     upload(job).finally(() => { busy = false; pump(); });
   }
-  async function upload({ v, file, headers, row }) {
+  // prepare (on the phone) -> encrypt & upload ciphertext -> send the envelope
+  const sendError = (err) => T.ERRORS[err] || (err === "no_keys" ? "Someone here can't receive encrypted messages yet." : "Couldn't send it.");
+  async function upload({ v, file, kind, extra, where, send, ready, row }) {
+    const A = window.OrbitAttach;
     v.keepBottom(() => {});
-    row.progress(0, "Checking…");
-    const pre = await T.uploads.precheck("file", file.size, false);
+    if (!A) { row.fail("This phone can't send encrypted attachments, so it wasn't sent."); return; }
+    row.progress(0, "Preparing\u2026");
+    let prep;
+    try { prep = await A.prepare(kind, file, extra); }
+    catch (e) { row.fail((e && e.userMessage) || "Couldn't prepare this attachment, so it wasn't sent."); return; }
     if (row.cancelled) return;
-    if (!pre.ok) { row.fail(pre.message); return; }
-    const res = await T.uploads.send("/api/attach", file, headers, row, () => row.progress(1, "Saving…"));
-    if (res.aborted) return;
-    if (!res.ok) { row.fail(res.message); return; }
-    row.done();   // the message itself arrives over the socket, like any other
+    const notReady = await ready();   // everyone here can receive it encrypted, or nothing is uploaded
+    if (notReady) { row.fail(sendError(notReady)); if (v.o.onSendError) v.o.onSendError(notReady); return; }
+    if (row.cancelled) return;
+    let up;
+    try {
+      up = await A.upload(where, prep.fields.type, prep.blob,
+        (f) => row.progress(f, "Encrypting & uploading " + Math.floor(f * 100) + "%"), () => row.cancelled);
+    } catch (e) {
+      if (!row.cancelled) row.fail((e && e.userMessage) || "Upload failed. Check your connection.");
+      return;
+    }
+    if (row.cancelled) return;   // uploaded but never sent: the server deletes it within the hour
+    row.progress(1, "Sending\u2026");
+    const res = await send(prep.fields, prep.blob.size, up);
+    if (!res || !res.ok) {
+      const err = res && res.error;
+      row.fail(sendError(err));
+      if (v.o.onSendError) v.o.onSendError(err);
+      return;
+    }
+    row.progress(1, "Sent");
+    setTimeout(() => row.done(), 900);   // the message itself arrives over the socket, like any other
   }
 
   // ---------- Voice message ----------
@@ -205,7 +232,8 @@
     endVoice();
     if (r.cancelled) return;
     if (tooShort || !blob.size) { T.showStatus("Hold on a bit longer to record.", 2500); return; }
-    enqueue(v, blob, "Voice message", "voice" + (/webm/.test(type) ? ".webm" : ".m4a"), { "X-Kind": "voice" });
+    // the length is checked here, on the phone: the server only sees ciphertext
+    enqueue(v, blob, "Voice message", "voice", { duration_ms: Math.min(VOICE_MAX_MS, Date.now() - r.start) });
   }
   function endVoice() {
     const r = rec;
@@ -371,7 +399,8 @@
       doodle.send.disabled = false;
       if (!blob) { T.showStatus("Couldn't save the doodle.", 3000); return; }
       closeDoodle();
-      enqueue(v, blob, "Doodle", "doodle.png", { "X-Kind": "doodle" });
+      // already opaque: the canvas is painted DOODLE_BG under the strokes
+      enqueue(v, blob, "Doodle", "doodle", { width: doodle.canvas.width, height: doodle.canvas.height });
     }, "image/png");
   });
   window.addEventListener("resize", () => { if (!doodle.box.hidden && !cur) sizeCanvas(); });

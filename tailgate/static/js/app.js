@@ -296,7 +296,7 @@
         e.rich.hidden = false;
         e.rich.replaceChildren(...R(e, v));
       }
-      if (o.decorate) o.decorate(e);   // DMs: lock / "not encrypted yet"
+      if (o.decorate) o.decorate(e);   // lock / "rolled by the server"
     }
     v.rerender = (e) => v.keepBottom(() => renderRich(e));
 
@@ -400,6 +400,7 @@
         const e = v.msgs.get(id);
         if (!e) continue;
         v.msgs.delete(id);
+        releaseAttachment(e);
         if (state.menuFor === e) closeMenu();
         if (animate) {
           e.li.classList.add("leaving");
@@ -424,6 +425,7 @@
 
     v.replaceAll = (list) => {
       if (state.menuFor && state.menuFor.view === v) closeMenu();
+      for (const e of v.msgs.values()) releaseAttachment(e);   // a blob URL / OPFS file per opened attachment
       v.msgs.clear();
       o.messages.replaceChildren();
       for (const m of list) {
@@ -506,7 +508,11 @@
           if (res.error === "already_opened" && state.me) v.setOpened(entry.data.id, (entry.data.opened || []).concat([state.me.uid]));
           return;
         }
-        openViewOnce(res.url, entry);
+        const A = window.OrbitAttach, sec = entry.data.data && entry.data.data.secret;
+        if (!A || !sec) return showStatus(ATT_FAIL, 3000);
+        A.viewOnce(res.url, sec).then((url) => openViewOnce(url, entry),
+          (e) => showStatus((e && e.userMessage) || ATT_FAIL, 3000));
+        if (state.me) v.setOpened(entry.data.id, (entry.data.opened || []).concat([state.me.uid]));
       });
     };
     v.setData = (id, data) => {
@@ -797,6 +803,23 @@
   }
   let nowPlaying = null;
 
+  // ---------- encrypted attachments (Phase E3) ----------
+  const ATT_FAIL = "Couldn't decrypt this attachment";
+  const b64std = (s) => String(s).replace(/-/g, "+").replace(/_/g, "/");
+  function attError(msg) {
+    const box = el("div", "att-error");
+    box.setAttribute("role", "note");
+    box.textContent = msg;   // a fixed message, never anything from the file
+    return box;
+  }
+  function v_attError(node, err) {
+    node.replaceWith(attError((err && err.userMessage) || ATT_FAIL));
+  }
+  function releaseAttachment(e) {
+    const d = e && e.data && e.data.data;
+    if (d && d.secret && window.OrbitAttach) window.OrbitAttach.release(d.att);
+  }
+
   const RICH = {
     // A view-once photo: no thumbnail, no preview. Recipients get one look,
     // through a single-use token; the sender sees who opened it.
@@ -821,8 +844,13 @@
       b.addEventListener("click", () => v.openViewOnce(e));
       return [b];
     },
+    // Phase E3: attachments are end-to-end encrypted. The bubble shows the
+    // sender's tiny thumbnail (inside the envelope) while attach.js fetches,
+    // decrypts and checks the real thing; any failure shows "Couldn't decrypt
+    // this attachment" and nothing partial.
     voice(e) {
       const d = e.data.data;
+      if (!d.secret) return [attError(ATT_FAIL)];
       const box = el("div", "voice");
       const btn = el("button", "voice-play");
       btn.type = "button";
@@ -835,7 +863,6 @@
       const time = el("span", "voice-time", mmss(d.duration_ms));
       const audio = document.createElement("audio");
       audio.preload = "none";
-      audio.src = "/a/" + encodeURIComponent(d.att);
       const total = d.duration_ms || 1;
       const sync = () => {
         const t = audio.currentTime * 1000;
@@ -850,17 +877,23 @@
       audio.addEventListener("play", () => setPlaying(true));
       audio.addEventListener("pause", () => setPlaying(false));
       audio.addEventListener("ended", () => { audio.currentTime = 0; setPlaying(false); sync(); });
+      const ready = () => (audio.src ? Promise.resolve() : window.OrbitAttach.get(d.secret).then((r) => {
+        if (!r.inline) throw new Error("type");
+        audio.src = r.url;
+      }));
       btn.addEventListener("click", () => {
-        if (audio.paused) {
+        if (!audio.paused) { audio.pause(); return; }
+        btn.disabled = true;
+        ready().then(() => {
+          btn.disabled = false;
           if (nowPlaying && nowPlaying !== audio) nowPlaying.pause();
           nowPlaying = audio;
           audio.play().catch(() => showStatus("Couldn't play that.", 2500));
-        } else {
-          audio.pause();
-        }
+        }, (err) => { btn.disabled = false; v_attError(box, err); });
       });
       // tap the bar to jump
       bar.addEventListener("click", (ev) => {
+        if (!audio.src) return;
         const r = bar.getBoundingClientRect();
         const f = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
         audio.currentTime = (f * total) / 1000;
@@ -874,44 +907,84 @@
     },
     photo(e, _v, label) {
       const d = e.data.data;
-      const b = el("button", "photo-btn");
+      if (!d.secret || !window.OrbitAttach) return [attError(ATT_FAIL)];
+      const b = el("button", "photo-btn loading");
       b.type = "button";
       const what = label || "Photo";
       b.setAttribute("aria-label", what + " from " + e.data.name + ". Open full screen.");
       const img = document.createElement("img");
       img.alt = "";
       img.decoding = "async";
-      img.loading = "lazy";
       img.draggable = false;
       if (d.w && d.h) { img.width = d.w; img.height = d.h; b.style.setProperty("--ar", d.w + " / " + d.h); }
-      img.src = "/a/" + encodeURIComponent(d.att);
+      if (d.thumb) img.src = "data:image/jpeg;base64," + b64std(d.thumb);   // checked to be a JPEG, at most 4 KB
+      let full = null;
+      window.OrbitAttach.get(d.secret).then((r) => {
+        if (!r.inline) throw new Error("type");
+        full = r.url;
+        img.src = r.url;
+        b.classList.remove("loading");
+      }, (err) => v_attError(b, err));
       b.appendChild(img);
-      b.addEventListener("click", () => openLightbox(img.src, what + " from " + e.data.name));
+      b.addEventListener("click", () => { if (full) openLightbox(full, what + " from " + e.data.name); });
       return [b];
     },
     video(e) {
       const d = e.data.data;
-      const vid = document.createElement("video");
-      vid.className = "chat-video";
-      vid.controls = true;
-      vid.preload = "metadata";
-      vid.playsInline = true;
-      vid.setAttribute("playsinline", "");
-      vid.setAttribute("aria-label", "Video from " + e.data.name);
-      vid.src = "/a/" + encodeURIComponent(d.att);
-      return [vid];
+      if (!d.secret || !window.OrbitAttach) return [attError(ATT_FAIL)];
+      const box = el("div", "att-video");
+      const btn = el("button", "video-poster");
+      btn.type = "button";
+      if (d.w && d.h) box.style.setProperty("--ar", d.w + " / " + d.h);
+      if (d.thumb) {
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = "data:image/jpeg;base64," + b64std(d.thumb);
+        btn.appendChild(img);
+      }
+      const info = el("span", "video-info", "\u25B6 Video \u00B7 " + (d.duration_ms ? mmss(d.duration_ms) + " \u00B7 " : "") + fmtBytes(d.size));
+      btn.appendChild(info);
+      btn.setAttribute("aria-label", "Video from " + e.data.name + ", " + fmtBytes(d.size) + ". Tap to play.");
+      const play = (autoplay) => {
+        btn.disabled = true;
+        window.OrbitAttach.get(d.secret, (f) => { info.textContent = "Decrypting " + Math.floor(f * 100) + "%"; }).then((r) => {
+          if (!r.inline) throw new Error("type");
+          const vid = document.createElement("video");
+          vid.className = "chat-video";
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.setAttribute("playsinline", "");
+          vid.setAttribute("aria-label", "Video from " + e.data.name);
+          vid.src = r.url;
+          box.replaceChildren(vid);
+          if (autoplay) vid.play().catch(() => {});
+        }, (err) => v_attError(box, err));
+      };
+      btn.addEventListener("click", () => play(true));
+      box.appendChild(btn);
+      if (window.OrbitAttach.peek(d.att)) play(false);   // already decrypted (a re-render)
+      return [box];
     },
     file(e) {
       const d = e.data.data;
-      const a = el("a", "file-card");
-      a.href = "/a/" + encodeURIComponent(d.att);
-      a.setAttribute("download", "");
+      if (!d.secret || !window.OrbitAttach) return [attError(ATT_FAIL)];
+      const a = el("button", "file-card");
+      a.type = "button";
       const m = /\.([A-Za-z0-9]{1,5})$/.exec(d.name || "");
       const ext = el("span", "file-card-ext", m ? m[1].toUpperCase() : "FILE");
       const info = el("span", "file-card-info");
-      info.append(el("span", "file-card-name", d.name), el("span", "file-card-size", fmtBytes(d.size) + " \u00B7 Download"));
+      const sub = el("span", "file-card-size", fmtBytes(d.size) + " \u00B7 Download");
+      info.append(el("span", "file-card-name", d.name), sub);
       a.setAttribute("aria-label", "Download " + d.name + ", " + fmtBytes(d.size));
       a.append(ext, info, svgPath("M12 4v11M7 10l5 5 5-5M5 20h14", 20));
+      a.addEventListener("click", () => {
+        a.disabled = true;
+        window.OrbitAttach.get(d.secret, (f) => { sub.textContent = "Decrypting " + Math.floor(f * 100) + "%"; }).then((r) => {
+          a.disabled = false;
+          sub.textContent = fmtBytes(d.size) + " \u00B7 Download";
+          window.OrbitAttach.download(r, d.name);   // always a download, never opened in the page
+        }, (err) => { a.disabled = false; sub.textContent = (err && err.userMessage) || ATT_FAIL; });
+      });
       return [a];
     },
     poll(e, v) {
@@ -1065,7 +1138,9 @@
   function closeViewOnce() {
     if (vo.hidden) return false;
     vo.hidden = true;
+    const src = voImg.getAttribute("src") || "";
     voImg.removeAttribute("src");
+    if (src.startsWith("blob:")) URL.revokeObjectURL(src);   // gone from memory: one look only
     voImg.alt = "";
     if (voReturn && voReturn.focus && document.contains(voReturn)) voReturn.focus({ preventScroll: true });
     return true;
@@ -1169,6 +1244,7 @@
     const o = entry.view.o;
     // Report: only in DMs, only for the other person's messages
     els.menuReport.hidden = !(o.backend.report && state.me && entry.data.author !== state.me.uid);
+    els.menuCopy.hidden = !entry.data.body;   // attachments have no text to copy
     els.menuExpiry.textContent = expiresText(entry.data.expires_at - now());
     entry.li.classList.add("focused");
     o.messages.classList.add("has-focus");
