@@ -48,7 +48,10 @@
     constructor(reason) {
       super("strip: " + reason);
       this.reason = reason;
-      this.userMessage = "This video can't be sent: Orbit couldn't safely remove its location and device details.";
+      // the reason code goes on the end so a failure on a real phone says
+      // where it happened (box types come from the file: printable ASCII only)
+      const code = String(reason).replace(/[^\x20-\x7e]/g, "?").slice(0, 60);
+      this.userMessage = "This video can't be sent: Orbit couldn't safely remove its location and device details (" + code + ").";
     }
   }
   const fail = (r) => { throw new StripError(r); };

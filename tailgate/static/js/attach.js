@@ -83,22 +83,30 @@
     return "file";
   }
 
+  const PHOTO_FAIL = (code) => "This photo can't be sent: Orbit couldn't open it on this phone (" + code + ").";
+  const VIDEO_FAIL = (code) => "This video can't be sent: Orbit couldn't safely remove its location and device details (" + code + ").";
   async function preparePhoto(file) {
     try {
       return await call("photo", { file });
     } catch (e) {
-      // the worker couldn't decode it (HEIC on some phones): the page's
-      // decoder can, else it's refused (never sent unprocessed)
-      if (e && e.reason && e.reason !== "decode" && e.message !== "no worker" && e.message !== "worker") throw e;
-      return M.preparePhoto(file, { allowImg: true });
+      const crashed = e && (e.message === "no worker" || e.message === "worker");
+      // the worker couldn't decode it (HEIC on some phones) or isn't there:
+      // the page's decoder can, else it's refused (never sent unprocessed)
+      if (crashed || (e && e.reason === "decode")) return M.preparePhoto(file, { allowImg: true });
+      // a known failure (encode/verify/...) keeps its message; anything
+      // unexpected inside the worker says "(worker)"
+      throw new AttachError((e && e.userMessage) || PHOTO_FAIL("worker"), e && e.reason);
     }
   }
 
   async function stripVideo(file) {
     try { return await call("video", { file }); }
     catch (e) {
-      if (e && (e.message === "no worker" || e.message === "worker")) return V.stripVideo(file);
-      throw new AttachError((e && e.userMessage) || "This video can't be sent: Orbit couldn't safely remove its location and device details.", e && e.reason);
+      if (e && (e.message === "no worker" || e.message === "worker")) {
+        try { return await V.stripVideo(file); }
+        catch (e2) { throw new AttachError((e2 && e2.userMessage) || VIDEO_FAIL("page"), e2 && e2.reason); }
+      }
+      throw new AttachError((e && e.userMessage) || VIDEO_FAIL("worker"), e && e.reason);
     }
   }
 
@@ -131,7 +139,7 @@
       if (kind === "viewonce" && (await classify(file)) !== "photo") throw new AttachError("View once is for photos only.");
       let p;
       try { p = await preparePhoto(file); }
-      catch (e) { throw new AttachError((e && e.userMessage) || "This photo can't be sent: Orbit couldn't open it on this phone.", "photo"); }
+      catch (e) { throw new AttachError((e && e.userMessage) || PHOTO_FAIL("page"), "photo"); }
       return { blob: p.blob, fields: { type, mime: "image/jpeg", name: "photo.jpg",
         width: p.width, height: p.height, duration_ms: null, thumb: type === "photo" ? b64(p.thumb) : null } };
     }

@@ -121,7 +121,7 @@ test("a dropped timecode track's samples are zeroed in mdat", async () => {
 });
 
 async function refuses(bytes, label) {
-  await assert.rejects(M.stripVideo(blobOf(bytes)), (e) => e instanceof M.StripError && /couldn't safely remove/.test(e.userMessage), label);
+  await assert.rejects(M.stripVideo(blobOf(bytes)), (e) => e instanceof M.StripError && /couldn.t safely remove its location and device details \([ -~]+\)\.$/.test(e.userMessage), label);
 }
 function setU32(b, o, v) { b[o] = v >>> 24; b[o + 1] = (v >>> 16) & 255; b[o + 2] = (v >>> 8) & 255; b[o + 3] = v & 255; }
 function topBox(bytes, type) {
