@@ -52,6 +52,15 @@ turn_port = 3478
 # file chmod 600: anyone with the secret can mint TURN credentials.
 turn_secret = ""
 
+# [bot]
+# Orbit Bot, a real end-to-end encrypted test user that runs on another of
+# the admin's devices (see tools/orbit-bot/README.md). Off while this section
+# is absent or token_sha256 is empty. The bot signs in with the ADMIN's
+# Tailscale login plus an X-Orbit-Bot token whose SHA-256 is below; it then
+# becomes a separate user, "orbit-bot@bot.invalid", and is never admin.
+# name = "Orbit Bot"
+# token_sha256 = ""
+
 [rules]
 # House rules shown on each person's first visit. Edit the text in rules.md
 # (copy it from rules.example.md); changes show up without a restart.

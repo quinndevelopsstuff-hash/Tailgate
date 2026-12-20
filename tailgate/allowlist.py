@@ -17,9 +17,12 @@ def normalize(login: str) -> str:
 
 
 class Allowlist:
-    def __init__(self, path: Path, admin_login: str):
+    def __init__(self, path: Path, admin_login: str, bot_login: str = ""):
         self.path = path
         self.admin_login = admin_login
+        # Orbit Bot's login while the [bot] feature is on (else ""). Allowed
+        # in, but never listed in or written to the file.
+        self.bot_login = bot_login
         self._lock = threading.Lock()
         self._mtime: float | None = None
         self._logins: set[str] = set()
@@ -50,6 +53,8 @@ class Allowlist:
             return False
         if self.admin_login and login == self.admin_login:
             return True
+        if login.endswith(".invalid"):
+            return bool(self.bot_login) and login == self.bot_login
         with self._lock:
             self._reload_if_changed()
             return login in self._logins
@@ -83,7 +88,7 @@ class Allowlist:
 
     def add(self, login: str) -> bool:
         login = normalize(login)
-        if not login or any(ch.isspace() or ch == "#" for ch in login):
+        if not login or any(ch.isspace() or ch == "#" for ch in login) or login.endswith(".invalid"):
             return False
         with self._lock:
             self._reload_if_changed()

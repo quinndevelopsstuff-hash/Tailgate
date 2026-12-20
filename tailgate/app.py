@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import re
@@ -31,6 +32,22 @@ _WS = re.compile(r"\s+")
 REACTIONS = ["\U0001F525", "\U0001F602", "\U0001F62E", "\u2764\ufe0f", "\U0001F44D", "\U0001F44E"]  # fire joy wow heart up down
 # The everyone room's events. It's gone (Phase 9): they're refused, never broadcast.
 GONE_EVENTS = ("send", "post", "vote", "poll_close", "viewonce_open", "react", "typing", "seen")
+
+# Orbit Bot (tools/orbit-bot) may use ONLY these Socket.IO events. Deny by
+# default: anything not listed (stories, files, calls, creating groups,
+# inviting, reactions, votes, polls, reports, push, nickname, blocks, admin)
+# is refused with "not_allowed" before its handler runs.
+BOT_EVENTS = frozenset({
+    "agree_rules", "visibility",
+    "device_register", "prekeys_upload", "device_list", "device_remove",
+    "keys_for", "g_keys_for",
+    "dm_list", "dm_open", "dm_history", "dm_send", "dm_seen", "dm_viewonce_open",
+    "g_list", "g_info", "g_history", "g_send", "g_seen", "g_viewonce_open",
+    "g_invite_accept", "g_invite_decline", "g_leave",
+})
+# ... and only these HTTP routes (GET only): reading attachment ciphertext
+# (and a view-once one, by its one-time token).
+BOT_HTTP_PREFIXES = ("/a/", "/v/")
 
 
 def clean_body(text: str) -> str:
@@ -104,7 +121,8 @@ def create_app(cfg: Config):
     app.config["TEMPLATES_AUTO_RELOAD"] = False
 
     db = Database(cfg.db_path)
-    allow = Allowlist(cfg.allowlist_file, cfg.admin_login)
+    allow = Allowlist(cfg.allowlist_file, cfg.admin_login,
+                      identity.BOT_LOGIN if cfg.bot_enabled else "")
     presence = Presence()
     limiter = RateLimiter(cfg.rate_limit_count, cfg.rate_limit_window_seconds)
     react_limiter = RateLimiter(30, 10.0)
@@ -117,6 +135,8 @@ def create_app(cfg: Config):
 
     if not cfg.admin_login:
         log.warning("No admin_login configured; the admin page is disabled.")
+    if cfg.bot_enabled:
+        log.info("Orbit Bot is enabled ([bot] in config.toml)")
     if not cfg.public_origins:
         log.warning(
             "No public_origin configured; falling back to Socket.IO's same-origin check. "
@@ -132,7 +152,30 @@ def create_app(cfg: Config):
         engineio_logger=False,
     )
 
+    # Orbit Bot: wrap every Socket.IO handler registered from here on, so
+    # the bot can only reach BOT_EVENTS (checked before the handler runs).
+    _socketio_on = socketio.on
+
+    def _guarded_on(message, namespace=None):
+        def deco(fn):
+            if message in ("connect", "disconnect") or message in BOT_EVENTS:
+                return _socketio_on(message, namespace)(fn)
+
+            @functools.wraps(fn)
+            def guarded(*args, **kwargs):
+                if is_bot(presence.login_for(request.sid)):
+                    return {"ok": False, "error": "not_allowed"}
+                return fn(*args, **kwargs)
+            _socketio_on(message, namespace)(guarded)
+            return fn
+        return deco
+
+    socketio.on = _guarded_on   # on_event() goes through on() too
+
     # ---- helpers --------------------------------------------------------
+
+    def is_bot(login: str | None) -> bool:
+        return bool(login) and cfg.bot_enabled and login == identity.BOT_LOGIN
 
     def display_name(login: str, name: str | None, nickname: str | None) -> str:
         return nickname or name or login.split("@", 1)[0]
@@ -146,6 +189,8 @@ def create_app(cfg: Config):
         out = set(allow.logins())
         if cfg.admin_login:
             out.add(cfg.admin_login)
+        if cfg.bot_enabled:
+            out.add(identity.BOT_LOGIN)
         return out
 
     def login_for_uid(value) -> str | None:
@@ -161,11 +206,13 @@ def create_app(cfg: Config):
             u = db.get_user(login)
             if not allow.is_allowed(login):
                 continue
-            people.append({"uid": uid(login),
+            people.append({"uid": uid(login), "is_bot": is_bot(login),
                            "name": display_name(login, u["display_name"] if u else "", u["nickname"] if u else None)})
         people.sort(key=lambda p: p["name"].lower())
-        # `people` (opaque uid + name) lets the online list start a DM
-        return {"count": len(people), "names": [p["name"] for p in people], "people": people}
+        # `people` (opaque uid + name) lets the online list start a DM. The
+        # bot is listed (with its badge) but never counted as online.
+        humans = [p for p in people if not p["is_bot"]]
+        return {"count": len(humans), "names": [p["name"] for p in humans], "people": people}
 
     def broadcast_presence() -> None:
         socketio.emit("presence", presence_payload())
@@ -181,7 +228,9 @@ def create_app(cfg: Config):
             return None
         if request.path.startswith("/socket.io"):
             return None  # checked in the Socket.IO connect handler
-        ident = identity.from_headers(request.headers)
+        ident, why = identity.resolve(request.headers, cfg)
+        if why == "bot_forbidden":
+            return render_template("gate.html", kind="forbidden"), 403
         if ident is None:
             return (
                 render_template("gate.html", kind="missing", headers=identity.header_names(request.headers)),
@@ -189,6 +238,8 @@ def create_app(cfg: Config):
             )
         if not allow.is_allowed(ident.login):
             return render_template("gate.html", kind="not_invited", login=ident.login), 403
+        if is_bot(ident.login) and not (request.method == "GET" and request.path.startswith(BOT_HTTP_PREFIXES)):
+            return jsonify({"ok": False, "error": "not_allowed"}), 403
         g.ident = ident
         return None
 
@@ -292,7 +343,9 @@ def create_app(cfg: Config):
 
     @socketio.on("connect")
     def on_connect(auth=None):
-        ident = identity.from_headers(request.headers)
+        ident, why = identity.resolve(request.headers, cfg)
+        if why == "bot_forbidden":
+            raise ConnectionRefusedError("forbidden")
         if ident is None:
             raise ConnectionRefusedError("no_identity")
         if not allow.is_allowed(ident.login):
@@ -312,6 +365,7 @@ def create_app(cfg: Config):
                 "tailscale_name": ident.fallback_name,
                 "nickname": u["nickname"] or "",
                 "is_admin": is_admin(ident.login),
+                "is_bot": is_bot(ident.login),
                 "rules_ok": u["rules_version"] >= cfg.rules_version,
             },
             "calls": cfg.calls_enabled,   # a flag only: TURN details come during a call
@@ -319,6 +373,10 @@ def create_app(cfg: Config):
             "reactions": REACTIONS,
             "users": {uid(r["login"]): display_name(r["login"], r["display_name"], r["nickname"])
                       for r in db.all_users() if r["login"] in allowed},
+            # who of `users` is Orbit Bot (the app shows a "bot" badge)
+            "bots": [uid(identity.BOT_LOGIN)] if cfg.bot_enabled else [],
+            # only Orbit Bot is told who the admin is: it answers only them by default
+            **({"admin": uid(cfg.admin_login)} if is_bot(ident.login) else {}),
             "server_now": now_ms(),
             "version": app_version,
             "lifetime_ms": cfg.message_lifetime_seconds * 1000,
@@ -510,7 +568,7 @@ def create_app(cfg: Config):
     # ---- files + stories ------------------------------------------------
 
     up = uploads_api.install(app, socketio, cfg, db, SimpleNamespace(
-        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
+        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin, is_bot=is_bot,
         current_login=current_login, presence=presence, uid=uid, limiter=limiter,
         login_for_uid=login_for_uid,
         notify_story=lambda login, audience: push.notify("story", login, audience),
@@ -527,7 +585,7 @@ def create_app(cfg: Config):
     # ---- direct messages --------------------------------------------------
 
     dm = dms.install(socketio, cfg, db, allow, SimpleNamespace(
-        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
+        display_name=display_name, rules_ok=rules_ok, is_admin=is_admin, is_bot=is_bot,
         current_login=current_login, require_admin=require_admin, presence=presence,
         limiter=limiter, react_limiter=react_limiter, report_limiter=report_limiter,
         clean_body=clean_body, reactions=REACTIONS,
@@ -549,6 +607,7 @@ def create_app(cfg: Config):
 
     grp = groupsmod.install(socketio, cfg, db, allow, SimpleNamespace(
         display_name=display_name, rules_ok=rules_ok, current_login=current_login, presence=presence,
+        is_admin=is_admin, is_bot=is_bot,
         limiter=limiter, react_limiter=react_limiter, report_limiter=report_limiter,
         clean_body=clean_body, reactions=REACTIONS,
         uid=uid, rx_uids=rx_uids, login_for_uid=login_for_uid, ids=ids,
@@ -579,7 +638,7 @@ def create_app(cfg: Config):
 
     calls = callsmod.install(socketio, cfg, db, allow, SimpleNamespace(
         current_login=current_login, presence=presence, uid=uid, name_of=name_of,
-        dm=dm, notify=push.notify,
+        dm=dm, notify=push.notify, is_bot=is_bot,
     ))
 
     # ---- expiry sweeper -------------------------------------------------

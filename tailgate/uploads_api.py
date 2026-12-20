@@ -215,8 +215,8 @@ def install(app, socketio, cfg, db, h):
         out = []
         for u in uids:
             lg = h.login_for_uid(u) if isinstance(u, str) else None
-            if lg is None or lg == login or lg in out or blocked(login, lg):
-                return None, "bad_audience"
+            if lg is None or lg == login or lg in out or blocked(login, lg) or h.is_bot(lg):
+                return None, "bad_audience"   # Orbit Bot never sees stories or files
             out.append(lg)
         return out, None
 
@@ -692,7 +692,7 @@ def install(app, socketio, cfg, db, h):
         people = []
         for r in db.all_users():
             lg = r["login"]
-            if lg == login or h.login_for_uid(h.uid(lg)) != lg or blocked(login, lg):
+            if lg == login or h.login_for_uid(h.uid(lg)) != lg or blocked(login, lg) or h.is_bot(lg):
                 continue
             people.append({"uid": h.uid(lg), "name": h.display_name(lg, r["display_name"], r["nickname"])})
         people.sort(key=lambda p: p["name"].lower())

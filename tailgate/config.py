@@ -72,6 +72,15 @@ class Config:
     turn_port: int = 3478
     turn_secret: str = ""
 
+    # Orbit Bot (tools/orbit-bot): an admin-only test identity. Off unless
+    # [bot] token_sha256 is set. Only the hash of the token lives here.
+    bot_name: str = "Orbit Bot"
+    bot_token_sha256: str = ""
+
+    @property
+    def bot_enabled(self) -> bool:
+        return bool(self.bot_token_sha256 and self.admin_login)
+
     @property
     def calls_enabled(self) -> bool:
         return bool(self.calls_on and self.turn_host and self.turn_secret)
@@ -118,6 +127,7 @@ def load_config() -> Config:
     push_sec = raw.get("push", {})
     groups_sec = raw.get("groups", {})
     calls_sec = raw.get("calls", {})
+    bot_sec = raw.get("bot", {}) or {}
 
     c = Config()
     c.port = int(server.get("port", c.port))
@@ -176,6 +186,13 @@ def load_config() -> Config:
         raise SystemExit("[tailgate] [calls] turn_port must be a port number")
     if c.turn_secret and len(c.turn_secret) < 32:
         raise SystemExit("[tailgate] [calls] turn_secret is too short; generate it with: openssl rand -hex 32")
+
+    name = str(bot_sec.get("name", "") or "").strip()[:40]
+    c.bot_name = name or c.bot_name
+    tok = str(bot_sec.get("token_sha256", "") or "").strip().lower()
+    if tok and (len(tok) != 64 or any(ch not in "0123456789abcdef" for ch in tok)):
+        raise SystemExit("[tailgate] [bot] token_sha256 must be 64 hex characters (sha256 of the bot's token)")
+    c.bot_token_sha256 = tok
 
     c.data_dir = _resolve(os.environ.get("TAILGATE_DATA_DIR", "data"))
 

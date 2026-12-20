@@ -229,6 +229,8 @@ def install(socketio, cfg, db, allow, h):
         login, conv, other, err = h.dm.check_participant(login, conv_id, write=True)
         if err:
             return {"ok": False, "error": err}
+        if h.is_bot(other):
+            return {"ok": False, "error": "not_allowed"}   # Orbit Bot can't take calls
         if not rate_ok(login):
             return {"ok": False, "error": "rate_limited"}
         with lock:

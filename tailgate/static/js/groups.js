@@ -420,6 +420,7 @@
       av.style.setProperty("background", T.colorFor(u.uid));
       const txt = el("span", "contact-text");
       txt.append(el("span", "contact-name", u.name));
+      if (u.is_bot) txt.append(T.botBadge());
       if (u.online) txt.append(el("span", "contact-online", "online"));
       const box = document.createElement("input");
       box.type = "checkbox";
@@ -487,6 +488,7 @@
       const av = el("span", "avatar big", T.initials(m.name));
       av.style.setProperty("background", T.colorFor(m.uid));
       row.append(av, el("span", "person-name", m.uid === me() ? m.name + " (you)" : m.name));
+      if (m.is_bot) row.append(T.botBadge());
       if (m.owner) row.append(el("span", "person-owner", "owner"));
       if (m.uid !== me()) {
         // the SAME pairwise safety code as your DM with them

@@ -1248,3 +1248,16 @@ body.in-convo .topbar > * { visibility: hidden; }
 .about-text code { word-break: break-word; }
 .settings-btn .avatar.me-avatar { width: 36px; height: 36px; font-size: 13px; }
 .tab.active .tab-icon:has(.badge:not([hidden])) { margin-right: 8px; }
+
+/* Orbit Bot: a small glass "bot" pill next to its name, wherever people are listed. */
+.bot-badge {
+  display: inline-flex; align-items: center; flex: 0 0 auto;
+  margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+  font-size: 11px; line-height: 15px; font-weight: 700; letter-spacing: .4px; text-transform: lowercase;
+  color: var(--text); background: var(--glass-bg); border: var(--glass-border);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  vertical-align: middle;
+}
+.bot-badge[hidden] { display: none; }
+.head-who .bot-badge { margin-left: 0; padding: 0 6px; font-size: 10px; line-height: 15px; }
+.head-who .dm-name { flex: 0 1 auto; min-width: 3.5em; }

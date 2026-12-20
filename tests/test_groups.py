@@ -177,7 +177,7 @@ class GroupsTest(unittest.TestCase):
             self.assertEqual(lst["groups"], [])
             if c is carol:
                 (card,) = lst["invites"]
-                self.assertEqual(set(card), {"id", "name", "emoji", "members", "inviter", "inviter_name",
+                self.assertEqual(set(card), {"id", "name", "emoji", "members", "inviter", "inviter_name", "inviter_is_bot",
                                              "created_at", "expires_at"})
                 self.assertNotIn(gid, json.dumps(card))   # not even the group id
                 self.assertEqual(card["members"], 2)

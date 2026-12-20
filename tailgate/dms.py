@@ -177,6 +177,7 @@ def install(socketio, cfg, db, allow, h):
         _, they_blocked = db.dm_block_state(login, other)
         removed = not allow.is_allowed(other)
         return {"id": conv["id"], "other": h.uid(other), "other_name": name_of(other), "removed": removed,
+                "other_is_bot": h.is_bot(other),
                 "can_send": not removed and not they_blocked}
 
     # ---- connect / removal ---------------------------------------------------
@@ -233,6 +234,7 @@ def install(socketio, cfg, db, allow, h):
             out.append({
                 "id": r["id"], "other": h.uid(r["other"]), "other_name": name_of(r["other"]),
                 "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
+                "other_is_bot": h.is_bot(r["other"]),
                 "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body, "kind": r["last_kind"],
                          **({"envelope": envelope, "data": data} if envelope is not None else {}),
                          "created_at": r["last_created"], "expires_at": r["last_expires"]},
@@ -249,8 +251,10 @@ def install(socketio, cfg, db, allow, h):
         logins = set(allow.logins())
         if cfg.admin_login:
             logins.add(cfg.admin_login)
+        if allow.bot_login:
+            logins.add(allow.bot_login)   # Orbit Bot, shown with its badge
         online = set(h.presence.online_logins())
-        users = [{"uid": h.uid(lg), "name": name_of(lg), "online": lg in online}
+        users = [{"uid": h.uid(lg), "name": name_of(lg), "online": lg in online, "is_bot": h.is_bot(lg)}
                  for lg in logins if lg != login and lg not in blocked]
         users.sort(key=lambda u: u["name"].lower())
         return {"ok": True, "users": users}
@@ -564,7 +568,8 @@ def install(socketio, cfg, db, allow, h):
         if not login:
             return {"ok": False, "error": "not_invited"}
         return {"ok": True, "users": [
-            {"uid": h.uid(r["login"]), "name": h.display_name(r["login"], r["display_name"], r["nickname"])}
+            {"uid": h.uid(r["login"]), "name": h.display_name(r["login"], r["display_name"], r["nickname"]),
+             "is_bot": h.is_bot(r["login"])}
             for r in db.dm_blocked_by(login) if allow.is_allowed(r["login"])   # never send removed users
         ]}
 

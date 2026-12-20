@@ -201,7 +201,7 @@ def install(socketio, cfg, db, allow, h):
 
     def members_payload(g) -> list[dict]:
         return [{"uid": h.uid(r["login"]), "name": h.display_name(r["login"], r["display_name"], r["nickname"]),
-                 "owner": r["login"] == g["owner_login"]}
+                 "owner": r["login"] == g["owner_login"], "is_bot": h.is_bot(r["login"])}
                 for r in db.g_members(g["id"]) if allow.is_allowed(r["login"])]
 
     def notify_members(gid: str, actor: str) -> None:
@@ -255,6 +255,8 @@ def install(socketio, cfg, db, allow, h):
             return "not_allowed"
         if target == inviter:
             return "self"
+        if h.is_bot(target) and not h.is_admin(inviter):
+            return "not_allowed"   # only the admin can invite Orbit Bot
         a, b = db.dm_block_state(inviter, target)
         if a or b:
             return "blocked"   # either direction; the inviter isn't told which
@@ -307,6 +309,7 @@ def install(socketio, cfg, db, allow, h):
             # what the invite card shows, and nothing else: no group id, no members
             "id": r["id"], "name": r["name"], "emoji": r["emoji"], "members": r["members"],
             "inviter": h.uid(r["inviter_login"]),
+            "inviter_is_bot": h.is_bot(r["inviter_login"]),
             "inviter_name": h.display_name(r["inviter_login"], r["i_display_name"], r["i_nickname"]),
             "created_at": r["created_at"], "expires_at": r["expires_at"],
         } for r in db.g_invites_for(login)]
@@ -364,8 +367,10 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": err}
         out_of_reach = set(db.g_member_logins(g["id"])) | db.g_pending_invitees(g["id"])
         logins = set(allow.logins()) | ({cfg.admin_login} if cfg.admin_login else set())
+        if allow.bot_login and h.is_admin(login):
+            logins.add(allow.bot_login)   # only the admin can invite Orbit Bot
         online = set(h.presence.online_logins())
-        users = [{"uid": h.uid(lg), "name": name_of(lg), "online": lg in online}
+        users = [{"uid": h.uid(lg), "name": name_of(lg), "online": lg in online, "is_bot": h.is_bot(lg)}
                  for lg in logins if lg not in out_of_reach and can_invite(login, lg) is None]
         users.sort(key=lambda u: u["name"].lower())
         return {"ok": True, "users": users}

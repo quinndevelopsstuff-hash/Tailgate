@@ -1315,7 +1315,8 @@
     const people = (p.people || p.names.map((n) => ({ uid: null, name: n }))).slice();
     // me last in the pill, so the stack shows friends first
     const meFirst = (a, b) => (state.me && a.uid === state.me.uid) - (state.me && b.uid === state.me.uid);
-    const stack = people.slice().sort(meFirst);
+    // the pill shows people: Orbit Bot isn't counted there (only in the sheet)
+    const stack = people.filter((x) => !x.is_bot).sort(meFirst);
     els.onlineAvatars.replaceChildren(...stack.slice(0, 3).map((x) => avatarFor(x.uid, x.name)));
     els.onlineList.replaceChildren(...people.map((person) => {
       const li = el("li");
@@ -1327,7 +1328,9 @@
         const b = el("button", "person");
         b.type = "button";
         b.setAttribute("aria-label", "Message " + person.name);
-        b.append(av, el("span", "person-name", person.name), el("span", "person-hint", "Message"));
+        b.append(av, el("span", "person-name", person.name));
+        if (person.is_bot) b.append(window.Tailgate.botBadge());
+        b.append(el("span", "person-hint", "Message"));
         b.addEventListener("click", () => {
           els.onlineSheet.close();
           window.Tailgate.openDM(person.uid);
@@ -1336,6 +1339,7 @@
       } else {
         const d = el("div", "person");
         d.append(av, el("span", "person-name", isMe ? person.name + " (you)" : person.name));
+        if (person.is_bot) d.append(window.Tailgate.botBadge());
         li.appendChild(d);
       }
       return li;
@@ -1387,6 +1391,13 @@
     rulesOk: () => state.rulesOk, showRules: () => showRules(true),
     createChatView, closeMenu, showPane: (id) => showPane(id), openDM: null,
     openSheet, activeView: () => activeView(), closeLightbox, views,
+    // Orbit Bot: a test user the admin runs. Shown with a small "bot" badge.
+    isBot: (uid) => !!uid && state.bots.has(uid),
+    botBadge: () => {
+      const b = el("span", "bot-badge", "bot");
+      b.title = "Orbit Bot, a test account the admin runs";
+      return b;
+    },
   };
 
   socket.on("hello", (h) => {
@@ -1401,6 +1412,8 @@
     state.calls = h.calls === true;   // a flag only; TURN details arrive during a call
     state.blocked = false;
     state.users = new Map(Object.entries(h.users));
+    state.bots = new Set(Array.isArray(h.bots) ? h.bots : []);
+    document.dispatchEvent(new CustomEvent("tailgate:bots"));
     for (const v of views) v.o.input.maxLength = h.max_length;
     els.nickname.maxLength = h.max_nickname;
     buildEmojiMenu();

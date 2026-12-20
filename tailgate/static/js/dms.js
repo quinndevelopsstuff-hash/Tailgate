@@ -20,7 +20,7 @@
 
   const ui = {
     pane: $("pane-dms"), home: $("dm-home"), list: $("dm-list"), empty: $("dm-empty"), newBtn: $("dm-new-btn"),
-    convo: $("dm-convo"), back: $("dm-back"), avatar: $("dm-avatar"), name: $("dm-name"), sub: $("dm-sub"),
+    convo: $("dm-convo"), back: $("dm-back"), avatar: $("dm-avatar"), name: $("dm-name"), botBadge: $("dm-bot"), sub: $("dm-sub"),
     more: $("dm-more"), call: $("dm-call"), banner: $("dm-banner"), composer: $("dm-composer"), input: $("dm-input"),
     badge: $("dm-badge"), welcome: $("welcome"),
     newDialog: $("dm-new"), contacts: $("dm-contacts"), contactsEmpty: $("dm-contacts-empty"), newClose: $("dm-new-close"),
@@ -181,7 +181,9 @@
     const nm = el("span", "dm-row-name", d.other_name);
     const sub = el("span", "dm-row-removed", "user removed");
     sub.hidden = !d.removed;
-    top.append(nm, sub);
+    top.append(nm);
+    if (d.other_is_bot || T.isBot(d.other)) top.append(T.botBadge());
+    top.append(sub);
     const preview = el("span", "dm-row-preview");
     mid.append(top, preview);
     const right = el("span", "dm-row-right");
@@ -256,6 +258,7 @@
     if (!current || current.id !== h.id) { view.setFuse(null); keysNow = null; }   // a short fuse belongs to one conversation
     current = h;
     ui.name.textContent = h.other_name;
+    ui.botBadge.hidden = !(h.other_is_bot || T.isBot(h.other));
     ui.avatar.textContent = T.initials(h.other_name);
     ui.avatar.style.setProperty("background", T.colorFor(h.other));
     let banner = "";
@@ -278,7 +281,7 @@
     // the phone button: only where you could message them (never across a
     // block). It stays visible when calls are switched off on the server;
     // tapping it then says so (calls.js).
-    ui.call.hidden = !!banner || !T.startCall;
+    ui.call.hidden = !!banner || !T.startCall || !ui.botBadge.hidden;   // Orbit Bot takes no calls
     if (banner) view.setFuse(null);
     view.updateSendState();
     if (!fromE2EE) { ui.label.hidden = !e2eeActive(); ui.headLock.hidden = ui.label.hidden; }
@@ -384,6 +387,7 @@
         av.style.setProperty("background", T.colorFor(u.uid));
         const txt = el("span", "contact-text");
         txt.append(el("span", "contact-name", u.name));
+        if (u.is_bot) txt.append(T.botBadge());
         b.append(av, txt);
         if (u.online) b.appendChild(el("span", "contact-online", "online"));
         b.addEventListener("click", () => { ui.newDialog.close(); openDM(u.uid); });
