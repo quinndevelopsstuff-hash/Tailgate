@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -387,6 +387,27 @@ CREATE TABLE IF NOT EXISTS g_msg_votes (
     PRIMARY KEY (message_seq, login, choice)
 );
 
+-- Phase E2: votes and reactions are end-to-end encrypted. ONE envelope per
+-- (message, person, kind), replaced when they change it. The server knows
+-- who voted or reacted, never what.
+CREATE TABLE IF NOT EXISTS g_enc_extras (
+    message_seq INTEGER NOT NULL REFERENCES g_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    kind        TEXT    NOT NULL CHECK (kind IN ('vote', 'react')),
+    envelope    TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, kind)
+);
+
+CREATE TABLE IF NOT EXISTS dm_enc_extras (
+    message_seq INTEGER NOT NULL REFERENCES dm_messages(seq) ON DELETE CASCADE,
+    login       TEXT    NOT NULL,
+    kind        TEXT    NOT NULL CHECK (kind IN ('vote', 'react')),
+    envelope    TEXT    NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_seq, login, kind)
+);
+
 CREATE TABLE IF NOT EXISTS push_prefs (
     login TEXT PRIMARY KEY,
     dm    INTEGER NOT NULL DEFAULT 1,
@@ -433,6 +454,17 @@ class Database:
                 # plaintext DM texts are deleted (reactions and seen cascade).
                 # Polls, plans, dice, attachments and call log lines stay.
                 if conn.execute("DELETE FROM dm_messages WHERE kind = 'text'").rowcount:
+                    self.dirty = True
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 9:
+                # Phase E2: group text, polls and plans (groups and DMs), votes
+                # and reactions are end-to-end encrypted from now on. The old
+                # plaintext ones are deleted. Dice, attachments, system lines
+                # and E1's encrypted DM text stay.
+                n = conn.execute("DELETE FROM g_messages WHERE kind IN ('text', 'poll', 'plan')").rowcount
+                n += conn.execute("DELETE FROM dm_messages WHERE kind IN ('text', 'poll', 'plan')").rowcount
+                for table in ("g_reactions", "g_msg_votes", "dm_reactions", "dm_msg_votes"):
+                    n += conn.execute(f"DELETE FROM {table}").rowcount
+                if n:
                     self.dirty = True
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
@@ -957,7 +989,7 @@ class Database:
                 "SELECT c.id, CASE WHEN c.user_a = ? THEN c.user_b ELSE c.user_a END AS other, "
                 "m.id AS last_id, CASE WHEN m.kind = 'enc' THEN m.body ELSE substr(m.body, 1, 121) END AS last_body, "
                 "m.author_login AS last_author, "
-                "m.kind AS last_kind, m.created_at AS last_created, m.expires_at AS last_expires, "
+                "m.kind AS last_kind, m.data AS last_data, m.created_at AS last_created, m.expires_at AS last_expires, "
                 "EXISTS (SELECT 1 FROM dm_messages x WHERE x.conversation_id = c.id AND x.expires_at > ? "
                 "        AND x.author_login != ? AND x.seq > COALESCE((SELECT r.read_seq FROM dm_reads r "
                 "        WHERE r.conversation_id = c.id AND r.login = ?), 0)) AS unread "
@@ -1044,6 +1076,46 @@ class Database:
                 "WHERE m.conversation_id = ? AND m.expires_at > ? ORDER BY v.created_at",
                 (conv_id, now_ms())).fetchall()
         return _group_votes(rows)
+
+    def dm_put_extra(self, conv_id: str, msg_id: str, login: str, kind: str, envelope: str,
+                     check) -> tuple[sqlite3.Row | None, str | None]:
+        return self._put_extra("dm_messages", "conversation_id", "dm_enc_extras", conv_id, msg_id, login, kind,
+                               envelope, check, 0)
+
+    def dm_extras_for(self, conv_id: str) -> dict[str, dict[str, list]]:
+        return self._extras_for("dm_messages", "conversation_id", "dm_enc_extras", conv_id, 0)
+
+    # table and column names below are fixed strings from this file, never input
+    def _put_extra(self, msgs: str, chat_col: str, table: str, chat_id: str, msg_id: str, login: str, kind: str,
+                   envelope: str, check, since: int) -> tuple[sqlite3.Row | None, str | None]:
+        assert kind in ("vote", "react")
+        t = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(f"SELECT seq, id, kind, data, author_login, created_at FROM {msgs} "
+                               f"WHERE id = ? AND {chat_col} = ? AND expires_at > ? AND created_at >= ?",
+                               (msg_id, chat_id, t, since)).fetchone()
+            if row is None:
+                return None, "not_found"
+            err = check(row)
+            if err:
+                return None, err
+            conn.execute(f"INSERT INTO {table} (message_seq, login, kind, envelope, created_at) VALUES (?, ?, ?, ?, ?) "
+                         "ON CONFLICT (message_seq, login, kind) DO UPDATE SET envelope = excluded.envelope, "
+                         "created_at = excluded.created_at", (row["seq"], login, kind, envelope, t))
+            self.dirty = True   # the replaced envelope is gone
+            return row, None
+
+    def _extras_for(self, msgs: str, chat_col: str, table: str, chat_id: str, since: int) -> dict[str, dict[str, list]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                f"SELECT m.id AS message_id, x.login, x.kind, x.envelope FROM {table} x "
+                f"JOIN {msgs} m ON m.seq = x.message_seq "
+                f"WHERE m.{chat_col} = ? AND m.expires_at > ? AND m.created_at >= ? ORDER BY x.created_at",
+                (chat_id, now_ms(), since)).fetchall()
+        out: dict[str, dict[str, list]] = {}
+        for r in rows:
+            out.setdefault(r["message_id"], {"vote": [], "react": []})[r["kind"]].append((r["login"], r["envelope"]))
+        return out
 
     def dm_set_message_data(self, conv_id: str, msg_id: str, data: str) -> None:
         with self.tx() as conn:
@@ -1193,6 +1265,16 @@ class Database:
         with self.tx() as conn:
             return conn.execute("SELECT * FROM devices WHERE login = ? AND removed_at IS NULL ORDER BY created_at, device_id",
                                 (login,)).fetchall()
+
+    def dev_owners(self, device_ids) -> dict[str, str]:
+        """{device_id: login} for the ids that exist (active or removed)."""
+        ids = list(device_ids)[:500]
+        if not ids:
+            return {}
+        q = ",".join("?" * len(ids))
+        with self.tx() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                f"SELECT device_id, login FROM devices WHERE device_id IN ({q})", ids)}
 
     def dev_for(self, logins) -> list[sqlite3.Row]:
         """Every device (active and removed-but-not-yet-expired) of these logins."""
@@ -1384,15 +1466,18 @@ class Database:
             return conn.execute(
                 "SELECT g.id, g.name, g.emoji, g.owner_login, gm.joined_at, gm.muted, "
                 "(SELECT COUNT(*) FROM group_members x WHERE x.group_id = g.id) AS members, "
-                "m.id AS last_id, substr(m.body, 1, 121) AS last_body, m.author_login AS last_author, "
-                "m.kind AS last_kind, m.created_at AS last_created, m.expires_at AS last_expires, "
+                "m.id AS last_id, CASE WHEN m.kind = 'enc' THEN m.body ELSE substr(m.body, 1, 121) END AS last_body, "
+                "m.author_login AS last_author, "
+                "m.kind AS last_kind, m.data AS last_data, m.created_at AS last_created, m.expires_at AS last_expires, "
                 "EXISTS (SELECT 1 FROM g_messages x WHERE x.group_id = g.id AND x.expires_at > ? "
+                "        AND x.created_at >= gm.joined_at "
                 "        AND x.author_login != ? AND x.kind != 'system' AND x.seq > COALESCE("
                 "        (SELECT r.read_seq FROM g_reads r WHERE r.group_id = g.id AND r.login = ?), 0)) AS unread, "
                 "COALESCE(m.created_at, MAX(gm.joined_at, g.created_at)) AS activity "
                 "FROM group_members gm JOIN groups g ON g.id = gm.group_id "
                 "LEFT JOIN g_messages m ON m.seq = (SELECT MAX(y.seq) FROM g_messages y "
-                "                                   WHERE y.group_id = g.id AND y.expires_at > ?) "
+                "                                   WHERE y.group_id = g.id AND y.expires_at > ? "
+                "                                   AND y.created_at >= gm.joined_at) "
                 "WHERE gm.login = ? ORDER BY activity DESC, g.id",
                 (t, login, login, t, login)).fetchall()
 
@@ -1544,17 +1629,31 @@ class Database:
                 self._g_mark_read(conn, group_id, author, seq, t)
             return conn.execute(self._G_SELECT + "WHERE m.seq = ?", (seq,)).fetchone()
 
-    def g_history(self, group_id: str, limit: int) -> list[sqlite3.Row]:
+    def g_history(self, group_id: str, limit: int, since: int = 0) -> list[sqlite3.Row]:
+        """since: the reader's joined_at. Messages from before they joined
+        weren't encrypted to their devices and aren't returned."""
         with self.tx() as conn:
             rows = conn.execute(
-                self._G_SELECT + "WHERE m.group_id = ? AND m.expires_at > ? ORDER BY m.seq DESC LIMIT ?",
-                (group_id, now_ms(), limit)).fetchall()
+                self._G_SELECT + "WHERE m.group_id = ? AND m.expires_at > ? AND m.created_at >= ? "
+                "ORDER BY m.seq DESC LIMIT ?", (group_id, now_ms(), since, limit)).fetchall()
         return list(reversed(rows))
 
-    def g_get_message(self, group_id: str, msg_id: str) -> sqlite3.Row | None:
+    def g_get_message(self, group_id: str, msg_id: str, since: int = 0) -> sqlite3.Row | None:
         with self.tx() as conn:
-            return conn.execute(self._G_SELECT + "WHERE m.id = ? AND m.group_id = ? AND m.expires_at > ?",
-                                (msg_id, group_id, now_ms())).fetchone()
+            return conn.execute(self._G_SELECT + "WHERE m.id = ? AND m.group_id = ? AND m.expires_at > ? "
+                                "AND m.created_at >= ?", (msg_id, group_id, now_ms(), since)).fetchone()
+
+    def g_put_extra(self, group_id: str, msg_id: str, login: str, kind: str, envelope: str, check,
+                    since: int = 0) -> tuple[sqlite3.Row | None, str | None]:
+        """Store login's ONE encrypted vote or reaction on a live message of
+        THIS group (replacing their previous one). check(row) -> error or
+        None runs inside the same transaction (closed polls etc.)."""
+        return self._put_extra("g_messages", "group_id", "g_enc_extras", group_id, msg_id, login, kind,
+                               envelope, check, since)
+
+    def g_extras_for(self, group_id: str, since: int = 0) -> dict[str, dict[str, list]]:
+        """{msg_id: {"vote": [(login, envelope)], "react": [...]}}"""
+        return self._extras_for("g_messages", "group_id", "g_enc_extras", group_id, since)
 
     def g_reactions_for(self, group_id: str) -> dict[str, dict[str, list[str]]]:
         with self.tx() as conn:

@@ -16,10 +16,16 @@ Authorization model (the important part), the same shape as dms.py:
   or is removed leaves the room BEFORE anything else is emitted.
 * An invitee sees only the invite card (group name, emoji, who invited them,
   member count) until they accept: no messages, no member list.
+* Phase E2: text, polls, plans, votes and reactions are end-to-end encrypted.
+  The server accepts only envelopes addressed to every active device of every
+  current member (e2ee.check_group_envelope), stores them as they are, and
+  returns a member only the messages created after they joined. Dice stay
+  server-made plaintext; attachments stay plaintext until E3.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -79,7 +85,9 @@ def install(socketio, cfg, db, allow, h):
     """h: display_name, rules_ok, current_login, presence, limiter,
     react_limiter, report_limiter, clean_body, reactions, uid, rx_uids,
     login_for_uid, ids, notify(kind, actor, recipients), wake_sweeper,
-    viewonce_token, admin_nudge. Logins never go to browsers."""
+    viewonce_token, admin_nudge, check_envelope(env, gid, sender, scope,
+    target), devices_of(login), trim(envelope text, device ids). Logins never
+    go to browsers."""
     server = socketio.server
     typing_last: dict[tuple[str, str], float] = {}
     typing_lock = threading.Lock()
@@ -147,23 +155,48 @@ def install(socketio, cfg, db, allow, h):
         return {"id": row["r_id"], "expired": False, "author": h.uid(row["r_author"]),
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
-    def msg_payload(row, reactions=None, votes=None) -> dict:
+    def sealed(extras_of_msg, kind: str, trim_for) -> list[dict]:
+        """[{author uid, envelope}] for one message's encrypted votes or
+        reactions. trim_for: the reader's device ids, whose recipient entries
+        are kept (history), or None (a live emit to the room: everything)."""
+        return [{"author": h.uid(lg), "envelope": h.trim(env, trim_for)}
+                for lg, env in (extras_of_msg or {}).get(kind, []) if allow.is_allowed(lg)]
+
+    def msg_payload(row, extras_of_msg=None, trim_for=None) -> dict:
         gid = row["group_id"]
-        return {
+        common = {"sealed_votes": sealed(extras_of_msg, "vote", trim_for),
+                  "sealed_reactions": sealed(extras_of_msg, "react", trim_for)}
+        if row["kind"] == "enc":
+            # end-to-end encrypted: the envelope goes out as stored; the server
+            # knows no body and no reply target (both are inside it)
+            return {
+                "id": row["id"], "group": gid, "author": h.uid(row["author_login"]),
+                "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
+                "kind": "enc", "envelope": h.trim(row["body"], trim_for), "data": extras.loads(row["data"]),
+                "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
+                "reply_to": None, "reply": None, "reactions": {}, **common,
+            }
+        return {**common,
             "id": row["id"], "group": gid, "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
-            "kind": row["kind"], "data": extras.loads(row["data"]), "votes": h.rx_uids(votes),
+            "kind": row["kind"], "data": extras.loads(row["data"]), "votes": {},
             **({"opened": [h.uid(lg) for lg in db.viewonce_opened("g:" + gid, row["id"])]}
                if row["kind"] == "viewonce" else {}),
             "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
-            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": h.rx_uids(reactions),
+            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": {},
         }
+
+    def joined_at(gid: str, login: str) -> int:
+        m = db.g_member(gid, login)
+        return m["joined_at"] if m else 1 << 62
 
     def header(g, login: str) -> dict:
         m = db.g_member(g["id"], login)
         return {"id": g["id"], "name": g["name"], "emoji": g["emoji"],
                 "members": len(db.g_member_logins(g["id"])),
-                "owner": g["owner_login"] == login, "muted": bool(m and m["muted"])}
+                "owner": g["owner_login"] == login, "muted": bool(m and m["muted"]),
+                # "Messages sent before you joined aren't visible to you."
+                "joined_later": bool(m and m["joined_at"] > g["created_at"])}
 
     def members_payload(g) -> list[dict]:
         return [{"uid": h.uid(r["login"]), "name": h.display_name(r["login"], r["display_name"], r["nickname"]),
@@ -276,15 +309,19 @@ def install(socketio, cfg, db, allow, h):
             "inviter_name": h.display_name(r["inviter_login"], r["i_display_name"], r["i_nickname"]),
             "created_at": r["created_at"], "expires_at": r["expires_at"],
         } for r in db.g_invites_for(login)]
-        groups = []
+        groups, mine = [], h.devices_of(login)
         for r in db.g_list(login):
             last = None
             if r["last_id"]:
-                body = r["last_body"]
-                if len(body) > PREVIEW_CHARS:
+                body, enc = r["last_body"], {}
+                if r["last_kind"] == "enc":
+                    # the phone decrypts its own preview; only its devices' entries
+                    body, enc = "", {"envelope": h.trim(r["last_body"], mine),
+                                     "data": extras.loads(r["last_data"])}
+                elif len(body) > PREVIEW_CHARS:
                     body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
                 last = {"id": r["last_id"], "author": h.uid(r["last_author"]), "kind": r["last_kind"],
-                        "body": body, "created_at": r["last_created"], "expires_at": r["last_expires"]}
+                        "body": body, "created_at": r["last_created"], "expires_at": r["last_expires"], **enc}
             groups.append({"id": r["id"], "name": r["name"], "emoji": r["emoji"], "members": r["members"],
                            "owner": r["owner_login"] == login, "muted": bool(r["muted"]),
                            "unread": bool(r["unread"]), "activity": r["activity"], "last": last})
@@ -394,45 +431,47 @@ def install(socketio, cfg, db, allow, h):
         if err:
             return {"ok": False, "error": err}
         join(login, g["id"], sids=[request.sid])   # after the membership check
-        rx = db.g_reactions_for(g["id"])
-        votes = db.g_votes_for(g["id"])
+        since = joined_at(g["id"], login)   # nothing from before they joined
+        ex = db.g_extras_for(g["id"], since)
+        mine = h.devices_of(login)
         return {
             "ok": True, "group": header(g, login),
-            "messages": [msg_payload(r, rx.get(r["id"]), votes.get(r["id"]))
-                         for r in db.g_history(g["id"], cfg.history_limit)],
+            "messages": [msg_payload(r, ex.get(r["id"]), trim_for=mine)
+                         for r in db.g_history(g["id"], cfg.history_limit, since)],
             "seen": {h.uid(lg): mid for lg, mid in db.g_seen_map(g["id"]).items() if allow.is_allowed(lg)},
         }
 
+    def add_encrypted(g, login: str, data, msg_type: str, fuse=None):
+        """Shared by g_send (text) and g_post (poll, plan): an envelope only,
+        addressed to exactly the current members' active devices."""
+        if "body" in data or "question" in data or "title" in data:
+            return None, "encryption_required"
+        text, err = h.check_envelope(data.get("envelope"), g["id"], login, "group", None)
+        if err:
+            return None, err
+        if not h.limiter.allow(login):   # the same budget as DMs
+            return None, "rate_limited"
+        meta = {"type": msg_type, **({"fuse": fuse} if fuse else {})}
+        row = add_and_emit(g["id"], login, "enc", text, meta, lifetime=fuse)
+        return row, None if row is not None else "not_found"
+
     @socketio.on("g_send")
     def on_g_send(data):
+        """Group text is end-to-end encrypted (Phase E2): the only thing
+        accepted is an envelope. The short fuse stays server-visible so the
+        message is deleted on time."""
         login, g, err = member(data, write=True)
         if err:
             return {"ok": False, "error": err}
-        body = data.get("body")
-        if not isinstance(body, str):
-            return {"ok": False, "error": "bad_request"}
-        body = h.clean_body(body)
-        if not body:
-            return {"ok": False, "error": "empty"}
-        if len(body) > cfg.max_message_length:
-            return {"ok": False, "error": "too_long"}
-        reply_to = None
-        if data.get("reply_to") is not None:
-            reply_to = msg_id_arg(data, "reply_to")
-            if reply_to is None:
-                return {"ok": False, "error": "bad_request"}
         try:
             fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
-        if not h.limiter.allow(login):   # the same budget as DMs
-            return {"ok": False, "error": "rate_limited"}
+        row, err = add_encrypted(g, login, data, "text", fuse)
+        if err:
+            return {"ok": False, "error": err}
         with typing_lock:
             typing_last.pop((login, g["id"]), None)
-        row = add_and_emit(g["id"], login, "text", body, {"fuse": fuse} if fuse else None, reply_to=reply_to,
-                           lifetime=fuse)
-        if row is None:
-            return {"ok": False, "error": "reply_gone"}
         if fuse:
             h.wake_sweeper()   # so it's deleted on time
         emit_group(g["id"], "g_seen", {"group": g["id"], "uid": h.uid(login), "id": row["id"]})
@@ -455,12 +494,21 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("g_post")
     def on_g_post(data):
-        """A poll, plan or dice roll in a group."""
+        """An encrypted poll or plan, or a dice roll (made on the server, so
+        it stays server-made plaintext: nobody can cheat)."""
         login, g, err = member(data, write=True)
         if err:
             return {"ok": False, "error": err}
+        kind = data.get("type")
+        if kind in ("poll", "plan"):
+            row, err = add_encrypted(g, login, data, kind)
+            if err:
+                return {"ok": False, "error": err}
+            return {"ok": True, "id": row["id"]}
+        if kind != "dice":
+            return {"ok": False, "error": "bad_request"}
         try:
-            kind, body, payload = extras.build(data.get("type"), data)
+            kind, body, payload = extras.build(kind, data)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
         if not h.limiter.allow(login):
@@ -470,27 +518,44 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "not_found"}
         return {"ok": True, "id": row["id"]}
 
-    @socketio.on("g_vote")
-    def on_g_vote(data):
+    def put_extra(data, kind: str):
+        """g_vote / g_react: {group, target, envelope}. ONE encrypted vote or
+        reaction per (message, person), replacing their last one. The server
+        can't read it; it checks the envelope names this group and target and
+        is addressed to every current member's devices."""
         login, g, err = member(data, write=True)
         if err:
             return {"ok": False, "error": err}
-        msg_id = msg_id_arg(data)
-        if msg_id is None:
+        if "choice" in data or "emoji" in data:
+            return {"ok": False, "error": "encryption_required"}
+        target = msg_id_arg(data, "target")
+        if target is None:
             return {"ok": False, "error": "bad_request"}
-        if not h.react_limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        try:
-            _row, votes, err = db.g_vote(g["id"], msg_id, login, extras.vote_checker(data.get("choice")))
-        except extras.Invalid as e:
-            return {"ok": False, "error": str(e)}
+        text, err = h.check_envelope(data.get("envelope"), g["id"], login, kind, target)
         if err:
             return {"ok": False, "error": err}
-        emit_group(g["id"], "g_votes", {"group": g["id"], "id": msg_id, "votes": h.rx_uids(votes)})
+        if not h.react_limiter.allow(login):
+            return {"ok": False, "error": "rate_limited"}
+        _row, err = db.g_put_extra(g["id"], target, login, kind, text,
+                                   extras.vote_target_check if kind == "vote" else extras.react_target_check,
+                                   since=joined_at(g["id"], login))
+        if err:
+            return {"ok": False, "error": err}
+        emit_group(g["id"], "g_extra", {"group": g["id"], "id": target, "kind": kind, "author": h.uid(login),
+                                        "envelope": json.loads(text)})
         return {"ok": True}
+
+    @socketio.on("g_vote")
+    def on_g_vote(data):
+        return put_extra(data, "vote")
+
+    @socketio.on("g_react")
+    def on_g_react(data):
+        return put_extra(data, "react")
 
     @socketio.on("g_poll_close")
     def on_g_poll_close(data):
+        """Closing stays a server-side flag (author only): no more votes."""
         login, g, err = member(data)
         if err:
             return {"ok": False, "error": err}
@@ -505,22 +570,6 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "bad_request"}
         db.g_set_message_data(g["id"], msg_id, new)
         emit_group(g["id"], "g_message_data", {"group": g["id"], "id": msg_id, "data": extras.loads(new)})
-        return {"ok": True}
-
-    @socketio.on("g_react")
-    def on_g_react(data):
-        login, g, err = member(data, write=True)
-        if err:
-            return {"ok": False, "error": err}
-        msg_id = msg_id_arg(data)
-        if msg_id is None or data.get("emoji") not in h.reactions:
-            return {"ok": False, "error": "bad_request"}
-        if not h.react_limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        reactions = db.g_toggle_reaction(g["id"], msg_id, login, data["emoji"])
-        if reactions is None:
-            return {"ok": False, "error": "not_found"}
-        emit_group(g["id"], "g_reactions", {"group": g["id"], "id": msg_id, "reactions": h.rx_uids(reactions)})
         return {"ok": True}
 
     @socketio.on("g_typing")
@@ -582,14 +631,24 @@ def install(socketio, cfg, db, allow, h):
         if err:
             return {"ok": False, "error": err}
         msg_id = msg_id_arg(data)
-        msg = db.g_get_message(g["id"], msg_id) if msg_id else None
+        msg = db.g_get_message(g["id"], msg_id, joined_at(g["id"], login)) if msg_id else None
         if msg is None or msg["kind"] == "system":
             return {"ok": False, "error": "not_found"}
         if msg["author_login"] == login:
             return {"ok": False, "error": "own_message"}
+        provided = None
+        if msg["kind"] == "enc":
+            # The server can't read it: the reporter's device sends its own
+            # decrypted copy of this ONE message, stored marked as such.
+            copy = data.get("copy")
+            if not isinstance(copy, str):
+                return {"ok": False, "error": "copy_required"}
+            provided = h.clean_body(copy)
+            if not provided or len(provided) > cfg.max_message_length:
+                return {"ok": False, "error": "bad_request"}
         if not h.report_limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, source="group"):
+        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, source="group", provided_body=provided):
             h.admin_nudge()
         log.info("A group message was reported to the admin")
         return {"ok": True}
@@ -698,7 +757,7 @@ def install(socketio, cfg, db, allow, h):
                 del typing_last[k]
 
     return type("Groups", (), {
-        "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
+        "member": staticmethod(member), "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
         "sweep": staticmethod(sweep), "post_attachment": staticmethod(post_attachment),
         "can_read": staticmethod(can_read), "can_write": staticmethod(can_write),
         "viewonce_recipients": staticmethod(viewonce_recipients),

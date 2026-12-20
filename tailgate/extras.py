@@ -168,7 +168,33 @@ def vote_checker(choice):
 def closed_poll(kind: str, raw: str | None) -> str | None:
     """The data of a poll marked closed, or None if it isn't an open poll."""
     data = loads(raw)
-    if kind != "poll" or not data or data.get("closed"):
+    is_poll = kind == "poll" or (kind == "enc" and bool(data) and data.get("type") == "poll")
+    if not is_poll or not data or data.get("closed"):
         return None
     data["closed"] = True
     return dumps(data)
+
+
+# ---- Phase E2: encrypted polls, plans, votes and reactions -------------------
+# The server can't read what's inside; it only knows whether an encrypted
+# message is text, a poll or a plan (data.type) and whether a poll is closed.
+
+def enc_type(row) -> str | None:
+    """'text' | 'poll' | 'plan' for an encrypted message, else None."""
+    if row["kind"] != "enc":
+        return None
+    return (loads(row["data"]) or {}).get("type", "text")   # E1 DM text has no type
+
+
+def vote_target_check(row) -> str | None:
+    """For Database.g_put_extra/dm_put_extra: may this message take a vote?"""
+    t = enc_type(row)
+    if t not in VOTABLE:
+        return "not_votable"
+    if t == "poll" and (loads(row["data"]) or {}).get("closed"):
+        return "closed"
+    return None
+
+
+def react_target_check(row) -> str | None:
+    return "not_found" if row["kind"] == "system" else None

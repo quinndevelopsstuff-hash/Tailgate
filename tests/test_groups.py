@@ -22,6 +22,7 @@ import time
 import unittest
 from pathlib import Path
 
+from e2ee_helpers import device_of, g_post, g_react, g_send, g_vote
 from tailgate import groups as groupsmod, push as pushmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -73,6 +74,8 @@ class GroupsTest(unittest.TestCase):
         c = self.sio.test_client(self.app, headers={"Tailscale-User-Login": login, "Origin": ORIGIN})
         self.assertTrue(c.is_connected())
         self.assertTrue(c.emit("agree_rules", {"version": self.cfg.rules_version}, callback=True)["ok"])
+        device_of(c)   # every client has an encryption device (Phase E2: groups are encrypted)
+        c.get_received()
         return c
 
     @staticmethod
@@ -137,9 +140,8 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(self.events(dave, "g_gone")[-1], {"group": gid, "reason": "removed"})
 
         # content to go after: a text, a poll, a file, a view-once photo
-        mid = alice.emit("g_send", {"group": gid, "body": SECRET}, callback=True)["id"]
-        poll = alice.emit("g_post", {"group": gid, "type": "poll", "question": SECRET, "options": ["a", "b"]},
-                          callback=True)["id"]
+        mid = g_send(alice, gid)["id"]
+        poll = g_post(alice, gid, "poll")["id"]
         r = self.attach(ALICE, SECRET.encode(), gid, name=SECRET + ".txt")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         file_att = self.events(bob, "g_message")[-1]["data"]["att"]
@@ -152,11 +154,11 @@ class GroupsTest(unittest.TestCase):
 
         fake = "A" * 24   # a well-formed id for a group that doesn't exist
         events = [
-            ("g_info", {}), ("g_history", {}), ("g_candidates", {}),
+            ("g_info", {}), ("g_history", {}), ("g_candidates", {}), ("g_keys_for", {}),
             ("g_send", {"body": "hi"}), ("g_send", {"body": "hi", "reply_to": mid}),
             ("g_post", {"type": "dice", "dice": "d6"}),
-            ("g_vote", {"id": poll, "choice": 0}), ("g_poll_close", {"id": poll}),
-            ("g_react", {"id": mid, "emoji": "❤️"}), ("g_seen", {"id": mid}),
+            ("g_vote", {"target": poll, "envelope": {}}), ("g_poll_close", {"id": poll}),
+            ("g_react", {"target": mid, "envelope": {}}), ("g_seen", {"id": mid}),
             ("g_viewonce_open", {"id": vo}), ("g_report", {"id": mid}),
             ("g_mute", {"muted": True}), ("g_invite", {"uids": [self.uid(alice, MALLORY)]}),
             ("g_rename", {"name": "pwned", "emoji": ""}), ("g_remove", {"uid": self.uid(alice, BOB)}),
@@ -192,13 +194,13 @@ class GroupsTest(unittest.TestCase):
         info = alice.emit("g_info", {"group": gid}, callback=True)
         self.assertEqual(info["group"]["name"], GROUP_NAME)
         self.assertEqual(len(info["members"]), 2)
-        self.assertFalse(bob.emit("g_history", {"group": gid}, callback=True)["messages"][-1]["reactions"])
+        self.assertFalse(bob.emit("g_history", {"group": gid}, callback=True)["messages"][-1]["sealed_reactions"])
         self.assertEqual(self.wait(lambda: bool(self.get(BOB, "/a/" + file_att).status_code == 200)), True)
 
         # more activity in the group, of every kind
-        alice.emit("g_send", {"group": gid, "body": SECRET + " again"}, callback=True)
-        bob.emit("g_react", {"group": gid, "id": mid, "emoji": "❤️"}, callback=True)
-        bob.emit("g_vote", {"group": gid, "id": poll, "choice": 1}, callback=True)
+        g_send(alice, gid)
+        self.assertTrue(g_react(bob, gid, mid)["ok"])
+        self.assertTrue(g_vote(bob, gid, poll)["ok"])
         alice.emit("g_poll_close", {"group": gid, "id": poll}, callback=True)
         bob.emit("g_typing", {"group": gid})
         bob.emit("g_seen", {"group": gid, "id": mid}, callback=True)
@@ -235,19 +237,19 @@ class GroupsTest(unittest.TestCase):
         bob_phone, bob_laptop = self.client(BOB), self.client(BOB)
         gid = self.create(alice, invite=(BOB,))
         self.accept(bob_phone)
-        alice.emit("g_send", {"group": gid, "body": "before"}, callback=True)
+        g_send(alice, gid)
         self.assertTrue(self.events(bob_laptop, "g_message"))   # the other socket joined too
         self.assertTrue(alice.emit("g_remove", {"group": gid, "uid": self.uid(alice, BOB)}, callback=True)["ok"])
         for c in (bob_phone, bob_laptop):
             got = self.events(c)
             self.assertIn(("g_gone", {"group": gid, "reason": "removed"}), got)
-        alice.emit("g_send", {"group": gid, "body": SECRET}, callback=True)
+        g_send(alice, gid)
         alice.emit("g_typing", {"group": gid})
         for c in (bob_phone, bob_laptop):
             self.assertNotIn(SECRET, json.dumps(self.events(c)))
         # and a reconnect doesn't put him back
         again = self.client(BOB)
-        alice.emit("g_send", {"group": gid, "body": SECRET}, callback=True)
+        g_send(alice, gid)
         self.assertEqual(self.events(again, "g_message"), [])
         self.assertIn("Bob was removed".lower(), " ".join(self.system_lines(alice, gid)).lower())
 
@@ -353,7 +355,8 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual([m["owner"] for m in info["members"]], [True, False])
         self.assertEqual(alice.emit("g_info", {"group": gid}, callback=True)["error"], "not_found")
         lines = self.system_lines(bob, gid)
-        self.assertIn("alice created the group", lines)
+        # Bob's history starts when he joined (Phase E2): not the "created" line
+        self.assertNotIn("alice created the group", lines)
         self.assertIn("bob joined", lines)
         self.assertIn("alice renamed the group to \u201cRenamed\u201d", lines)
         self.assertIn("alice left", lines)
@@ -362,7 +365,7 @@ class GroupsTest(unittest.TestCase):
         # system lines can't be reacted to, reported or replied to
         sys_id = next(m["id"] for m in bob.emit("g_history", {"group": gid}, callback=True)["messages"]
                       if m["kind"] == "system")
-        self.assertFalse(carol.emit("g_react", {"group": gid, "id": sys_id, "emoji": "❤️"}, callback=True)["ok"])
+        self.assertFalse(g_react(carol, gid, sys_id)["ok"])
         self.assertFalse(carol.emit("g_report", {"group": gid, "id": sys_id}, callback=True)["ok"])
 
     def test_last_member_leaving_deletes_everything(self):
@@ -403,7 +406,8 @@ class GroupsTest(unittest.TestCase):
         self.assertTrue(admin.emit("admin_remove_user", {"login": BOB}, callback=True)["ok"])
         info = alice.emit("g_info", {"group": gid}, callback=True)
         self.assertEqual([m["name"] for m in info["members"]], ["alice"])
-        self.assertIn("bob was removed", self.system_lines(alice, gid))
+        # the watchdog thread may be the one that takes Bob out: wait for its line
+        self.assertTrue(self.wait(lambda: "bob was removed" in self.system_lines(alice, gid)))
         db = sqlite3.connect(self.cfg.db_path)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM group_invites WHERE invitee_login = ?", (BOB,)).fetchone()[0], 0)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM group_members WHERE login = ?", (BOB,)).fetchone()[0], 0)
@@ -414,7 +418,7 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(len(alice.emit("g_info", {"group": gid}, callback=True)["members"]), 2)
         (self.tmp / "allowlist.txt").write_text(f"{ALICE}\n{CAROL}\n{MALLORY}\n")
         self.assertEqual(len(alice.emit("g_info", {"group": gid}, callback=True)["members"]), 1)
-        alice.emit("g_send", {"group": gid, "body": "anyone?"}, callback=True)
+        g_send(alice, gid)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM group_members WHERE login = ?", (DAVE,)).fetchone()[0], 0)
         self.assertIn("dave was removed", self.system_lines(alice, gid))
 
@@ -481,7 +485,7 @@ class GroupsTest(unittest.TestCase):
         raw.commit()
         self.app, self.sio = create_app(self.cfg)   # restart
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 9)
         self.assertTrue(self.wait(lambda: not old.exists()))
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
         self.assertEqual(self.get(ALICE, "/a/att1").status_code, 404)
@@ -490,10 +494,12 @@ class GroupsTest(unittest.TestCase):
         alice, bob = self.client(ALICE), self.client(BOB)
         gid = self.create(alice, invite=(BOB,))
         self.accept(bob)
-        mid = alice.emit("g_send", {"group": gid, "body": "hey"}, callback=True)["id"]
+        mid = g_send(alice, gid)["id"]
         g = next(x for x in bob.emit("g_list", callback=True)["groups"] if x["id"] == gid)
         self.assertTrue(g["unread"])
-        self.assertEqual(g["last"]["body"], "hey")
+        self.assertEqual(g["last"]["body"], "")            # encrypted: the phone decrypts its preview
+        self.assertEqual(g["last"]["data"], {"type": "text"})
+        self.assertEqual(g["last"]["envelope"]["v"], 2)
         self.assertTrue(bob.emit("g_seen", {"group": gid, "id": mid}, callback=True)["ok"])
         self.assertFalse(next(x for x in bob.emit("g_list", callback=True)["groups"] if x["id"] == gid)["unread"])
         seen = alice.emit("g_history", {"group": gid}, callback=True)["seen"]
@@ -508,7 +514,7 @@ class GroupsTest(unittest.TestCase):
         gid = self.create(alice, invite=(BOB,))
         self.assertTrue(self.wait(lambda: [k for _, k in self.captured] == ["invite"]))
         self.accept(bob)
-        alice.emit("g_send", {"group": gid, "body": SECRET}, callback=True)
+        g_send(alice, gid)
         self.assertTrue(self.wait(lambda: [k for _, k in self.captured] == ["invite", "chat"]))
         for payload, kind in self.captured:
             data = json.loads(payload)

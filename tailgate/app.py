@@ -126,7 +126,7 @@ def create_app(cfg: Config):
         app,
         async_mode="threading",
         cors_allowed_origins=cfg.public_origins or None,
-        max_http_buffer_size=96 * 1024,   # a 64 KB encrypted DM envelope plus framing
+        max_http_buffer_size=128 * 1024,   # a 76 KB encrypted group envelope (64 KB in DMs) plus framing
         logger=False,
         engineio_logger=False,
     )
@@ -515,7 +515,7 @@ def create_app(cfg: Config):
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
         also_removed=lambda login: (grp.on_user_removed(login), e2ee.on_user_removed(login)),
-        check_envelope=lambda env, conv, sender, other: e2ee.check_dm_envelope(env, conv, sender, other),
+        check_envelope=lambda env, conv, sender, other, **kw: e2ee.check_dm_envelope(env, conv, sender, other, **kw),
         group_delete_message=lambda msg_id: grp.delete_reported(msg_id),
         admin_nudge=admin_nudge,
         call_blocked=lambda a, b: calls.on_block(a, b),
@@ -533,13 +533,17 @@ def create_app(cfg: Config):
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
         admin_nudge=admin_nudge,
+        check_envelope=lambda env, gid, sender, scope, target: e2ee.check_group_envelope(
+            env, gid, sender, scope=scope, target=target),
+        devices_of=lambda login: {r["device_id"] for r in db.dev_for([login])},
+        trim=e2eemod.trim,
     ))
 
     # ---- end-to-end encryption: the public key directory ----------------------
 
     e2ee = e2eemod.install(socketio, cfg, db, allow, SimpleNamespace(
         current_login=current_login, presence=presence, uid=uid, now_ms=now_ms,
-        dm=dm, conversations_of=dm.conversations_of,
+        dm=dm, conversations_of=dm.conversations_of, group_member=grp.member,
     ))
 
     # ---- 1:1 voice calls ---------------------------------------------------

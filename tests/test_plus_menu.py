@@ -2,8 +2,12 @@
 
 Run from the repo root:  .venv/bin/python -m unittest discover -s tests -v
 
-Covers the server-side rules (validation, one vote per person, creator-only
-close, server-made dice, clamped fuse times, metadata stripping) and, above
+Covers the server-side rules (since Phase E2 polls, plans, votes and
+reactions are end-to-end encrypted: plaintext refused, ONE encrypted vote per
+person replaced on re-vote, creator-only close, closed polls and non-polls
+refuse votes, server-made dice, clamped fuse times, metadata stripping;
+validating what's inside a poll is the phones' job, see
+tests/js/e2ee_v2.test.js) and, above
 all, forged requests: someone who isn't in a DM can't read, vote in, answer,
 close, post to or download anything from it. Pushes stay zero-content.
 """
@@ -13,12 +17,13 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from e2ee_helpers import envelope, rand_id, register
+from e2ee_helpers import dm_enc, envelope, g_post, g_send, g_vote, rand_id, register
 from tailgate import extras, push as pushmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -69,6 +74,7 @@ class PlusMenuTest(unittest.TestCase):
         self.push = pushmod.LAST_INSTANCE
         self.push.send_func = lambda sub, payload, kind: self.captured.append((sub["endpoint"], payload, kind))
         self.http = self.app.test_client()
+        self.devs: dict[str, dict] = {}
         self.make_group()
 
     def tearDown(self):
@@ -80,6 +86,11 @@ class PlusMenuTest(unittest.TestCase):
         c = self.sio.test_client(self.app, headers={"Tailscale-User-Login": login, "Origin": ORIGIN})
         self.assertTrue(c.is_connected())
         self.assertTrue(c.emit("agree_rules", {"version": self.cfg.rules_version}, callback=True)["ok"])
+        # one encryption device per person, shared by their test sockets
+        if login not in self.devs:
+            self.devs[login] = register(c)
+        c.e2ee_dev = self.devs[login]
+        c.get_received()
         return c
 
     def open_dm(self, a, b_name):
@@ -131,57 +142,61 @@ class PlusMenuTest(unittest.TestCase):
 
     def test_poll_rules(self):
         alice, bob = self.client(ALICE), self.client(BOB)
-        bad = [{"type": "poll", "question": "", "options": ["a", "b"]},
-               {"type": "poll", "question": "q", "options": ["a"]},
-               {"type": "poll", "question": "q", "options": list("abcdefg")},
-               {"type": "poll", "question": "q", "options": ["a", "a"]},
-               {"type": "poll", "question": "x" * 201, "options": ["a", "b"]},
-               {"type": "poll", "question": "q", "options": ["a", "y" * 81]},
-               {"type": "nope"}]
-        for d in bad:
-            self.assertFalse(self.g(alice, "post", d, callback=True)["ok"], d)
-        r = self.g(alice, "post", {"type": "poll", "question": "Pizza?", "options": ["Yes", "No", "Maybe"]}, callback=True)
-        self.assertTrue(r["ok"])
+        # plaintext polls and plans are refused: only envelopes are accepted
+        for d in ({"type": "poll", "question": SECRET, "options": ["a", "b"]},
+                  {"type": "plan", "title": SECRET}, {"type": "nope"}):
+            r = self.g(alice, "post", d)
+            self.assertFalse(r["ok"], d)
+        self.assertEqual(self.g(alice, "post", {"type": "poll", "question": "q", "options": ["a", "b"]})["error"],
+                         "encryption_required")
+        r = g_post(alice, self.gid, "poll")
+        self.assertTrue(r["ok"], r)
         pid = r["id"]
-        # single choice: a second vote replaces the first
-        self.assertTrue(self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)["ok"])
-        self.assertTrue(self.g(bob, "vote", {"id": pid, "choice": 2}, callback=True)["ok"])
-        self.assertFalse(self.g(bob, "vote", {"id": pid, "choice": 3}, callback=True)["ok"])
-        self.assertFalse(self.g(bob, "vote", {"id": pid, "choice": "0"}, callback=True)["ok"])
-        votes = self.events(alice, "g_votes")[-1]["votes"]
-        self.assertEqual(list(votes), ["2"])
-        self.assertEqual(len(votes["2"]), 1)
-        self.assertNotIn(BOB, json.dumps(votes))   # opaque ids, never logins
+        # plaintext votes are refused too
+        self.assertEqual(self.g(bob, "vote", {"id": pid, "choice": 0})["error"], "encryption_required")
+        self.assertEqual(self.g(bob, "vote", {"target": pid, "choice": 0})["error"], "encryption_required")
+        # one encrypted vote per person: a second one replaces the first
+        self.assertTrue(g_vote(bob, self.gid, pid)["ok"])
+        self.assertTrue(g_vote(bob, self.gid, pid)["ok"])
+        self.assertTrue(g_vote(alice, self.gid, pid)["ok"])
+        db = sqlite3.connect(self.cfg.db_path)
+        self.assertEqual(sorted(r[0] for r in db.execute("SELECT login FROM g_enc_extras WHERE kind = 'vote'")),
+                         [ALICE, BOB])
+        live = self.events(alice, "g_extra")[-1]
+        self.assertEqual((live["id"], live["kind"]), (pid, "vote"))
+        self.assertNotIn(BOB, json.dumps(live))   # opaque ids, never logins
         # only the creator can close it; then nobody can vote
-        self.assertEqual(self.g(bob, "poll_close", {"id": pid}, callback=True)["error"], "forbidden")
-        self.assertTrue(self.g(alice, "poll_close", {"id": pid}, callback=True)["ok"])
-        self.assertEqual(self.g(bob, "vote", {"id": pid, "choice": 1}, callback=True)["error"], "closed")
-        # votes come with the history too
+        self.assertEqual(self.g(bob, "poll_close", {"id": pid})["error"], "forbidden")
+        self.assertTrue(self.g(alice, "poll_close", {"id": pid})["ok"])
+        self.assertEqual(g_vote(bob, self.gid, pid)["error"], "closed")
+        # the encrypted votes come with the history, one per voter
         msg = next(m for m in self.history() if m["id"] == pid)
-        self.assertTrue(msg["data"]["closed"])
-        self.assertEqual(list(msg["votes"]), ["2"])
+        self.assertEqual(msg["data"], {"type": "poll", "closed": True})
+        self.assertEqual(len(msg["sealed_votes"]), 2)
+        self.assertEqual({v["envelope"]["v"] for v in msg["sealed_votes"]}, {2})
 
     def test_multi_poll_and_plan(self):
         alice, bob = self.client(ALICE), self.client(BOB)
-        pid = self.g(alice, "post", {"type": "poll", "question": "Days?", "options": ["Fri", "Sat"], "multi": True},
-                         callback=True)["id"]
-        self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)
-        self.g(bob, "vote", {"id": pid, "choice": 1}, callback=True)
-        self.assertEqual(sorted(self.events(alice, "g_votes")[-1]["votes"]), ["0", "1"])
-        self.g(bob, "vote", {"id": pid, "choice": 0}, callback=True)   # toggles off
-        self.assertEqual(sorted(self.events(alice, "g_votes")[-1]["votes"]), ["1"])
-
-        self.assertFalse(self.g(alice, "post", {"type": "plan", "title": "Bowling", "when": "tomorrow"}, callback=True)["ok"])
-        r = self.g(alice, "post", {"type": "plan", "title": "Bowling", "when": "2026-12-20T19:30", "place": "Lanes"},
-                       callback=True)
+        r = g_post(alice, self.gid, "plan")
         self.assertTrue(r["ok"])
-        self.assertTrue(self.g(bob, "vote", {"id": r["id"], "choice": "in"}, callback=True)["ok"])
-        self.assertTrue(self.g(bob, "vote", {"id": r["id"], "choice": "out"}, callback=True)["ok"])
-        self.assertFalse(self.g(bob, "vote", {"id": r["id"], "choice": "yes"}, callback=True)["ok"])
-        self.assertEqual(list(self.events(alice, "g_votes")[-1]["votes"]), ["out"])
-        # plans and dice aren't votable as polls and vice versa
-        did = self.g(alice, "post", {"type": "dice", "dice": "d6"}, callback=True)["id"]
-        self.assertEqual(self.g(bob, "vote", {"id": did, "choice": 0}, callback=True)["error"], "not_votable")
+        self.assertTrue(g_vote(bob, self.gid, r["id"])["ok"])
+        # text, dice and system lines aren't votable
+        tid = g_send(alice, self.gid)["id"]
+        did = self.g(alice, "post", {"type": "dice", "dice": "d6"})["id"]
+        self.assertEqual(g_vote(bob, self.gid, tid)["error"], "not_votable")
+        self.assertEqual(g_vote(bob, self.gid, did)["error"], "not_votable")
+        # a vote's target must be a message of THIS group
+        self.assertEqual(g_vote(bob, self.gid, "A" * 12)["error"], "not_found")
+        # and the envelope must name that target and this group
+        bad = g_send(bob, self.gid, event="g_vote", scope="vote", target=tid)
+        self.assertEqual(bad["error"], "not_votable")
+        from e2ee_helpers import envelope_v2, group_devices
+        env = envelope_v2("vote", self.gid, self.devs[BOB]["device_id"], group_devices(bob, self.gid), group=True,
+                          target=tid)
+        self.assertEqual(self.g(bob, "vote", {"target": r["id"], "envelope": env})["error"], "wrong_target")
+        env = envelope_v2("react", self.gid, self.devs[BOB]["device_id"], group_devices(bob, self.gid), group=True,
+                          target=r["id"])
+        self.assertEqual(self.g(bob, "vote", {"target": r["id"], "envelope": env})["error"], "bad_envelope")
 
     def test_dice_is_server_made(self):
         alice = self.client(ALICE)
@@ -211,17 +226,17 @@ class PlusMenuTest(unittest.TestCase):
         alice = self.client(ALICE)
         life = self.cfg.message_lifetime_seconds
         for asked, expect in ((1, 60), (600, 600), (10 ** 9, life)):
-            self.assertTrue(self.g(alice, "send", {"body": "boom", "fuse": asked}, callback=True)["ok"])
+            self.assertTrue(g_send(alice, self.gid, fuse=asked)["ok"])
             m = self.events(alice, "g_message")[-1]
             self.assertEqual((m["expires_at"] - m["created_at"]) // 1000, expect)
-            self.assertEqual(m["data"], {"fuse": expect})
-        self.assertFalse(self.g(alice, "send", {"body": "x", "fuse": "soon"}, callback=True)["ok"])
+            self.assertEqual(m["data"], {"type": "text", "fuse": expect})
+        self.assertFalse(g_send(alice, self.gid, fuse="soon")["ok"])
         # it's deleted on time: with the floor lowered for the test, a 1 s fuse
         # is gone within a few seconds, without waiting for the regular sweep
         old = extras.FUSE_MIN_S
         extras.FUSE_MIN_S = 1
         try:
-            r = self.g(alice, "send", {"body": "quick", "fuse": 1}, callback=True)
+            r = g_send(alice, self.gid, fuse=1)
             end = time.time() + 8
             removed = []
             while time.time() < end and r["id"] not in removed:
@@ -325,14 +340,16 @@ class PlusMenuTest(unittest.TestCase):
     def test_dm_types_and_forged_access(self):
         alice, bob, mallory = self.client(ALICE), self.client(BOB), self.client(MALLORY)
         conv = self.open_dm(alice, "bob")
-        poll = alice.emit("dm_post", {"conv": conv, "type": "poll", "question": SECRET, "options": ["a", "b"]},
-                          callback=True)
-        self.assertTrue(poll["ok"])
-        plan = alice.emit("dm_post", {"conv": conv, "type": "plan", "title": SECRET}, callback=True)
+        # polls and plans are end-to-end encrypted (Phase E2): plaintext is refused
+        for d in ({"type": "poll", "question": SECRET, "options": ["a", "b"]}, {"type": "plan", "title": SECRET}):
+            self.assertEqual(alice.emit("dm_post", {"conv": conv, **d}, callback=True)["error"], "encryption_required")
+        poll = dm_enc(alice, conv, event="dm_post", type="poll")
+        self.assertTrue(poll["ok"], poll)
+        plan = dm_enc(alice, conv, event="dm_post", type="plan")
         self.assertTrue(plan["ok"])
         dice = alice.emit("dm_post", {"conv": conv, "type": "dice", "dice": "2d6"}, callback=True)
         self.assertTrue(dice["ok"])
-        a_dev, b_dev = register(alice), register(bob)   # DM text is end-to-end encrypted (Phase E1)
+        a_dev, b_dev = self.devs[ALICE], self.devs[BOB]   # DM text is end-to-end encrypted (Phase E1)
         env = envelope(conv, a_dev["device_id"], [a_dev["device_id"], b_dev["device_id"]])
         self.assertTrue(alice.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)["ok"])
         r = self.attach(ALICE, png_with_gps(), conv=conv)
@@ -343,11 +360,16 @@ class PlusMenuTest(unittest.TestCase):
         hist = bob.emit("dm_history", {"conv": conv}, callback=True)
         self.assertTrue(hist["ok"])
         kinds = [m["kind"] for m in hist["messages"]]
-        self.assertEqual(kinds, ["poll", "plan", "dice", "enc", "photo", "file"])
+        self.assertEqual(kinds, ["enc", "enc", "dice", "enc", "photo", "file"])
+        self.assertEqual([m["data"].get("type") for m in hist["messages"] if m["kind"] == "enc"],
+                         ["poll", "plan", "text"])
         att_ids = [m["data"]["att"] for m in hist["messages"] if m["kind"] in ("photo", "file")]
         # Bob (participant) can vote, answer and download
-        self.assertTrue(bob.emit("dm_vote", {"conv": conv, "id": poll["id"], "choice": 1}, callback=True)["ok"])
-        self.assertTrue(bob.emit("dm_vote", {"conv": conv, "id": plan["id"], "choice": "maybe"}, callback=True)["ok"])
+        self.assertEqual(bob.emit("dm_vote", {"conv": conv, "id": poll["id"], "choice": 1}, callback=True)["error"],
+                         "encryption_required")
+        self.assertTrue(dm_enc(bob, conv, event="dm_vote", scope="vote", target=poll["id"])["ok"])
+        self.assertTrue(dm_enc(bob, conv, event="dm_vote", scope="vote", target=plan["id"])["ok"])
+        self.assertTrue(dm_enc(bob, conv, event="dm_react", scope="react", target=dice["id"])["ok"])
         for a in att_ids:
             self.assertEqual(self.http.get("/a/" + a, headers={"Tailscale-User-Login": BOB}).status_code, 200)
         self.assertEqual(bob.emit("dm_poll_close", {"conv": conv, "id": poll["id"]}, callback=True)["error"], "forbidden")
@@ -355,8 +377,10 @@ class PlusMenuTest(unittest.TestCase):
         # Mallory: allowed in the app, not in this conversation
         nf = "not_found"
         self.assertEqual(mallory.emit("dm_history", {"conv": conv}, callback=True)["error"], nf)
-        self.assertEqual(mallory.emit("dm_vote", {"conv": conv, "id": poll["id"], "choice": 0}, callback=True)["error"], nf)
-        self.assertEqual(mallory.emit("dm_vote", {"conv": conv, "id": plan["id"], "choice": "in"}, callback=True)["error"], nf)
+        mal_env = {"target": poll["id"], "envelope": env}
+        self.assertEqual(mallory.emit("dm_vote", {"conv": conv, **mal_env}, callback=True)["error"], nf)
+        self.assertEqual(mallory.emit("dm_react", {"conv": conv, **mal_env}, callback=True)["error"], nf)
+        self.assertEqual(mallory.emit("keys_for", {"conv": conv}, callback=True)["error"], nf)
         self.assertEqual(mallory.emit("dm_poll_close", {"conv": conv, "id": poll["id"]}, callback=True)["error"], nf)
         self.assertEqual(mallory.emit("dm_post", {"conv": conv, "type": "dice", "dice": "d6"}, callback=True)["error"], nf)
         self.assertEqual(mallory.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)["error"], nf)
@@ -368,13 +392,13 @@ class PlusMenuTest(unittest.TestCase):
         r = self.attach(MALLORY, b"spam", name="x.txt", conv=conv)
         self.assertEqual(r.status_code, 404)
         # a group vote with a DM message id doesn't reach DMs either (Mallory isn't in the group: not_found)
-        self.assertEqual(self.g(mallory, "vote", {"id": poll["id"], "choice": 0})["error"], "not_found")
+        self.assertEqual(self.g(mallory, "vote", {"target": poll["id"], "envelope": env})["error"], "not_found")
         # and nothing from the DM was ever sent to Mallory's socket
         everything = json.dumps([e.get("args") for e in mallory.get_received()])
         self.assertNotIn(SECRET, everything)
         self.assertNotIn(conv, everything)
         # also not after the votes: Alice sees them, Mallory doesn't
-        self.assertTrue(self.events(alice, "dm_votes"))
+        self.assertTrue(self.events(alice, "dm_extra"))
 
     def test_blocked_dm_refuses_attachments(self):
         alice, bob = self.client(ALICE), self.client(BOB)
@@ -395,8 +419,8 @@ class PlusMenuTest(unittest.TestCase):
         bob.emit("push_prefs", {"chat": True}, callback=True)
         bob.emit("visibility", {"visible": False})
         conv = self.open_dm(alice, "bob")
-        self.g(alice, "post", {"type": "poll", "question": SECRET, "options": ["a", "b"]}, callback=True)
-        alice.emit("dm_post", {"conv": conv, "type": "plan", "title": SECRET, "place": SECRET}, callback=True)
+        self.assertTrue(g_post(alice, self.gid, "poll")["ok"])
+        self.assertTrue(dm_enc(alice, conv, event="dm_post", type="plan")["ok"])
         end = time.time() + 5
         while len(self.captured) < 2 and time.time() < end:
             time.sleep(0.05)

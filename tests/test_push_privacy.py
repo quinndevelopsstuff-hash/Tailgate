@@ -21,7 +21,7 @@ from pathlib import Path
 from tailgate.config import Config
 from tailgate.app import create_app
 from tailgate import push as pushmod
-from e2ee_helpers import envelope, register
+from e2ee_helpers import device_of, envelope, g_send, register
 
 ORIGIN = "https://tailgate.test"
 SENDER = "sender.person@example.com"
@@ -103,7 +103,8 @@ class PushPrivacyTest(unittest.TestCase):
         env = envelope(conv_id, s_dev["device_id"], [s_dev["device_id"], r_dev["device_id"]], ciphertext=TEXT_DM.encode())
         self.assertTrue(sender.emit("dm_send", {"conv": conv_id, "envelope": env}, callback=True)["ok"])
         gid = self.group_with(sender, recipient)   # the invite itself pushes too
-        self.assertTrue(sender.emit("g_send", {"group": gid, "body": TEXT_CHAT}, callback=True)["ok"])
+        sender.e2ee_dev, recipient.e2ee_dev = s_dev, r_dev   # group text is end-to-end encrypted too (Phase E2)
+        self.assertTrue(g_send(sender, gid, ciphertext=TEXT_CHAT.encode())["ok"])
 
         http = self.app.test_client()
         hdrs = {"Tailscale-User-Login": SENDER, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": FILENAME}
@@ -138,7 +139,9 @@ class PushPrivacyTest(unittest.TestCase):
         recipient.emit("push_subscribe", {"endpoint": ENDPOINT, "keys": {"p256dh": "B" * 87, "auth": "A" * 22}}, callback=True)
         recipient.emit("push_prefs", {"chat": True}, callback=True)
         gid = self.group_with(sender, recipient)   # visible while accepting: no invite push
-        send = lambda body: sender.emit("g_send", {"group": gid, "body": body}, callback=True)
+        device_of(sender), device_of(recipient)   # group text is end-to-end encrypted (Phase E2)
+        def send(body):   # random-looking bytes padded past the 16-byte tag
+            self.assertTrue(g_send(sender, gid, ciphertext=body.encode() + b"=" * 24)["ok"])
         # recipient has the app open and visible: no push
         send("hello")
         time.sleep(0.4)

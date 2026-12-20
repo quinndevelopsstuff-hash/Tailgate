@@ -35,6 +35,8 @@
   const dec = new TextDecoder("utf-8", { fatal: true });
   const WRAP_INFO = enc.encode("orbit/v1/wrap");
   const SIG_TAG = enc.encode("orbit/v1/sig");
+  const WRAP_INFO_V2 = enc.encode("orbit/v2/wrap");
+  const SIG_TAG_V2 = enc.encode("orbit/v2/sig");
 
   // ---------- encoding ----------
   function b64e(bytes) {
@@ -112,18 +114,18 @@
   }
 
   // ---------- envelope ----------
-  async function sigDigest(aadB, nonce, ct, recipients) {
+  async function sigDigest(aadB, nonce, ct, recipients, tag) {
     const sorted = recipients.slice().sort((a, b) => (a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0));
-    const parts = [lp(SIG_TAG), lp(aadB), lp(nonce), lp(ct), u32(sorted.length)];
+    const parts = [lp(tag || SIG_TAG), lp(aadB), lp(nonce), lp(ct), u32(sorted.length)];
     for (const r of sorted) {
       parts.push(lp(enc.encode(r.device_id)), lp(b64d(r.eph_pub, 32)), lp(b64d(r.wrap_nonce, 12)), lp(b64d(r.wrapped, 48)));
     }
     return new Uint8Array(await subtle.digest("SHA-256", concat(...parts)));
   }
 
-  async function kekFor(shared, ephPub, recipientPub, usage) {
+  async function kekFor(shared, ephPub, recipientPub, usage, info) {
     const ikm = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: concat(ephPub, recipientPub), info: WRAP_INFO },
+    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: concat(ephPub, recipientPub), info: info || WRAP_INFO },
       ikm, { name: "AES-GCM", length: 256 }, false, [usage]);
   }
 
@@ -135,6 +137,11 @@
       v: 1, scope: "dm", conv, sender_device: sender.deviceId,
       client_id: opts.clientId || b64e(getRandom(16)), ts: opts.ts || Date.now(),
     }));
+    return seal(1, aadB, sender, recipients, plain);
+  }
+
+  async function seal(v, aadB, sender, recipients, plain) {
+    const wrapInfo = v === 2 ? WRAP_INFO_V2 : WRAP_INFO, sigTag = v === 2 ? SIG_TAG_V2 : SIG_TAG;
     const msgKeyBytes = getRandom(32);
     const nonce = getRandom(12);
     const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
@@ -146,15 +153,37 @@
       const eph = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
       const ephPub = await raw(eph.publicKey);
       const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: rKey }, eph.privateKey, 256));
-      const kek = await kekFor(shared, ephPub, rPub, "encrypt");
+      const kek = await kekFor(shared, ephPub, rPub, "encrypt", wrapInfo);
       const wrapNonce = getRandom(12);
       const wrapped = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: wrapNonce, additionalData: enc.encode(r.device_id) }, kek, msgKeyBytes));
       out.push({ device_id: r.device_id, eph_pub: b64e(ephPub), wrap_nonce: b64e(wrapNonce), wrapped: b64e(wrapped) });
     }
     msgKeyBytes.fill(0);
-    const digest = await sigDigest(aadB, nonce, ct, out);
+    const digest = await sigDigest(aadB, nonce, ct, out, sigTag);
     const sig = new Uint8Array(await subtle.sign({ name: "Ed25519" }, sender.edPriv, digest));
-    return { v: 1, aad: b64e(aadB), nonce: b64e(nonce), ciphertext: b64e(ct), recipients: out, sig: b64e(sig) };
+    return { v, aad: b64e(aadB), nonce: b64e(nonce), ciphertext: b64e(ct), recipients: out, sig: b64e(sig) };
+  }
+
+  // ---------- envelope v2 (Phase E2) ----------
+  // v1's structure with a wider aad:
+  //   {v:2, scope, conv | group, sender_device, client_id, ts, target?}
+  //   scope "dm" | "group" for messages, "vote" | "react" for votes and
+  //   reactions; exactly one of conv (a DM) / group; target = the server
+  //   message id a vote or reaction belongs to (only for those).
+  // Domain-separated from v1: HKDF info "orbit/v2/wrap", signature tag
+  // "orbit/v2/sig". The plaintext is strict JSON by kind (validatePlain).
+  // chat: { conv } or { group }. opts: { target, clientId, ts }.
+  async function encryptV2(scope, chat, sender, recipients, plain, opts) {
+    opts = opts || {};
+    const aad = { v: 2, scope };
+    if (chat.group) aad.group = chat.group; else aad.conv = chat.conv;
+    aad.sender_device = sender.deviceId;
+    aad.client_id = opts.clientId || b64e(getRandom(16));
+    aad.ts = opts.ts || Date.now();
+    if (scope === "vote" || scope === "react") aad.target = opts.target;
+    const err = validatePlain(plain, scope, opts.limits);
+    if (err) throw new Error("invalid plaintext: " + err);
+    return seal(2, enc.encode(JSON.stringify(aad)), sender, recipients, plain);
   }
 
   // me: { deviceId, xPriv, xPub (b64url) }. senderKeys: Map device_id ->
@@ -201,6 +230,178 @@
     }
   }
 
+  // Decrypt v1 (DM text, E1) or v2. expect: { scope: "dm"|"group"|"vote"|"react",
+  // conv | group: where it arrived, target: the message a vote/reaction is
+  // attached to, kind: the type the server says it is (messages only),
+  // limits }. seenKey: the identity the replay check binds a client_id to
+  // (the server message id, or "vote:<target>:<author>").
+  // Returns {ok:true, plain, aad} or {ok:false, reason}. Never throws.
+  async function openEnvelope(env, expect, me, senderKeys, seen, seenKey) {
+    try {
+      if (!env || (env.v !== 1 && env.v !== 2) || !Array.isArray(env.recipients)) return { ok: false, reason: "shape" };
+      const v = env.v;
+      const aadB = b64d(env.aad);
+      const aad = JSON.parse(dec.decode(aadB));
+      if (!aad || aad.v !== v || typeof aad.client_id !== "string" || typeof aad.sender_device !== "string") return { ok: false, reason: "shape" };
+      const edPub = senderKeys.get(aad.sender_device);
+      if (!edPub) return { ok: false, reason: "unknown_sender" };
+      const nonce = b64d(env.nonce, 12), ct = b64d(env.ciphertext);
+      // 1. the signature, before anything is used
+      const vKey = await subtle.importKey("raw", b64d(edPub, 32), { name: "Ed25519" }, false, ["verify"]);
+      const digest = await sigDigest(aadB, nonce, ct, env.recipients, v === 2 ? SIG_TAG_V2 : SIG_TAG);
+      if (!(await subtle.verify({ name: "Ed25519" }, vKey, b64d(env.sig, 64), digest))) return { ok: false, reason: "bad_signature" };
+      // 2. it was written for THIS place: scope, chat, target
+      const keys = Object.keys(aad).sort().join(",");
+      if (v === 1) {
+        if (expect.scope !== "dm" || aad.scope !== "dm" || keys !== "client_id,conv,scope,sender_device,ts,v") return { ok: false, reason: "wrong_scope" };
+      } else {
+        const chatKey = expect.group ? "group" : "conv";
+        const targeted = expect.scope === "vote" || expect.scope === "react";
+        const want = ["client_id", chatKey, "scope", "sender_device", "ts", "v"].concat(targeted ? ["target"] : []).sort().join(",");
+        if (aad.scope !== expect.scope || keys !== want) return { ok: false, reason: "wrong_scope" };
+        if (targeted && aad.target !== expect.target) return { ok: false, reason: "wrong_target" };
+      }
+      const chatKey = expect.group ? "group" : "conv";
+      if (aad[chatKey] !== (expect.group || expect.conv)) return { ok: false, reason: "wrong_conversation" };
+      if (typeof aad.ts !== "number" || !Number.isInteger(aad.ts)) return { ok: false, reason: "shape" };
+      // 3. no replays: one client_id, one message (or one vote slot)
+      const prev = seen.get(aad.client_id);
+      if (prev !== undefined && prev !== seenKey) return { ok: false, reason: "duplicate" };
+      // 4. unwrap our copy of the message key, then the message
+      const mine = env.recipients.find((r) => r.device_id === me.deviceId);
+      if (!mine) return { ok: false, reason: "not_for_this_device" };
+      const ephPub = b64d(mine.eph_pub, 32), myPub = b64d(me.xPub, 32);
+      const ephKey = await subtle.importKey("raw", ephPub, { name: "X25519" }, false, []);
+      const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: ephKey }, me.xPriv, 256));
+      const kek = await kekFor(shared, ephPub, myPub, "decrypt", v === 2 ? WRAP_INFO_V2 : WRAP_INFO);
+      const msgKeyBytes = new Uint8Array(await subtle.decrypt(
+        { name: "AES-GCM", iv: b64d(mine.wrap_nonce, 12), additionalData: enc.encode(me.deviceId) }, kek, b64d(mine.wrapped, 48)));
+      const msgKey = await subtle.importKey("raw", msgKeyBytes, { name: "AES-GCM" }, false, ["decrypt"]);
+      msgKeyBytes.fill(0);
+      const pt = await subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aadB }, msgKey, ct);
+      let plain = JSON.parse(dec.decode(pt));
+      if (v === 1) {
+        // E1 DM text: {kind:"text", body, reply_to, fuse}
+        if (!plain || typeof plain !== "object" || plain.kind !== "text" || typeof plain.body !== "string") return { ok: false, reason: "shape" };
+        plain = { kind: "text", body: plain.body, reply_to: typeof plain.reply_to === "string" ? plain.reply_to : null };
+      } else if (validatePlain(plain, expect.scope, expect.limits)) {
+        return { ok: false, reason: "shape" };
+      }
+      if (expect.kind && plain.kind !== expect.kind) return { ok: false, reason: "wrong_kind" };
+      seen.set(aad.client_id, seenKey);
+      return { ok: true, plain, aad };
+    } catch (_e) {
+      return { ok: false, reason: "failed" };
+    }
+  }
+
+  // ---------- strict plaintexts (v2) ----------
+  // The same limits extras.py applies (lengths in code points, like Python).
+  const LIMITS = {
+    text: 2000, pollQuestion: 200, pollOption: 80, pollMin: 2, pollMax: 6, planTitle: 120, planPlace: 120,
+    // the app's fixed set (app.py REACTIONS): fire, joy, wow, heart, thumbs up, thumbs down
+    reactions: ["\uD83D\uDD25", "\uD83D\uDE02", "\uD83D\uDE2E", "\u2764\uFE0F", "\uD83D\uDC4D", "\uD83D\uDC4E"],
+  };
+  const PLAN_CHOICES = ["in", "maybe", "out"];
+  const WHEN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+  const CTRL = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
+  const cps = (s) => [...s].length;
+  const exactKeys = (o, keys) => !!o && typeof o === "object" && !Array.isArray(o) && Object.keys(o).sort().join(",") === keys.slice().sort().join(",");
+  // one line of text: a string, no control characters, trimmed, within the limit
+  function line(s, max, required) {
+    if (typeof s !== "string" || CTRL.test(s) || s !== s.trim() || /\s{2,}/.test(s)) return false;
+    return (!required || s.length > 0) && cps(s) <= max;
+  }
+  function validWhen(w) {
+    if (w === null) return true;
+    if (typeof w !== "string" || !WHEN.test(w)) return false;
+    const [d, t] = w.split("T"), [y, mo, da] = d.split("-").map(Number), [hh, mm] = t.split(":").map(Number);
+    const dt = new Date(Date.UTC(y, mo - 1, da, hh, mm));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === da && dt.getUTCHours() === hh && dt.getUTCMinutes() === mm;
+  }
+  // Returns null if valid, else a short reason. scope: "dm"|"group" (text,
+  // poll, plan), "vote" or "react".
+  function validatePlain(p, scope, limits) {
+    const L = Object.assign({}, LIMITS, limits || {});
+    if (!p || typeof p !== "object" || Array.isArray(p)) return "not_object";
+    if (scope === "vote") {
+      if (!exactKeys(p, ["kind", "choice"]) || p.kind !== "vote") return "keys";
+      const c = p.choice;
+      if (c === null || PLAN_CHOICES.includes(c)) return null;
+      if (!Array.isArray(c) || c.length > L.pollMax || !c.every((i) => Number.isInteger(i) && i >= 0 && i < L.pollMax)) return "choice";
+      return new Set(c).size === c.length ? null : "choice";
+    }
+    if (scope === "react") {
+      if (!exactKeys(p, ["kind", "emoji"]) || p.kind !== "react") return "keys";
+      return p.emoji === null || L.reactions.includes(p.emoji) ? null : "emoji";
+    }
+    if (scope !== "dm" && scope !== "group") return "scope";
+    if (p.kind === "text") {
+      if (!exactKeys(p, ["kind", "body", "reply_to"])) return "keys";
+      if (typeof p.body !== "string" || !p.body.trim() || cps(p.body) > L.text) return "body";
+      return p.reply_to === null || (typeof p.reply_to === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(p.reply_to)) ? null : "reply_to";
+    }
+    if (p.kind === "poll") {
+      if (!exactKeys(p, ["kind", "question", "options", "multi"])) return "keys";
+      if (!line(p.question, L.pollQuestion, true) || typeof p.multi !== "boolean") return "question";
+      const o = p.options;
+      if (!Array.isArray(o) || o.length < L.pollMin || o.length > L.pollMax || !o.every((x) => line(x, L.pollOption, true))) return "options";
+      return new Set(o.map((x) => x.toLowerCase())).size === o.length ? null : "duplicate_options";
+    }
+    if (p.kind === "plan") {
+      if (!exactKeys(p, ["kind", "title", "place", "when"])) return "keys";
+      if (!line(p.title, L.planTitle, true)) return "title";
+      if (p.place !== null && !line(p.place, L.planPlace, true)) return "place";
+      return validWhen(p.when) ? null : "when";
+    }
+    return "kind";
+  }
+  // Sending side: tidy free text the way extras.one_line does, then validate.
+  function oneLine(s) { return String(s == null ? "" : s).replace(new RegExp(CTRL.source, "g"), "").replace(/\s+/g, " ").trim(); }
+
+  // ---------- client-side tallies (Phase E2) ----------
+  // votes: [{author, ts, choice}] from envelopes that verified (signature by
+  // a device OF THAT AUTHOR, right chat, right target). Only the newest vote
+  // per author counts; a choice that doesn't fit the poll is ignored.
+  // poll: {kind:"poll", options, multi} or {kind:"plan"}.
+  // Returns {String(choice): [uids]}, the shape the chat view renders.
+  function tallyVotes(votes, poll) {
+    const newest = new Map();
+    for (const vt of votes) {
+      const prev = newest.get(vt.author);
+      if (!prev || vt.ts > prev.ts) newest.set(vt.author, vt);
+    }
+    const out = {};
+    const add = (c, uid) => { (out[String(c)] = out[String(c)] || []).push(uid); };
+    for (const [uid, vt] of newest) {
+      const c = vt.choice;
+      if (poll.kind === "plan") {
+        if (PLAN_CHOICES.includes(c)) add(c, uid);
+        continue;
+      }
+      if (!Array.isArray(c) || (!poll.multi && c.length > 1)) continue;
+      if (!c.every((i) => Number.isInteger(i) && i >= 0 && i < poll.options.length) || new Set(c).size !== c.length) continue;
+      for (const i of c) add(i, uid);
+    }
+    return out;
+  }
+  // reactions: [{author, ts, emoji}]; newest per author; null = removed.
+  // Returns {emoji: [uids]} in order of when each was set.
+  function tallyReactions(list, allowed) {
+    const ok = allowed || LIMITS.reactions;
+    const newest = new Map();
+    for (const r of list) {
+      const prev = newest.get(r.author);
+      if (!prev || r.ts > prev.ts) newest.set(r.author, r);
+    }
+    const out = {};
+    for (const r of [...newest.values()].sort((a, b) => a.ts - b.ts)) {
+      if (r.emoji === null || !ok.includes(r.emoji)) continue;
+      (out[r.emoji] = out[r.emoji] || []).push(r.author);
+    }
+    return out;
+  }
+
   // ---------- safety code ----------
   // SHA-256 over BOTH people's device Ed25519 public keys (32 bytes each),
   // sorted bytewise and concatenated. The first 30 bytes (240 bits) become
@@ -217,7 +418,10 @@
     return groups;
   }
 
-  const api = { supported, generateDevice, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes };
+  const api = {
+    supported, generateDevice, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
+    encryptV2, openEnvelope, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
+  };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.OrbitE2EE = api;
 })(typeof self !== "undefined" ? self : globalThis);

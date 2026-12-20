@@ -146,25 +146,30 @@ def install(socketio, cfg, db, allow, h):
         return {"id": row["r_id"], "expired": False, "author": h.uid(row["r_author"]),
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
-    def msg_payload(row, reactions=None, votes=None) -> dict:
+    def sealed(extras_of_msg, kind: str) -> list[dict]:
+        """[{author uid, envelope}]: one message's encrypted votes or reactions."""
+        return [{"author": h.uid(lg), "envelope": json.loads(env)} for lg, env in (extras_of_msg or {}).get(kind, [])]
+
+    def msg_payload(row, extras_of_msg=None) -> dict:
+        common = {"sealed_votes": sealed(extras_of_msg, "vote"), "sealed_reactions": sealed(extras_of_msg, "react")}
         if row["kind"] == "enc":
-            # end-to-end encrypted text: the stored envelope goes out as-is; the
-            # server knows no body and no reply target (both are inside it)
+            # end-to-end encrypted text, poll or plan: the stored envelope goes
+            # out as-is; the server knows no body and no reply target
             return {
                 "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
                 "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
                 "kind": "enc", "envelope": json.loads(row["body"]), "data": extras.loads(row["data"]),
                 "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
-                "reply_to": None, "reply": None, "reactions": h.rx_uids(reactions),
+                "reply_to": None, "reply": None, "reactions": {}, **common,
             }
-        return {
+        return {**common,
             "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
-            "kind": row["kind"], "data": extras.loads(row["data"]), "votes": h.rx_uids(votes),
+            "kind": row["kind"], "data": extras.loads(row["data"]), "votes": {},
             **({"opened": [h.uid(lg) for lg in db.viewonce_opened(row["conversation_id"], row["id"])]}
                if row["kind"] == "viewonce" else {}),
             "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
-            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": h.rx_uids(reactions),
+            "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": {},
         }
 
     def conv_header(conv, login: str) -> dict:
@@ -222,13 +227,14 @@ def install(socketio, cfg, db, allow, h):
             body, envelope = r["last_body"], None
             if r["last_kind"] == "enc":
                 body, envelope = "", json.loads(r["last_body"])   # the phone decrypts its own preview
+                data = extras.loads(r["last_data"])
             elif len(body) > PREVIEW_CHARS:
                 body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
             out.append({
                 "id": r["id"], "other": h.uid(r["other"]), "other_name": name_of(r["other"]),
                 "removed": not allow.is_allowed(r["other"]), "unread": bool(r["unread"]),
                 "last": {"id": r["last_id"], "author": h.uid(r["last_author"]), "body": body, "kind": r["last_kind"],
-                         **({"envelope": envelope} if envelope is not None else {}),
+                         **({"envelope": envelope, "data": data} if envelope is not None else {}),
                          "created_at": r["last_created"], "expires_at": r["last_expires"]},
             })
         return {"ok": True, "conversations": out}
@@ -278,11 +284,10 @@ def install(socketio, cfg, db, allow, h):
         if err:
             return {"ok": False, "error": err}
         join(login, conv["id"], sids=[request.sid])   # after the participant check
-        rx = db.dm_reactions_for(conv["id"])
-        votes = db.dm_votes_for(conv["id"])
+        ex = db.dm_extras_for(conv["id"])
         return {
             "ok": True, "conversation": conv_header(conv, login),
-            "messages": [msg_payload(r, rx.get(r["id"]), votes.get(r["id"])) for r in db.dm_history(conv["id"], cfg.history_limit)],
+            "messages": [msg_payload(r, ex.get(r["id"])) for r in db.dm_history(conv["id"], cfg.history_limit)],
             "seen_upto": db.dm_seen_upto(conv["id"], other),
         }
 
@@ -307,7 +312,7 @@ def install(socketio, cfg, db, allow, h):
         if not h.limiter.allow(login):   # the SAME budget as group chat
             return {"ok": False, "error": "rate_limited"}
         row = db.dm_add_message(conv["id"], login, text, fuse or cfg.message_lifetime_seconds, kind="enc",
-                                data=extras.dumps({"fuse": fuse}) if fuse else None)
+                                data=extras.dumps({"type": "text", **({"fuse": fuse} if fuse else {})}))
         if fuse:
             h.wake_sweeper()
         with typing_lock:
@@ -355,12 +360,26 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("dm_post")
     def on_dm_post(data):
-        """A poll, plan, or dice roll in a DM."""
+        """An encrypted poll or plan (Phase E2), or a dice roll (made on the
+        server, so it stays server-made plaintext)."""
         login, conv, other, err = participant(data, write=True)
         if err:
             return {"ok": False, "error": err}
+        kind = data.get("type")
+        if kind in ("poll", "plan"):
+            if "question" in data or "title" in data or "body" in data:
+                return {"ok": False, "error": "encryption_required"}
+            text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope="dm", allow_v1=False)
+            if err:
+                return {"ok": False, "error": err}
+            if not h.limiter.allow(login):
+                return {"ok": False, "error": "rate_limited"}
+            row = add_and_emit(conv, login, other, "enc", text, {"type": kind})
+            return {"ok": True, "id": row["id"]} if row is not None else {"ok": False, "error": "not_found"}
+        if kind != "dice":
+            return {"ok": False, "error": "bad_request"}
         try:
-            kind, body, payload = extras.build(data.get("type"), data)
+            kind, body, payload = extras.build(kind, data)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
         if not h.limiter.allow(login):
@@ -389,24 +408,35 @@ def install(socketio, cfg, db, allow, h):
         if conv is not None:
             emit_conv(conv, "dm_viewonce_opened", {"conv": conv_id, "id": msg_id, "opened": [h.uid(lg) for lg in logins]})
 
-    @socketio.on("dm_vote")
-    def on_dm_vote(data):
-        login, conv, _other, err = participant(data, write=True)
+    def put_extra(data, kind: str):
+        """dm_vote / dm_react: {conv, target, envelope}. ONE encrypted vote or
+        reaction per (message, person), replacing their last one; addressed
+        to both people's devices. The server can't read it."""
+        login, conv, other, err = participant(data, write=True)
         if err:
             return {"ok": False, "error": err}
-        msg_id = msg_id_arg(data)
-        if msg_id is None:
+        if "choice" in data or "emoji" in data:
+            return {"ok": False, "error": "encryption_required"}
+        target = msg_id_arg(data, "target")
+        if target is None:
             return {"ok": False, "error": "bad_request"}
+        text, err = h.check_envelope(data.get("envelope"), conv, login, other, scope=kind, target=target,
+                                     allow_v1=False)
+        if err:
+            return {"ok": False, "error": err}
         if not h.react_limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        try:
-            _row, votes, err = db.dm_vote(conv["id"], msg_id, login, extras.vote_checker(data.get("choice")))
-        except extras.Invalid as e:
-            return {"ok": False, "error": str(e)}
+        _row, err = db.dm_put_extra(conv["id"], target, login, kind, text,
+                                    extras.vote_target_check if kind == "vote" else extras.react_target_check)
         if err:
             return {"ok": False, "error": err}
-        emit_conv(conv, "dm_votes", {"conv": conv["id"], "id": msg_id, "votes": h.rx_uids(votes)})
+        emit_conv(conv, "dm_extra", {"conv": conv["id"], "id": target, "kind": kind, "author": h.uid(login),
+                                     "envelope": json.loads(text)})
         return {"ok": True}
+
+    @socketio.on("dm_vote")
+    def on_dm_vote(data):
+        return put_extra(data, "vote")
 
     @socketio.on("dm_poll_close")
     def on_dm_poll_close(data):
@@ -428,19 +458,7 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("dm_react")
     def on_dm_react(data):
-        login, conv, _other, err = participant(data, write=True)
-        if err:
-            return {"ok": False, "error": err}
-        msg_id = msg_id_arg(data)
-        if msg_id is None or data.get("emoji") not in h.reactions:
-            return {"ok": False, "error": "bad_request"}
-        if not h.react_limiter.allow(login):
-            return {"ok": False, "error": "rate_limited"}
-        reactions = db.dm_toggle_reaction(conv["id"], msg_id, login, data["emoji"])
-        if reactions is None:
-            return {"ok": False, "error": "not_found"}
-        emit_conv(conv, "dm_reactions", {"conv": conv["id"], "id": msg_id, "reactions": h.rx_uids(reactions)})
-        return {"ok": True}
+        return put_extra(data, "react")
 
     @socketio.on("dm_typing")
     def on_dm_typing(data):

@@ -30,7 +30,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from e2ee_helpers import b64, envelope, make_device, rand_id, register
+from e2ee_helpers import b64, dm_enc, envelope, make_device, rand_id, register
 from tailgate import db as dbmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -93,6 +93,7 @@ class E2EETest(unittest.TestCase):
         """Alice and Bob, each with one registered device, and their DM."""
         alice, bob = self.client(ALICE), self.client(BOB)
         a_dev, b_dev = register(alice), register(bob)
+        alice.e2ee_dev, bob.e2ee_dev = a_dev, b_dev
         conv = self.conv(alice, BOB)
         alice.get_received(), bob.get_received()
         return alice, bob, a_dev, b_dev, conv
@@ -268,9 +269,9 @@ class E2EETest(unittest.TestCase):
         r = alice.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)
         self.assertTrue(r["ok"], r)
         msg = self.received(bob, "dm_message")[0]
-        self.assertEqual(msg["data"], {"fuse": 600})   # server-visible, so it can delete on time
+        self.assertEqual(msg["data"], {"type": "text", "fuse": 600})   # server-visible, so it can delete on time
         self.assertLessEqual(msg["expires_at"] - msg["created_at"], 600 * 1000 + 50)
-        self.assertTrue(bob.emit("dm_react", {"conv": conv, "id": r["id"], "emoji": "❤️"}, callback=True)["ok"])
+        self.assertTrue(dm_enc(bob, conv, event="dm_react", scope="react", target=r["id"])["ok"])
         self.assertTrue(bob.emit("dm_seen", {"conv": conv, "id": r["id"]}, callback=True) in (None, {"ok": True}))
 
     # ---- reports ----
@@ -317,7 +318,7 @@ class E2EETest(unittest.TestCase):
         raw.close()
         dbmod.Database(self.cfg.data_dir / "tailgate.db")   # reopen: runs the migration
         raw = self.raw_db()
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 9)
         kinds = sorted(k for (k,) in raw.execute("SELECT kind FROM dm_messages"))
         self.assertEqual(kinds, ["dice", "enc"])   # old plaintext text gone; the rest kept
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM dm_messages WHERE body LIKE ?", ("%" + SECRET + "%",)).fetchone()[0], 0)
@@ -365,11 +366,12 @@ class E2EETest(unittest.TestCase):
 
     def test_js_crypto_suite(self):
         node = shutil.which("node")
+        files = ["e2ee.test.js", "e2ee_v2.test.js", "keywatch.test.js"]
         if not node:
-            self.skipTest("node is not installed; run: node --test tests/js/e2ee.test.js tests/js/keywatch.test.js")
-        r = subprocess.run([node, "--test", str(REPO / "tests" / "js" / "e2ee.test.js"), str(REPO / "tests" / "js" / "keywatch.test.js")], capture_output=True, text=True, timeout=120)
+            self.skipTest("node is not installed; run: node --test " + " ".join("tests/js/" + f for f in files))
+        r = subprocess.run([node, "--test", *(str(REPO / "tests" / "js" / f) for f in files)],
+                           capture_output=True, text=True, timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
-
 
 if __name__ == "__main__":
     unittest.main()

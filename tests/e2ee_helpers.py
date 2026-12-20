@@ -66,3 +66,76 @@ def send_dm(client, conv: str, devices_of_both, sender_device: str, **extra):
     """dm_send an encrypted message addressed to the given device ids."""
     env = envelope(conv, sender_device, devices_of_both)
     return client.emit("dm_send", {"conv": conv, "envelope": env, **extra}, callback=True), env
+
+
+# ---- Phase E2: envelope v2 (groups; DM polls, plans, votes, reactions) --------
+
+def envelope_v2(scope: str, chat: str, sender_device: str, recipient_ids, *, group: bool = False,
+                target: str | None = None, ciphertext: bytes | None = None, client_id: str | None = None,
+                aad: dict | None = None) -> dict:
+    """A shape-valid envelope v2. scope: "dm" | "group" | "vote" | "react";
+    chat: the conversation or group id (group=True names it "group")."""
+    if aad is None:
+        aad = {"v": 2, "scope": scope, ("group" if group or scope == "group" else "conv"): chat,
+               "sender_device": sender_device, "client_id": client_id or rand_id(), "ts": int(time.time() * 1000)}
+        if scope in ("vote", "react"):
+            aad["target"] = target
+    env = envelope("", sender_device, recipient_ids, ciphertext=ciphertext, aad=aad)
+    env["v"] = 2
+    return env
+
+
+def device_of(client) -> dict:
+    """This test client's device (registered on first use)."""
+    if getattr(client, "e2ee_dev", None) is None:
+        client.e2ee_dev = register(client)
+    return client.e2ee_dev
+
+
+def group_devices(client, gid: str) -> list[str]:
+    r = client.emit("g_keys_for", {"group": gid}, callback=True)
+    assert r["ok"], r
+    return [d["device_id"] for d in r["devices"] if not d["removed"]]
+
+
+def dm_devices(client, conv: str) -> list[str]:
+    r = client.emit("keys_for", {"conv": conv}, callback=True)
+    assert r["ok"], r
+    return [d["device_id"] for d in r["devices"] if not d["removed"]]
+
+
+def g_send(client, gid: str, *, event: str = "g_send", scope: str = "group", target: str | None = None,
+           recipients=None, ciphertext: bytes | None = None, **extra):
+    """Send an encrypted group message (or vote/react with scope+target, or a
+    poll/plan with event="g_post", type=...). Returns the server's answer."""
+    dev = device_of(client)
+    ids = recipients if recipients is not None else group_devices(client, gid)
+    env = envelope_v2(scope, gid, dev["device_id"], ids, group=True, target=target, ciphertext=ciphertext)
+    payload = {"group": gid, "envelope": env, **extra}
+    if target is not None:
+        payload["target"] = target
+    return client.emit(event, payload, callback=True)
+
+
+def g_post(client, gid: str, kind: str, **extra):
+    return g_send(client, gid, event="g_post", type=kind, **extra)
+
+
+def g_vote(client, gid: str, target: str, **extra):
+    return g_send(client, gid, event="g_vote", scope="vote", target=target, **extra)
+
+
+def g_react(client, gid: str, target: str, **extra):
+    return g_send(client, gid, event="g_react", scope="react", target=target, **extra)
+
+
+def dm_enc(client, conv: str, *, event: str = "dm_send", scope: str = "dm", target: str | None = None,
+           recipients=None, **extra):
+    """An encrypted DM text (v2), poll/plan (event="dm_post", type=...), vote or reaction."""
+    dev = device_of(client)
+    ids = recipients if recipients is not None else dm_devices(client, conv)
+    env = envelope_v2(scope, conv, dev["device_id"], ids, target=target)
+    payload = {"conv": conv, "envelope": env, **extra}
+    if target is not None:
+        payload["target"] = target
+    return client.emit(event, payload, callback=True)
