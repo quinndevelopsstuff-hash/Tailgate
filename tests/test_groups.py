@@ -13,7 +13,6 @@ everyone room being gone, and the one-time migration that empties it.
 
 from __future__ import annotations
 
-import io
 import json
 import shutil
 import sqlite3
@@ -22,7 +21,8 @@ import time
 import unittest
 from pathlib import Path
 
-from e2ee_helpers import device_of, g_post, g_react, g_send, g_vote
+from e2ee_helpers import (att_finish, att_put, att_start, ct_size, device_of, g_attach, g_post, g_react,
+                          g_send, g_vote)
 from tailgate import groups as groupsmod, push as pushmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -36,13 +36,6 @@ MALLORY = "mallory@example.com"   # on Orbit, never invited
 ADMIN = "admin@example.com"       # the server admin: not a member
 SECRET = "walrus-trombone-60913"
 GROUP_NAME = "Secret Picnic 4471"
-
-
-def png() -> bytes:
-    from PIL import Image
-    buf = io.BytesIO()
-    Image.new("RGB", (16, 12), (10, 200, 90)).save(buf, "PNG")
-    return buf.getvalue()
 
 
 class GroupsTest(unittest.TestCase):
@@ -106,11 +99,11 @@ class GroupsTest(unittest.TestCase):
                            else (a[0] if isinstance(a, list) else a))
         return out
 
-    def attach(self, login, body, gid, name="x.txt", kind=None):
-        h = {"Tailscale-User-Login": login, "Origin": ORIGIN, "X-Tailgate": "1", "X-Filename": name, "X-Group": gid}
-        if kind:
-            h["X-Kind"] = kind
-        return self.http.post("/api/attach", data=body, headers=h)
+    def attach(self, c, login, gid, kind="file"):
+        """Phase E3: upload ciphertext and send it as an encrypted attachment."""
+        r, att, _ = g_attach(self.http, c, login, ORIGIN, gid, kind)
+        self.assertTrue(r["ok"], r)
+        return r["id"], att
 
     def get(self, login, url):
         return self.http.get(url, headers={"Tailscale-User-Login": login})
@@ -142,12 +135,11 @@ class GroupsTest(unittest.TestCase):
         # content to go after: a text, a poll, a file, a view-once photo
         mid = g_send(alice, gid)["id"]
         poll = g_post(alice, gid, "poll")["id"]
-        r = self.attach(ALICE, SECRET.encode(), gid, name=SECRET + ".txt")
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        file_att = self.events(bob, "g_message")[-1]["data"]["att"]
-        r = self.attach(ALICE, png(), gid, name="p.png", kind="viewonce")
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        vo = r.get_json()["id"]
+        _, file_att = self.attach(alice, ALICE, gid)
+        self.assertEqual(self.events(bob, "g_message")[-1]["data"]["att"], file_att)
+        vo, _ = self.attach(alice, ALICE, gid, "viewonce")
+        # an upload of Alice's that's still in progress
+        pending = att_start(self.http, ALICE, ORIGIN, {"group": gid}, "file", ct_size(10)).get_json()["att"]
         bob_url = bob.emit("g_viewonce_open", {"group": gid, "id": vo}, callback=True)["url"]
         for c in (carol, dave, mallory, admin):
             c.get_received()   # start clean: from here on, they must receive nothing about the group
@@ -172,8 +164,10 @@ class GroupsTest(unittest.TestCase):
                     self.assertEqual(r, {"ok": False, "error": "not_found"}, f"{who} {event} {g == gid}")
             self.assertFalse(c.emit("g_typing", {"group": gid}, callback=True))
             # uploads: posting, downloading, the view-once link
-            for kind in (None, "viewonce", "voice", "doodle"):
-                self.assertEqual(self.attach(login, png(), gid, name="x.png", kind=kind).status_code, 404)
+            for kind in ("file", "viewonce", "voice", "doodle"):
+                self.assertEqual(att_start(self.http, login, ORIGIN, {"group": gid}, kind, ct_size(10)).status_code, 404)
+            self.assertEqual(att_put(self.http, login, ORIGIN, pending, 0, b"x" * ct_size(10)).status_code, 404)
+            self.assertEqual(att_finish(self.http, login, ORIGIN, pending).status_code, 404)
             for url in ("/a/" + file_att, bob_url):
                 got = self.get(login, url)
                 self.assertEqual(got.status_code, 404)
@@ -372,10 +366,9 @@ class GroupsTest(unittest.TestCase):
         alice, bob = self.client(ALICE), self.client(BOB)
         gid = self.create(alice, invite=(BOB,))
         self.accept(bob)
-        self.assertEqual(self.attach(ALICE, b"bytes " + SECRET.encode(), gid).status_code, 200)
-        self.assertEqual(self.attach(BOB, png(), gid, name="p.png", kind="viewonce").status_code, 200)
+        _, att = self.attach(alice, ALICE, gid)
+        self.attach(bob, BOB, gid, "viewonce")
         self.assertEqual(len(self.files_on_disk()), 2)
-        att = self.events(alice, "g_message")[-2]["data"]["att"]
         self.assertTrue(bob.emit("g_leave", {"group": gid}, callback=True)["ok"])
         self.assertEqual(self.get(BOB, "/a/" + att).status_code, 404)   # cut off at once
         self.assertEqual(len(self.files_on_disk()), 2)                  # Alice is still in
@@ -391,7 +384,7 @@ class GroupsTest(unittest.TestCase):
         alice, bob = self.client(ALICE), self.client(BOB)
         gid = self.create(alice, invite=(BOB, CAROL))
         self.accept(bob)
-        self.attach(BOB, b"bytes", gid)
+        self.attach(bob, BOB, gid)
         self.assertTrue(alice.emit("g_delete", {"group": gid}, callback=True)["ok"])
         self.assertIn(("g_gone", {"group": gid, "reason": "deleted"}), self.events(bob))
         self.assertTrue(self.wait(lambda: self.files_on_disk() == []))
@@ -468,7 +461,9 @@ class GroupsTest(unittest.TestCase):
             self.assertEqual(alice.emit(event, {"body": "hi", "id": 1}, callback=True), {"ok": False, "error": "gone"})
         r = self.http.post("/api/attach", data=b"x", headers={"Tailscale-User-Login": ALICE, "Origin": ORIGIN,
                                                                "X-Tailgate": "1", "X-Filename": "a.txt"})
-        self.assertEqual(r.status_code, 410)
+        self.assertEqual(r.status_code, 404)   # the old plaintext route is gone (Phase E3)
+        r = att_start(self.http, ALICE, ORIGIN, {}, "file", ct_size(1))
+        self.assertEqual(r.status_code, 400)   # no group or DM named: nowhere to send it
         self.assertEqual(self.files_on_disk(), [])
 
     def test_migration_empties_the_everyone_room(self):
@@ -485,7 +480,7 @@ class GroupsTest(unittest.TestCase):
         raw.commit()
         self.app, self.sio = create_app(self.cfg)   # restart
         self.assertEqual(raw.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
         self.assertTrue(self.wait(lambda: not old.exists()))
         self.assertTrue(self.wait(lambda: raw.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0))
         self.assertEqual(self.get(ALICE, "/a/att1").status_code, 404)

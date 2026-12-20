@@ -88,7 +88,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -126,6 +126,16 @@ MIGRATIONS_AFTER = [
     ("dm_reports", "source", "ALTER TABLE dm_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'dm'"),
     # E1: the copy of an encrypted DM came from the reporter's device, not the server
     ("dm_reports", "reporter_provided", "ALTER TABLE dm_reports ADD COLUMN reporter_provided INTEGER NOT NULL DEFAULT 0"),
+    # E3: a reported encrypted attachment: the reporter's phone gives the key
+    # to THAT ONE attachment; a hard link to its ciphertext lives in
+    # <upload_dir>/reports/<att_storage>. All of it goes with the report row.
+    ("dm_reports", "att_kind", "ALTER TABLE dm_reports ADD COLUMN att_kind TEXT"),
+    ("dm_reports", "att_id", "ALTER TABLE dm_reports ADD COLUMN att_id TEXT"),
+    ("dm_reports", "att_key", "ALTER TABLE dm_reports ADD COLUMN att_key TEXT"),
+    ("dm_reports", "att_nonce", "ALTER TABLE dm_reports ADD COLUMN att_nonce TEXT"),
+    ("dm_reports", "att_chunks", "ALTER TABLE dm_reports ADD COLUMN att_chunks INTEGER"),
+    ("dm_reports", "att_size", "ALTER TABLE dm_reports ADD COLUMN att_size INTEGER"),
+    ("dm_reports", "att_storage", "ALTER TABLE dm_reports ADD COLUMN att_storage TEXT"),
 ]
 
 SCHEMA_AFTER = """
@@ -294,6 +304,30 @@ CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_login);
 CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(scope, message_key);
 
+-- Encrypted chat attachments being uploaded (Phase E3): ciphertext only,
+-- in 1 MiB + 16-byte chunks, written in place at
+-- <upload_dir>/chat/<storage_name>. A finished upload becomes an
+-- `attachments` row in the same transaction as the message that names it
+-- (and leaves this table). Unfinished or unattached ones are swept after an
+-- hour. Counted toward the owner's files quota from the start.
+CREATE TABLE IF NOT EXISTS att_uploads (
+    id           TEXT    PRIMARY KEY,
+    owner_login  TEXT    NOT NULL,
+    scope        TEXT    NOT NULL,
+    kind         TEXT    NOT NULL,
+    storage_name TEXT    NOT NULL UNIQUE,
+    size_bytes   INTEGER NOT NULL,
+    chunks       INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL,
+    finished_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_att_uploads_owner ON att_uploads(owner_login);
+CREATE TABLE IF NOT EXISTS att_chunks (
+    att_id TEXT    NOT NULL REFERENCES att_uploads(id) ON DELETE CASCADE,
+    idx    INTEGER NOT NULL,
+    PRIMARY KEY (att_id, idx)
+);
+
 CREATE TABLE IF NOT EXISTS viewonce_opens (
     scope       TEXT    NOT NULL,
     message_key TEXT    NOT NULL,
@@ -419,6 +453,10 @@ CREATE TABLE IF NOT EXISTS push_prefs (
 REPLY_SNIPPET = 140
 
 
+class AttachmentClaimError(Exception):
+    """A message named an encrypted upload it may not use (Phase E3)."""
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -464,6 +502,18 @@ class Database:
                 n += conn.execute("DELETE FROM dm_messages WHERE kind IN ('text', 'poll', 'plan')").rowcount
                 for table in ("g_reactions", "g_msg_votes", "dm_reactions", "dm_msg_votes"):
                     n += conn.execute(f"DELETE FROM {table}").rowcount
+                if n:
+                    self.dirty = True
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 10:
+                # Phase E3: chat attachments are end-to-end encrypted from now
+                # on. The old plaintext photos, videos, files, voice messages,
+                # doodles and view-once photos are deleted, in groups and DMs.
+                # Their attachment rows are left for the upload sweeper, which
+                # unlinks the files first and then drops the rows. Stories
+                # and the Files tab aren't touched.
+                kinds = "('photo', 'video', 'file', 'voice', 'doodle', 'viewonce')"
+                n = conn.execute(f"DELETE FROM g_messages WHERE kind IN {kinds}").rowcount
+                n += conn.execute(f"DELETE FROM dm_messages WHERE kind IN {kinds}").rowcount
                 if n:
                     self.dirty = True
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -570,6 +620,22 @@ class Database:
 
     @staticmethod
     def _insert_attachment(conn, a: dict, scope: str, key: str, owner: str, t: int, expires: int) -> None:
+        if a.get("claim"):
+            # Phase E3: an encrypted upload becomes this message's attachment,
+            # in the same transaction: it must be the author's, finished, for
+            # THIS group/DM, and not attached to anything yet (claiming
+            # deletes the upload row, so it can't be claimed twice).
+            up = conn.execute("SELECT * FROM att_uploads WHERE id = ? AND owner_login = ? AND scope = ? "
+                              "AND finished_at IS NOT NULL", (a["id"], owner, scope)).fetchone()
+            if up is None:
+                raise AttachmentClaimError("bad_attachment")
+            conn.execute("DELETE FROM att_uploads WHERE id = ?", (a["id"],))
+            conn.execute(
+                "INSERT INTO attachments (id, scope, message_key, owner_login, kind, storage_name, mime, original_name, "
+                "size_bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'application/octet-stream', '', ?, ?, ?)",
+                (up["id"], scope, key, owner, up["kind"], up["storage_name"], up["size_bytes"], t, expires),
+            )
+            return
         conn.execute(
             "INSERT INTO attachments (id, scope, message_key, owner_login, kind, storage_name, mime, original_name, "
             "size_bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -720,15 +786,81 @@ class Database:
         "FROM files f LEFT JOIN users u ON u.login = f.owner_login "
     )
 
+    _USAGE = ("SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?) "
+              "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE owner_login = ? AND expires_at > ?) "
+              "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM att_uploads WHERE owner_login = ?)")
+
     def file_usage(self, login: str) -> int:
-        """Bytes counted toward the files quota: the Files tab plus chat attachments."""
+        """Bytes counted toward the files quota: the Files tab, chat
+        attachments, and encrypted uploads still in progress."""
         t = now_ms()
         with self.tx() as conn:
-            return conn.execute(
-                "SELECT (SELECT COALESCE(SUM(size_bytes), 0) FROM files WHERE owner_login = ? AND expires_at > ?) "
-                "+ (SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE owner_login = ? AND expires_at > ?)",
-                (login, t, login, t),
-            ).fetchone()[0]
+            return conn.execute(self._USAGE, (login, t, login, t, login)).fetchone()[0]
+
+    # ---- encrypted attachment uploads (Phase E3) ----------------------------
+
+    def att_start(self, att_id: str, owner: str, scope: str, kind: str, storage_name: str, size: int,
+                  chunks: int, quota: int, max_pending: int) -> str | None:
+        """Reserve an upload: the quota (with everything else this person
+        holds) and the number of uploads in flight are checked and the row is
+        written in ONE transaction, so parallel starts can't overshoot.
+        Returns an error code or None."""
+        t = now_ms()
+        with self.tx() as conn:
+            if conn.execute("SELECT COUNT(*) FROM att_uploads WHERE owner_login = ?", (owner,)).fetchone()[0] >= max_pending:
+                return "too_many_uploads"
+            if conn.execute(self._USAGE, (owner, t, owner, t, owner)).fetchone()[0] + size > quota:
+                return "quota"
+            conn.execute("INSERT INTO att_uploads (id, owner_login, scope, kind, storage_name, size_bytes, chunks, "
+                         "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (att_id, owner, scope, kind, storage_name, size, chunks, t))
+        return None
+
+    def att_get(self, att_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM att_uploads WHERE id = ?", (att_id,)).fetchone()
+
+    def att_chunk_done(self, att_id: str, idx: int) -> None:
+        with self.tx() as conn:
+            conn.execute("INSERT OR IGNORE INTO att_chunks (att_id, idx) VALUES (?, ?)", (att_id, idx))
+
+    def att_finish(self, att_id: str) -> bool:
+        """Mark finished if every chunk arrived. False otherwise."""
+        with self.tx() as conn:
+            up = conn.execute("SELECT chunks, finished_at FROM att_uploads WHERE id = ?", (att_id,)).fetchone()
+            if up is None:
+                return False
+            got = conn.execute("SELECT COUNT(*) FROM att_chunks WHERE att_id = ?", (att_id,)).fetchone()[0]
+            if got != up["chunks"]:
+                return False
+            if up["finished_at"] is None:
+                conn.execute("UPDATE att_uploads SET finished_at = ? WHERE id = ?", (now_ms(), att_id))
+                conn.execute("DELETE FROM att_chunks WHERE att_id = ?", (att_id,))
+        return True
+
+    def att_stale(self, older_than_ms: int) -> list[sqlite3.Row]:
+        """Uploads started more than `older_than_ms` ago that never became an
+        attachment (unfinished, or finished but never sent)."""
+        with self.tx() as conn:
+            return conn.execute("SELECT id, storage_name FROM att_uploads WHERE created_at <= ?",
+                                (now_ms() - older_than_ms,)).fetchall()
+
+    def att_delete(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        with self.tx() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                conn.execute(f"DELETE FROM att_uploads WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        self.dirty = True
+
+    def att_upload_names(self) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT storage_name FROM att_uploads")}
+
+    def report_att_names(self) -> set[str]:
+        with self.tx() as conn:
+            return {r[0] for r in conn.execute("SELECT att_storage FROM dm_reports WHERE att_storage IS NOT NULL")}
 
     # ---- chat attachments -------------------------------------------------
 
@@ -1313,20 +1445,26 @@ class Database:
         return n
 
     def dm_add_report(self, reporter: str, msg: sqlite3.Row, lifetime_s: int, source: str = "dm",
-                      provided_body: str | None = None) -> bool:
+                      provided_body: str | None = None, att: dict | None = None) -> bool:
         """source: 'dm' or 'group'. Either way only this one message is copied.
         provided_body: an encrypted DM's text as decrypted and sent by the
-        REPORTER's device (the server can't read it); stored marked as such."""
+        REPORTER's device (the server can't read it); stored marked as such.
+        att: for an encrypted attachment, {kind, id, key, nonce, chunks, size,
+        storage}: the key to THIS ONE attachment, from the reporter's phone."""
         assert source in ("dm", "group")
         t = now_ms()
         # The copy never outlives the reported message itself.
         expires = min(t + lifetime_s * 1000, msg["expires_at"])
+        a = att or {}
         with self.tx() as conn:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO dm_reports (reporter, message_id, sender_login, body, message_created_at, "
-                "created_at, expires_at, source, reporter_provided) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, expires_at, source, reporter_provided, att_kind, att_id, att_key, att_nonce, att_chunks, "
+                "att_size, att_storage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (reporter, msg["id"], msg["author_login"], msg["body"] if provided_body is None else provided_body,
-                 msg["created_at"], t, expires, source, 0 if provided_body is None else 1),
+                 msg["created_at"], t, expires, source, 0 if provided_body is None else 1,
+                 a.get("kind"), a.get("id"), a.get("key"), a.get("nonce"), a.get("chunks"), a.get("size"),
+                 a.get("storage")),
             )
             return cur.rowcount > 0
 

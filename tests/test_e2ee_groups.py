@@ -378,11 +378,12 @@ class E2EEGroupsTest(unittest.TestCase):
         raw.close()
         dbmod.Database(self.cfg.data_dir / "tailgate.db")   # reopen: runs the migration
         raw = self.raw_db()
-        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 10)
         gk = sorted(k for (k,) in raw.execute("SELECT kind FROM g_messages WHERE kind != 'system'"))
         dk = sorted(k for (k,) in raw.execute("SELECT kind FROM dm_messages"))
-        self.assertEqual(gk, ["dice", "enc", "photo", "voice"])
-        self.assertEqual(dk, ["dice", "enc", "photo", "voice"])
+        # E2 kept plaintext attachments; E3's migration (run next) then wipes them
+        self.assertEqual(gk, ["dice", "enc"])
+        self.assertEqual(dk, ["dice", "enc"])
         for table in ("g_reactions", "g_msg_votes", "dm_reactions", "dm_msg_votes"):
             self.assertEqual(raw.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
         self.assertEqual(raw.execute("SELECT id FROM g_messages WHERE kind = 'enc'").fetchone()[0], enc)

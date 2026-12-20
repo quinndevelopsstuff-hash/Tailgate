@@ -10,12 +10,13 @@ validating what's inside a poll is the phones' job, see
 tests/js/e2ee_v2.test.js) and, above
 all, forged requests: someone who isn't in a DM can't read, vote in, answer,
 close, post to or download anything from it. Pushes stay zero-content.
+Attachments are end-to-end encrypted since Phase E3 (test_e3_attachments.py).
 """
 
 from __future__ import annotations
 
-import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -23,7 +24,8 @@ import time
 import unittest
 from pathlib import Path
 
-from e2ee_helpers import dm_enc, envelope, g_post, g_send, g_vote, rand_id, register
+from e2ee_helpers import (att_start, b64, ct_size, dm_attach, dm_enc, envelope, g_attach, g_post, g_send, g_vote,
+                          rand_id, register)
 from tailgate import extras, push as pushmod
 from tailgate.app import create_app
 from tailgate.config import Config
@@ -33,26 +35,6 @@ ALICE = "alice@example.com"
 BOB = "bob@example.com"
 MALLORY = "mallory@example.com"   # allowed in, but not in Alice and Bob's DM
 SECRET = "pineapple-volcano-31337"
-
-
-def png_with_gps() -> bytes:
-    from PIL import Image
-    im = Image.new("RGB", (40, 30), (200, 80, 40))
-    exif = Image.Exif()
-    exif[0x8825] = {1: "N", 2: (51.0, 30.0, 0.0)}   # GPSInfo
-    exif[0x010F] = "SpyCam"                           # Make
-    buf = io.BytesIO()
-    im.save(buf, "JPEG", exif=exif.tobytes())
-    return buf.getvalue()
-
-
-def bomb_png() -> bytes:
-    """Tiny file, enormous pixel count: must hit Pillow's decompression-bomb guard."""
-    from PIL import Image
-    im = Image.new("1", (20000, 20000), 0)
-    buf = io.BytesIO()
-    im.save(buf, "PNG", optimize=True)
-    return buf.getvalue()
 
 
 class PlusMenuTest(unittest.TestCase):
@@ -102,13 +84,14 @@ class PlusMenuTest(unittest.TestCase):
     def hdrs(self, login, **extra):
         return {"Tailscale-User-Login": login, "Origin": ORIGIN, "X-Tailgate": "1", **extra}
 
-    def attach(self, login, body, name="pic.jpg", conv=None):
-        h = self.hdrs(login, **{"X-Filename": name})
+    def attach(self, c, login, kind="file", conv=None):
+        """Phase E3: an encrypted attachment (ciphertext upload + envelope)."""
         if conv:
-            h["X-Conv"] = conv
+            r, att, _ = dm_attach(self.http, c, login, ORIGIN, conv, kind)
         else:
-            h["X-Group"] = self.gid
-        return self.http.post("/api/attach", data=body, headers=h)
+            r, att, _ = g_attach(self.http, c, login, ORIGIN, self.gid, kind)
+        self.assertTrue(r["ok"], r)
+        return r["id"], att
 
     def make_group(self):
         """Alice owns a group; Bob has accepted her invite. Mallory is outside it."""
@@ -262,68 +245,14 @@ class PlusMenuTest(unittest.TestCase):
         for value in (float("inf"), float("nan")):
             self.assertFalse(admin.emit("admin_report_delete_message", {"id": value}, callback=True)["ok"])
 
-    def test_group_attachments(self):
-        alice = self.client(ALICE)
-        r = self.attach(ALICE, png_with_gps(), name="holiday.jpeg")
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        msg = self.events(alice, "g_message")[-1]
-        self.assertEqual(msg["kind"], "photo")
-        self.assertEqual((msg["data"]["w"], msg["data"]["h"]), (40, 30))
-        got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
-        self.assertEqual(got.status_code, 200)
-        self.assertEqual(got.mimetype, "image/jpeg")
-        self.assertNotIn(b"SpyCam", got.data)
-        from PIL import Image
-        with Image.open(io.BytesIO(got.data)) as im:
-            self.assertEqual(len(im.getexif()), 0)
-        # a non-media file: stored untouched, served only as a download
-        r = self.attach(ALICE, b"<html><script>alert(1)</script>", name="page.html")
-        self.assertEqual(r.status_code, 200)
-        msg = self.events(alice, "g_message")[-1]
-        self.assertEqual(msg["kind"], "file")
-        got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
-        self.assertEqual(got.data, b"<html><script>alert(1)</script>")
-        self.assertIn("attachment", got.headers["Content-Disposition"])
-        self.assertEqual(got.mimetype, "application/octet-stream")
-        self.assertIn("sandbox", got.headers["Content-Security-Policy"])
-        # counts toward the files quota
-        state = alice.emit("files_state", callback=True)
-        self.assertGreater(state["limits"]["files_used"], 0)
-        # CSRF guard
-        r = self.http.post("/api/attach", data=b"x", headers={"Tailscale-User-Login": ALICE, "Origin": ORIGIN})
-        self.assertEqual(r.status_code, 403)
-        # bomb
-        r = self.attach(ALICE, bomb_png(), name="bomb.png")
-        self.assertEqual(r.status_code, 413, r.get_data(as_text=True))
-
-    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
-    def test_video_attachment_metadata_stripped(self):
-        import subprocess
-        src = self.tmp / "in.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10", "-t", "1",
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-metadata", "location=+51.5000-000.1200/",
-                        "-metadata", "title=" + SECRET, str(src)], check=True)
-        self.assertIn(SECRET.encode(), src.read_bytes())
-        alice = self.client(ALICE)
-        r = self.attach(ALICE, src.read_bytes(), name="clip.mov")
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        msg = self.events(alice, "g_message")[-1]
-        self.assertEqual(msg["kind"], "video")
-        got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB})
-        self.assertEqual(got.mimetype, "video/mp4")
-        self.assertNotIn(SECRET.encode(), got.data)
-        self.assertNotIn(b"+51.5000", got.data)
-        part = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": BOB, "Range": "bytes=0-99"})
-        self.assertEqual(part.status_code, 206)
-
     def test_admin_delete_removes_attachment_file(self):
         alice = self.client(ALICE)
-        self.attach(ALICE, b"some bytes", name="notes.txt")
-        msg = self.events(alice, "g_message")[-1]
+        mid, att = self.attach(alice, ALICE)
         chat_dir = self.cfg.upload_dir / "chat"
         self.assertEqual(len(list(chat_dir.iterdir())), 1)
         bob = self.client(BOB)
-        self.assertTrue(self.g(bob, "report", {"id": msg["id"]})["ok"])
+        key = {"key": b64(os.urandom(32)), "nonce": b64(os.urandom(12)), "chunks": 1}
+        self.assertTrue(self.g(bob, "report", {"id": mid, "copy": "A file", "att_key": key})["ok"])
         admin = self.client("admin@example.com")
         reports = admin.emit("admin_state", callback=True)["reports"]
         self.assertEqual([r["source"] for r in reports], ["group"])
@@ -332,7 +261,7 @@ class PlusMenuTest(unittest.TestCase):
         while time.time() < end and list(chat_dir.iterdir()):
             time.sleep(0.1)
         self.assertEqual(list(chat_dir.iterdir()), [])
-        got = self.http.get("/a/" + msg["data"]["att"], headers={"Tailscale-User-Login": ALICE})
+        got = self.http.get("/a/" + att, headers={"Tailscale-User-Login": ALICE})
         self.assertEqual(got.status_code, 404)
 
     # ---- DMs: forged requests ----
@@ -352,18 +281,16 @@ class PlusMenuTest(unittest.TestCase):
         a_dev, b_dev = self.devs[ALICE], self.devs[BOB]   # DM text is end-to-end encrypted (Phase E1)
         env = envelope(conv, a_dev["device_id"], [a_dev["device_id"], b_dev["device_id"]])
         self.assertTrue(alice.emit("dm_send", {"conv": conv, "envelope": env, "fuse": 600}, callback=True)["ok"])
-        r = self.attach(ALICE, png_with_gps(), conv=conv)
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
-        r = self.attach(ALICE, SECRET.encode(), name="secret.txt", conv=conv)
-        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.attach(alice, ALICE, "photo", conv=conv)
+        self.attach(alice, ALICE, "file", conv=conv)
 
         hist = bob.emit("dm_history", {"conv": conv}, callback=True)
         self.assertTrue(hist["ok"])
         kinds = [m["kind"] for m in hist["messages"]]
-        self.assertEqual(kinds, ["enc", "enc", "dice", "enc", "photo", "file"])
+        self.assertEqual(kinds, ["enc", "enc", "dice", "enc", "enc", "enc"])
         self.assertEqual([m["data"].get("type") for m in hist["messages"] if m["kind"] == "enc"],
-                         ["poll", "plan", "text"])
-        att_ids = [m["data"]["att"] for m in hist["messages"] if m["kind"] in ("photo", "file")]
+                         ["poll", "plan", "text", "attachment", "attachment"])
+        att_ids = [m["data"]["att"] for m in hist["messages"] if m["data"].get("type") == "attachment"]
         # Bob (participant) can vote, answer and download
         self.assertEqual(bob.emit("dm_vote", {"conv": conv, "id": poll["id"], "choice": 1}, callback=True)["error"],
                          "encryption_required")
@@ -389,7 +316,7 @@ class PlusMenuTest(unittest.TestCase):
                 resp = getattr(self.http, method)("/a/" + a, headers={"Tailscale-User-Login": MALLORY, "Range": "bytes=0-10"})
                 self.assertEqual(resp.status_code, 404)
                 self.assertNotIn(SECRET.encode(), resp.data)
-        r = self.attach(MALLORY, b"spam", name="x.txt", conv=conv)
+        r = att_start(self.http, MALLORY, ORIGIN, {"conv": conv}, "file", ct_size(4))
         self.assertEqual(r.status_code, 404)
         # a group vote with a DM message id doesn't reach DMs either (Mallory isn't in the group: not_found)
         self.assertEqual(self.g(mallory, "vote", {"target": poll["id"], "envelope": env})["error"], "not_found")
@@ -405,7 +332,7 @@ class PlusMenuTest(unittest.TestCase):
         conv = self.open_dm(alice, "bob")
         alice_uid = next(u["uid"] for u in bob.emit("dm_contacts", callback=True)["users"] if u["name"] == "alice")
         self.assertTrue(bob.emit("dm_block", {"uid": alice_uid}, callback=True)["ok"])
-        self.assertEqual(self.attach(ALICE, b"hi", name="a.txt", conv=conv).status_code, 403)
+        self.assertEqual(att_start(self.http, ALICE, ORIGIN, {"conv": conv}, "file", ct_size(2)).status_code, 403)
         self.assertEqual(alice.emit("dm_post", {"conv": conv, "type": "dice", "dice": "d6"}, callback=True)["error"],
                          "cant_message")
         self.assertEqual(list((self.cfg.upload_dir / "chat").iterdir()), [])
@@ -425,7 +352,7 @@ class PlusMenuTest(unittest.TestCase):
         while len(self.captured) < 2 and time.time() < end:
             time.sleep(0.05)
         time.sleep(1.2)   # collapse window
-        self.assertEqual(self.attach(ALICE, SECRET.encode(), name=SECRET + ".txt", conv=conv).status_code, 200)
+        self.attach(alice, ALICE, conv=conv)
         time.sleep(1.0)
         self.assertGreaterEqual(len(self.captured), 2)
         for _ep, payload, kind in self.captured:

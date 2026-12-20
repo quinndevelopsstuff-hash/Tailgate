@@ -34,7 +34,7 @@ import time
 from flask import request
 
 from . import extras
-from .db import REPLY_SNIPPET
+from .db import REPLY_SNIPPET, AttachmentClaimError
 
 log = logging.getLogger("tailgate")
 
@@ -161,13 +161,13 @@ def install(socketio, cfg, db, allow, h):
                 "kind": "enc", "envelope": json.loads(row["body"]), "data": extras.loads(row["data"]),
                 "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
                 "reply_to": None, "reply": None, "reactions": {}, **common,
+                **({"opened": [h.uid(lg) for lg in db.viewonce_opened(row["conversation_id"], row["id"])]}
+                   if extras.att_kind(row) == "viewonce" else {}),
             }
         return {**common,
             "id": row["id"], "conv": row["conversation_id"], "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
             "kind": row["kind"], "data": extras.loads(row["data"]), "votes": {},
-            **({"opened": [h.uid(lg) for lg in db.viewonce_opened(row["conversation_id"], row["id"])]}
-               if row["kind"] == "viewonce" else {}),
             "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
             "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": {},
         }
@@ -306,13 +306,25 @@ def install(socketio, cfg, db, allow, h):
             fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
-        text, err = h.check_envelope(data.get("envelope"), conv, login, other)
+        # Phase E3: an attachment message names its finished encrypted upload,
+        # which must be the sender's, for THIS DM, and not sent before.
+        attachment, meta = None, {"type": "text"}
+        if "att" in data:
+            attachment, meta, err = h.claim_attachment(login, conv["id"], data.get("att"))
+            if err:
+                return {"ok": False, "error": err}
+        # an attachment's envelope is v2 only; text may still be E1's v1
+        text, err = h.check_envelope(data.get("envelope"), conv, login, other, allow_v1=attachment is None)
         if err:
             return {"ok": False, "error": err}
         if not h.limiter.allow(login):   # the SAME budget as group chat
             return {"ok": False, "error": "rate_limited"}
-        row = db.dm_add_message(conv["id"], login, text, fuse or cfg.message_lifetime_seconds, kind="enc",
-                                data=extras.dumps({"type": "text", **({"fuse": fuse} if fuse else {})}))
+        try:
+            row = db.dm_add_message(conv["id"], login, text, fuse or cfg.message_lifetime_seconds, kind="enc",
+                                    data=extras.dumps({**meta, **({"fuse": fuse} if fuse else {})}),
+                                    attachment=attachment)
+        except AttachmentClaimError:
+            return {"ok": False, "error": "bad_attachment"}
         if fuse:
             h.wake_sweeper()
         with typing_lock:
@@ -341,15 +353,6 @@ def install(socketio, cfg, db, allow, h):
                                 data=extras.dumps(data) if data else None, read_by=read_by)
         if row is not None:
             emit_conv(conv, "dm_message", msg_payload(row))
-
-    def post_attachment(login: str, conv_id: str, kind: str, body: str, data: dict, attachment: dict):
-        """Called by uploads_api after the bytes are stored. Re-checks the
-        participant (write) rules at the moment of posting."""
-        login, conv, other, err = check_participant(login, conv_id, write=True)
-        if err:
-            return None, err
-        row = add_and_emit(conv, login, other, kind, body, data, attachment=attachment)
-        return row, None if row is not None else "not_found"
 
     def can_read(login: str, conv_id: str) -> bool:
         return check_participant(login, conv_id)[3] is None
@@ -396,7 +399,7 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": err}
         msg_id = msg_id_arg(data)
         row = db.dm_get_message(conv["id"], msg_id) if msg_id else None
-        if row is None or row["kind"] != "viewonce":
+        if row is None or extras.att_kind(row) != "viewonce":
             return {"ok": False, "error": "not_found"}
         token, err = h.viewonce_token(login, conv["id"], msg_id, row["author_login"])
         if err:
@@ -497,10 +500,11 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "not_found"}
         if msg["author_login"] == login:
             return {"ok": False, "error": "own_message"}
-        provided = None
+        provided, att = None, None
         if msg["kind"] == "enc":
             # The server can't read it: the reporter's device sends its own
-            # decrypted copy of this ONE message, stored marked as such.
+            # decrypted copy of this ONE message, stored marked as such. For
+            # an attachment, also the key to THAT ONE attachment.
             copy = data.get("copy")
             if not isinstance(copy, str):
                 return {"ok": False, "error": "copy_required"}
@@ -509,7 +513,11 @@ def install(socketio, cfg, db, allow, h):
                 return {"ok": False, "error": "bad_request"}
         if not h.report_limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, provided_body=provided) and cfg.admin_login:
+        if msg["kind"] == "enc":
+            att, err = h.report_attachment(conv["id"], msg, data)
+            if err:
+                return {"ok": False, "error": err}
+        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, provided_body=provided, att=att) and cfg.admin_login:
             # a content-free nudge so an open admin page refreshes
             for sid in h.presence.sids_for(cfg.admin_login):
                 socketio.emit("reports_changed", {}, to=sid)
@@ -572,6 +580,9 @@ def install(socketio, cfg, db, allow, h):
             "reporter_provided": bool(r["reporter_provided"]),   # an encrypted DM: text from the reporter's phone
             "body": r["body"], "message_created_at": r["message_created_at"],
             "created_at": r["created_at"], "expires_at": r["expires_at"], "message_alive": bool(r["alive"]),
+            # E3: an encrypted attachment, openable with the key the reporter provided
+            "attachment": ({"kind": r["att_kind"], "size": r["att_size"],
+                            "url": "/admin/report/%d/attachment" % r["id"]} if r["att_storage"] else None),
         } for r in db.dm_reports()]}
 
     def report_id_arg(data) -> int | None:
@@ -635,7 +646,7 @@ def install(socketio, cfg, db, allow, h):
     return type("DMs", (), {
         "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
         "sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
-        "post_attachment": staticmethod(post_attachment), "can_read": staticmethod(can_read),
+        "can_read": staticmethod(can_read),
         "can_write": staticmethod(can_write), "viewonce_opened": staticmethod(viewonce_opened),
         "system_line": staticmethod(system_line), "check_participant": staticmethod(check_participant),
         "kick": staticmethod(kick), "room_of": staticmethod(room_of),

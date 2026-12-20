@@ -52,6 +52,18 @@
     return new Date(ms).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
   }
 
+  // E3: the reporter's phone gave the key to this ONE attachment; the server
+  // decrypts it only for this page.
+  function attachmentLink(a) {
+    const wrap = el("div", "sub provided");
+    const link = el("a", "", "Open the reported " + a.kind + " (" + fmtSize(a.size) + ")");
+    link.href = a.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    wrap.append(link, document.createTextNode(" · key provided by the reporter"));
+    return wrap;
+  }
+
   function renderReports(state) {
     const listEl = $("admin-reports");
     const reports = state.reports || [];
@@ -63,6 +75,7 @@
         el("div", "sub", (r.source === "group" ? "Group message" : "DM") + " from " + r.sender_name + " (" + r.sender + ") · sent " + fmtTime(r.message_created_at)),
         ...(r.reporter_provided ? [el("div", "sub provided", "Provided by the reporter: this DM is end-to-end encrypted, so the server can't confirm this text")] : []),
         el("div", "text", r.body),
+        ...(r.attachment ? [attachmentLink(r.attachment)] : []),
         el("div", "sub", "Reported by " + r.reporter_name + " · " + fmtTime(r.created_at) + (r.message_alive ? "" : " · message already gone")),
       );
       const actions = el("div", "stack");

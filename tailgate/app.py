@@ -493,10 +493,8 @@ def create_app(cfg: Config):
         display_name=display_name, rules_ok=rules_ok, is_admin=is_admin,
         current_login=current_login, presence=presence, uid=uid, limiter=limiter,
         notify_story=lambda login: push.notify_all("story", login),
-        post_group=lambda *a, **k: grp.post_attachment(*a, **k),
         group_reader=lambda login, gid: grp.can_read(login, gid),
         group_writer=lambda login, gid: grp.can_write(login, gid),
-        post_dm=lambda *a, **k: dm.post_attachment(*a, **k),
         dm_reader=lambda login, conv_id: dm.can_read(login, conv_id),
         dm_writer=lambda login, conv_id: dm.can_write(login, conv_id),
         viewonce_recipients=viewonce_recipients,
@@ -515,6 +513,7 @@ def create_app(cfg: Config):
         forget_push=push.forget_user,
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
+        claim_attachment=up.claim, report_attachment=up.report_attachment,
         also_removed=lambda login: (grp.on_user_removed(login), e2ee.on_user_removed(login)),
         check_envelope=lambda env, conv, sender, other, **kw: e2ee.check_dm_envelope(env, conv, sender, other, **kw),
         group_delete_message=lambda msg_id: grp.delete_reported(msg_id),
@@ -533,6 +532,7 @@ def create_app(cfg: Config):
         notify=push.notify,
         wake_sweeper=lambda: wake_sweeper(),
         viewonce_token=up.issue_view_token,
+        claim_attachment=up.claim, report_attachment=up.report_attachment,
         admin_nudge=admin_nudge,
         check_envelope=lambda env, gid, sender, scope, target: e2ee.check_group_envelope(
             env, gid, sender, scope=scope, target=target),
@@ -599,6 +599,7 @@ def create_app(cfg: Config):
 
     db.vacuum()  # start each run from a compact file
     socketio.start_background_task(sweeper)
+    app.extensions["tailgate.wake_sweeper"] = wake_sweeper   # lets tests run a sweep now
     push.start(socketio)
 
     return app, socketio

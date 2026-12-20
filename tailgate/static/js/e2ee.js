@@ -1,4 +1,4 @@
-// Orbit end-to-end encryption core (Phase E1). WebCrypto primitives ONLY
+// Orbit end-to-end encryption core (Phases E1-E3). WebCrypto primitives ONLY
 // (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256): no custom crypto,
 // no crypto library. Pure functions over CryptoKeys and bytes, so the same
 // file runs in the app (window.OrbitE2EE) and in Node's tests (require).
@@ -354,6 +354,7 @@
       if (p.place !== null && !line(p.place, L.planPlace, true)) return "place";
       return validWhen(p.when) ? null : "when";
     }
+    if (p.kind === "attachment") return validAttachment(p, L);
     return "kind";
   }
   // Sending side: tidy free text the way extras.one_line does, then validate.
@@ -402,6 +403,128 @@
     return out;
   }
 
+  // ---------- attachments (Phase E3) ----------
+  // Chat attachments (photos, videos, files, voice, doodles, view once) are
+  // encrypted in 1 MiB chunks, so a 1 GB file never has to sit in memory:
+  //   file_key = 32 random bytes, base_nonce = 12 random bytes, fresh for
+  //   every attachment (never reused)
+  //   chunk i (0-based) of the plaintext, 1 MiB each, the last one shorter
+  //   (an empty file is ONE empty chunk):
+  //     nonce_i = base_nonce XOR i, i as a 96-bit big-endian counter
+  //     aad_i   = "orbit/v1/att" || att_id (UTF-8, always 22 characters)
+  //               || i (8-byte big-endian) || final (1 byte: 1 on the last chunk, else 0)
+  //     ct_i    = AES-256-GCM(file_key, nonce_i, chunk_i, aad_i)   (chunk + 16-byte tag)
+  //   The ciphertext is ct_0 || ct_1 || ... (plaintext size + 16 bytes per
+  //   chunk). Binding i and att_id into the aad makes a reordered, swapped or
+  //   moved chunk fail; the final flag makes a truncated file fail.
+  // file_key, base_nonce, the chunk count, the exact size, the mime type, the
+  // name and the kind's details travel INSIDE a v2 message envelope
+  // (plaintext kind "attachment", validated by validatePlain).
+  const ATT_CHUNK = 1024 * 1024;
+  const ATT_TAG = enc.encode("orbit/v1/att");
+  const ATT_ID = /^[A-Za-z0-9_-]{22}$/;
+  const chunkCount = (size) => Math.max(1, Math.ceil(size / ATT_CHUNK));
+  const ciphertextSize = (size) => size + 16 * chunkCount(size);
+  // byte range [start, end) of ciphertext chunk i
+  const ctRange = (i, ctSize) => [i * (ATT_CHUNK + 16), Math.min(ctSize, (i + 1) * (ATT_CHUNK + 16))];
+  function attNonce(base, i) {
+    const n = new Uint8Array(base);
+    const c = u64(i);
+    for (let k = 0; k < 8; k++) n[4 + k] ^= c[k];
+    return n;
+  }
+  function attAad(attId, i, final) {
+    if (typeof attId !== "string" || !ATT_ID.test(attId)) throw new Error("att_id");
+    return concat(ATT_TAG, enc.encode(attId), u64(i), new Uint8Array([final ? 1 : 0]));
+  }
+  function newAttachmentSecret() {
+    return { key: getRandom(32), nonce: getRandom(12) };
+  }
+  const importAttKey = (keyBytes) => subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  async function encryptChunk(key, base, attId, i, final, data) {
+    return new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: attNonce(base, i), additionalData: attAad(attId, i, final) }, key, data));
+  }
+  // Throws on ANY failure (tampering, wrong position, wrong file, wrong final flag).
+  async function decryptChunk(key, base, attId, i, final, data) {
+    return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: attNonce(base, i), additionalData: attAad(attId, i, final) }, key, data));
+  }
+  // Read a Blob/File ONE chunk at a time (File.slice), encrypt it and hand it
+  // to sink(i, ciphertext) (an upload), awaiting it before reading the next.
+  async function encryptBlob(blob, attId, secret, sink, onProgress) {
+    const n = chunkCount(blob.size);
+    const key = await importAttKey(secret.key);
+    for (let i = 0; i < n; i++) {
+      const part = new Uint8Array(await blob.slice(i * ATT_CHUNK, Math.min(blob.size, (i + 1) * ATT_CHUNK)).arrayBuffer());
+      const ct = await encryptChunk(key, secret.nonce, attId, i, i === n - 1, part);
+      part.fill(0);
+      await sink(i, ct);
+      if (onProgress) onProgress((i + 1) / n);
+    }
+    return n;
+  }
+  // getChunk(i) -> Promise<Uint8Array ciphertext of chunk i>; sink(i, plain)
+  // receives each decrypted chunk in order. Throws if anything fails, so a
+  // caller shows nothing partial. meta: { att_id, key, nonce, chunks, size }
+  // (key/nonce as base64url, as in the envelope).
+  async function decryptChunks(meta, getChunk, sink) {
+    const key = await importAttKey(b64d(meta.key, 32));
+    const base = b64d(meta.nonce, 12);
+    let total = 0;
+    for (let i = 0; i < meta.chunks; i++) {
+      const ct = await getChunk(i);
+      const final = i === meta.chunks - 1;
+      const pt = await decryptChunk(key, base, meta.att_id, i, final, ct);
+      if (!final && pt.length !== ATT_CHUNK) throw new Error("chunk size");
+      total += pt.length;
+      await sink(i, pt);
+    }
+    if (total !== meta.size) throw new Error("size");
+    return total;
+  }
+
+  const ATT_TYPES = ["photo", "video", "file", "voice", "doodle", "viewonce"];
+  const ATT_MAX = {   // plaintext bytes; the server checks the ciphertext size too
+    photo: 25 * 1024 * 1024, viewonce: 25 * 1024 * 1024, doodle: 4 * 1024 * 1024,
+    voice: 10 * 1024 * 1024, video: 1024 * 1024 * 1024, file: 1024 * 1024 * 1024,
+  };
+  const ATT_MIMES = {
+    photo: ["image/jpeg"], viewonce: ["image/jpeg"], doodle: ["image/png"],
+    video: ["video/mp4", "video/quicktime"], voice: ["audio/mp4", "audio/webm"],
+  };
+  const VOICE_MAX_MS = 120 * 1000;
+  const VIDEO_MAX_MS = 24 * 3600 * 1000;
+  const THUMB_MAX = 4096;
+  const ATT_KEYS = ["kind", "type", "att_id", "key", "nonce", "chunks", "size", "mime", "name", "width", "height", "duration_ms", "thumb", "reply_to"];
+  const dim = (n) => Number.isInteger(n) && n >= 1 && n <= 16384;
+  function validAttachment(p, L) {
+    if (!exactKeys(p, ATT_KEYS)) return "keys";
+    const t = p.type;
+    if (!ATT_TYPES.includes(t)) return "type";
+    if (typeof p.att_id !== "string" || !ATT_ID.test(p.att_id)) return "att_id";
+    try { b64d(p.key, 32); b64d(p.nonce, 12); } catch (_e) { return "key"; }
+    const max = (L.attMax && L.attMax[t]) || ATT_MAX[t];
+    if (!Number.isInteger(p.size) || p.size < 0 || p.size > max) return "size";
+    if (p.size === 0 && t !== "file") return "size";
+    if (p.chunks !== chunkCount(p.size)) return "chunks";
+    if (typeof p.mime !== "string") return "mime";
+    if (ATT_MIMES[t] ? !ATT_MIMES[t].includes(p.mime) : !/^[a-z]+\/[a-z0-9][a-z0-9.+-]{0,80}$/.test(p.mime)) return "mime";
+    if (!line(p.name, 180, true) || /[/\\]/.test(p.name)) return "name";
+    const imageLike = t === "photo" || t === "viewonce" || t === "doodle";
+    if (imageLike) { if (!dim(p.width) || !dim(p.height)) return "size_px"; }
+    else if (t === "video") { if (!((p.width === null && p.height === null) || (dim(p.width) && dim(p.height)))) return "size_px"; }
+    else if (p.width !== null || p.height !== null) return "size_px";
+    if (t === "voice") { if (!Number.isInteger(p.duration_ms) || p.duration_ms < 0 || p.duration_ms > VOICE_MAX_MS + 1000) return "duration"; }
+    else if (t === "video") { if (!Number.isInteger(p.duration_ms) || p.duration_ms < 0 || p.duration_ms > VIDEO_MAX_MS) return "duration"; }
+    else if (p.duration_ms !== null) return "duration";
+    if (p.thumb !== null) {
+      if (t !== "photo" && t !== "video") return "thumb";   // never for view once
+      let b;
+      try { b = b64d(p.thumb); } catch (_e) { return "thumb"; }
+      if (b.length > THUMB_MAX || b.length < 4 || b[0] !== 0xFF || b[1] !== 0xD8 || b[2] !== 0xFF) return "thumb";
+    }
+    return p.reply_to === null || (typeof p.reply_to === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(p.reply_to)) ? null : "reply_to";
+  }
+
   // ---------- safety code ----------
   // SHA-256 over BOTH people's device Ed25519 public keys (32 bytes each),
   // sorted bytewise and concatenated. The first 30 bytes (240 bits) become
@@ -421,6 +544,8 @@
   const api = {
     supported, generateDevice, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
     encryptV2, openEnvelope, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
+    ATT_CHUNK, ATT_MAX, ATT_TYPES, ATT_ID, chunkCount, ciphertextSize, ctRange, newAttachmentSecret, importAttKey,
+    encryptChunk, decryptChunk, encryptBlob, decryptChunks,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.OrbitE2EE = api;

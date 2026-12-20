@@ -20,7 +20,8 @@ Authorization model (the important part), the same shape as dms.py:
   The server accepts only envelopes addressed to every active device of every
   current member (e2ee.check_group_envelope), stores them as they are, and
   returns a member only the messages created after they joined. Dice stay
-  server-made plaintext; attachments stay plaintext until E3.
+  server-made plaintext. Phase E3: chat attachments too: g_send can name an
+  encrypted upload (`att`), which becomes the message's attachment.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import time
 from flask import request
 
 from . import extras
-from .db import REPLY_SNIPPET
+from .db import REPLY_SNIPPET, AttachmentClaimError
 
 log = logging.getLogger("tailgate")
 
@@ -175,13 +176,13 @@ def install(socketio, cfg, db, allow, h):
                 "kind": "enc", "envelope": h.envelope(row["body"]), "data": extras.loads(row["data"]),
                 "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
                 "reply_to": None, "reply": None, "reactions": {}, **common,
+                **({"opened": [h.uid(lg) for lg in db.viewonce_opened("g:" + gid, row["id"])]}
+                   if extras.att_kind(row) == "viewonce" else {}),
             }
         return {**common,
             "id": row["id"], "group": gid, "author": h.uid(row["author_login"]),
             "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
             "kind": row["kind"], "data": extras.loads(row["data"]), "votes": {},
-            **({"opened": [h.uid(lg) for lg in db.viewonce_opened("g:" + gid, row["id"])]}
-               if row["kind"] == "viewonce" else {}),
             "body": row["body"], "created_at": row["created_at"], "expires_at": row["expires_at"],
             "reply_to": row["reply_to"], "reply": reply_payload(row), "reactions": {},
         }
@@ -441,17 +442,29 @@ def install(socketio, cfg, db, allow, h):
         }
 
     def add_encrypted(g, login: str, data, msg_type: str, fuse=None):
-        """Shared by g_send (text) and g_post (poll, plan): an envelope only,
-        addressed to exactly the current members' active devices."""
+        """Shared by g_send (text, attachments) and g_post (poll, plan): an
+        envelope only, addressed to exactly the current members' active
+        devices. An attachment message also names its finished encrypted
+        upload (`att`), which must be the sender's, for THIS group, and not
+        sent before."""
         if "body" in data or "question" in data or "title" in data:
             return None, "encryption_required"
+        attachment = None
+        meta = {"type": msg_type}
+        if msg_type == "attachment":
+            attachment, meta, err = h.claim_attachment(login, "g:" + g["id"], data.get("att"))
+            if err:
+                return None, err
         text, err = h.check_envelope(data.get("envelope"), g["id"], login, "group", None)
         if err:
             return None, err
         if not h.limiter.allow(login):   # the same budget as DMs
             return None, "rate_limited"
-        meta = {"type": msg_type, **({"fuse": fuse} if fuse else {})}
-        row = add_and_emit(g["id"], login, "enc", text, meta, lifetime=fuse)
+        meta = {**meta, **({"fuse": fuse} if fuse else {})}
+        try:
+            row = add_and_emit(g["id"], login, "enc", text, meta, lifetime=fuse, attachment=attachment)
+        except AttachmentClaimError:
+            return None, "bad_attachment"
         return row, None if row is not None else "not_found"
 
     @socketio.on("g_send")
@@ -466,7 +479,7 @@ def install(socketio, cfg, db, allow, h):
             fuse = extras.fuse_seconds(data.get("fuse"), cfg.message_lifetime_seconds)
         except extras.Invalid as e:
             return {"ok": False, "error": str(e)}
-        row, err = add_encrypted(g, login, data, "text", fuse)
+        row, err = add_encrypted(g, login, data, "attachment" if "att" in data else "text", fuse)
         if err:
             return {"ok": False, "error": err}
         with typing_lock:
@@ -475,15 +488,6 @@ def install(socketio, cfg, db, allow, h):
             h.wake_sweeper()   # so it's deleted on time
         emit_group(g["id"], "g_seen", {"group": g["id"], "uid": h.uid(login), "id": row["id"]})
         return {"ok": True, "id": row["id"]}
-
-    def post_attachment(login: str, gid: str, kind: str, body: str, data: dict, attachment: dict):
-        """Called by uploads_api after the bytes are stored. Re-checks
-        membership at the moment of posting."""
-        g, err = check_member(login, gid, write=True)
-        if err:
-            return None, err
-        row = add_and_emit(g["id"], login, kind, body, data, attachment=attachment)
-        return row, None if row is not None else "not_found"
 
     def can_read(login: str, gid: str) -> bool:
         return check_member(login, gid)[1] is None
@@ -611,7 +615,7 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": err}
         msg_id = msg_id_arg(data)
         row = db.g_get_message(g["id"], msg_id) if msg_id else None
-        if row is None or row["kind"] != "viewonce":
+        if row is None or extras.att_kind(row) != "viewonce":
             return {"ok": False, "error": "not_found"}
         if login != row["author_login"] and login not in viewonce_recipients(g["id"], msg_id, row["author_login"]):
             return {"ok": False, "error": "not_found"}   # joined after it was sent
@@ -635,10 +639,11 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "not_found"}
         if msg["author_login"] == login:
             return {"ok": False, "error": "own_message"}
-        provided = None
+        provided, att = None, None
         if msg["kind"] == "enc":
             # The server can't read it: the reporter's device sends its own
-            # decrypted copy of this ONE message, stored marked as such.
+            # decrypted copy of this ONE message, stored marked as such. For
+            # an attachment, also the key to THAT ONE attachment.
             copy = data.get("copy")
             if not isinstance(copy, str):
                 return {"ok": False, "error": "copy_required"}
@@ -647,7 +652,11 @@ def install(socketio, cfg, db, allow, h):
                 return {"ok": False, "error": "bad_request"}
         if not h.report_limiter.allow(login):
             return {"ok": False, "error": "rate_limited"}
-        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, source="group", provided_body=provided):
+        if msg["kind"] == "enc":
+            att, err = h.report_attachment("g:" + g["id"], msg, data)
+            if err:
+                return {"ok": False, "error": err}
+        if db.dm_add_report(login, msg, cfg.message_lifetime_seconds, source="group", provided_body=provided, att=att):
             h.admin_nudge()
         log.info("A group message was reported to the admin")
         return {"ok": True}
@@ -757,7 +766,7 @@ def install(socketio, cfg, db, allow, h):
 
     return type("Groups", (), {
         "member": staticmethod(member), "on_connect": staticmethod(on_connect), "on_user_removed": staticmethod(on_user_removed),
-        "sweep": staticmethod(sweep), "post_attachment": staticmethod(post_attachment),
+        "sweep": staticmethod(sweep),
         "can_read": staticmethod(can_read), "can_write": staticmethod(can_write),
         "viewonce_recipients": staticmethod(viewonce_recipients),
         "viewonce_opened": staticmethod(viewonce_opened), "delete_reported": staticmethod(delete_reported),

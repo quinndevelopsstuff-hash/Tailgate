@@ -186,6 +186,16 @@ def enc_type(row) -> str | None:
     return (loads(row["data"]) or {}).get("type", "text")   # E1 DM text has no type
 
 
+def att_kind(row) -> str | None:
+    """Phase E3: an encrypted attachment's kind (photo, video, file, voice,
+    doodle, viewonce): the one thing about it the server knows, for quotas,
+    view once and wording. None for anything else."""
+    if row["kind"] != "enc":
+        return None
+    d = loads(row["data"]) or {}
+    return d.get("kind") if d.get("type") == "attachment" else None
+
+
 def vote_target_check(row) -> str | None:
     """For Database.g_put_extra/dm_put_extra: may this message take a vote?"""
     t = enc_type(row)

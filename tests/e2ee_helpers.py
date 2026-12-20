@@ -139,3 +139,78 @@ def dm_enc(client, conv: str, *, event: str = "dm_send", scope: str = "dm", targ
     if target is not None:
         payload["target"] = target
     return client.emit(event, payload, callback=True)
+
+
+# ---- Phase E3: encrypted attachments -----------------------------------------
+# The server only ever sees ciphertext, so random bytes of the right length
+# are all a server test needs. The real chunk format is tested in
+# tests/js/e3_attach.test.js.
+
+ATT_CHUNK = 1024 * 1024
+ATT_CT_CHUNK = ATT_CHUNK + 16
+XH = {"X-Tailgate": "1"}
+
+
+def ct_size(plain: int) -> int:
+    return plain + 16 * max(1, -(-plain // ATT_CHUNK))
+
+
+def ct_chunks(ct: bytes) -> list[bytes]:
+    return [ct[i:i + ATT_CT_CHUNK] for i in range(0, len(ct), ATT_CT_CHUNK)] or [b""]
+
+
+def att_headers(login: str, origin: str, **extra) -> dict:
+    return {"Tailscale-User-Login": login, "Origin": origin, **XH, **extra}
+
+
+def att_start(http, login: str, origin: str, where: dict, kind: str, size: int):
+    return http.post("/api/attach/start", json={**where, "kind": kind, "total_ciphertext_size": size},
+                     headers=att_headers(login, origin))
+
+
+def att_put(http, login: str, origin: str, att: str, idx: int, body: bytes):
+    return http.put(f"/api/attach/{att}/{idx}", data=body, headers=att_headers(login, origin))
+
+
+def att_finish(http, login: str, origin: str, att: str):
+    return http.post(f"/api/attach/{att}/finish", headers=att_headers(login, origin))
+
+
+def upload(http, login: str, origin: str, where: dict, kind: str = "file", plain: int = 100,
+           ct: bytes | None = None) -> tuple[str, bytes]:
+    """start + every chunk + finish. Returns (att_id, the ciphertext stored)."""
+    ct = ct if ct is not None else os.urandom(ct_size(plain))
+    r = att_start(http, login, origin, where, kind, len(ct))
+    assert r.status_code == 200, r.get_data(as_text=True)
+    att = r.get_json()["att"]
+    for i, part in enumerate(ct_chunks(ct)):
+        r = att_put(http, login, origin, att, i, part)
+        assert r.status_code == 200, r.get_data(as_text=True)
+    r = att_finish(http, login, origin, att)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    return att, ct
+
+
+def g_attach(http, client, login: str, origin: str, gid: str, kind: str = "file", plain: int = 100, **extra):
+    """Upload and send an encrypted attachment to a group: (answer, att_id, ciphertext)."""
+    att, ct = upload(http, login, origin, {"group": gid}, kind, plain)
+    return g_send(client, gid, att=att, **extra), att, ct
+
+
+def dm_attach(http, client, login: str, origin: str, conv: str, kind: str = "file", plain: int = 100, **extra):
+    att, ct = upload(http, login, origin, {"conv": conv}, kind, plain)
+    return dm_enc(client, conv, att=att, **extra), att, ct
+
+
+def encrypt_attachment(plain: bytes, att_id: str) -> tuple[bytes, str, str, int]:
+    """The real E3 chunk format (as e2ee.js), for the tests where the admin
+    page decrypts a reported attachment: (ciphertext, key, base nonce, chunks)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key, base = os.urandom(32), os.urandom(12)
+    n = max(1, -(-len(plain) // ATT_CHUNK))
+    aes, out = AESGCM(key), b""
+    for i in range(n):
+        nonce = base[:4] + bytes(a ^ b for a, b in zip(base[4:], i.to_bytes(8, "big")))
+        aad = b"orbit/v1/att" + att_id.encode() + i.to_bytes(8, "big") + bytes([1 if i == n - 1 else 0])
+        out += aes.encrypt(nonce, plain[i * ATT_CHUNK:(i + 1) * ATT_CHUNK], aad)
+    return out, b64(key), b64(base), n

@@ -3,6 +3,8 @@
 Layout under the upload dir (TAILGATE_UPLOAD_DIR):
     files/<uuid4hex>      Files tab, bytes exactly as uploaded
     stories/<uuid4hex>    story media, already metadata-stripped
+    chat/<uuid4hex>       chat attachments: ciphertext only (Phase E3)
+    reports/<uuid4hex>    a reported attachment's ciphertext, kept with its report
     tmp/<uuid4hex>.part   uploads in progress / raw story input
 
 Names on disk are always random; nothing the user sends becomes part of a
@@ -60,8 +62,8 @@ def fmt_gb(n: int) -> str:
 
 
 class Storage:
-    SUBDIRS = ("files", "stories", "chat", "tmp")
-    STORED = ("files", "stories", "chat")   # subdirs that hold finished uploads
+    SUBDIRS = ("files", "stories", "chat", "reports", "tmp")
+    STORED = ("files", "stories", "chat", "reports")   # subdirs that hold finished uploads
 
     def __init__(self, root: Path, explicit: bool, min_free: int):
         self.root = root
@@ -123,6 +125,12 @@ class Storage:
         with self._lock:
             self._tmp_in_use.discard(tmp.name)
         return name
+
+    def hold(self, name: str) -> None:
+        """A final name about to be written outside finalize(): keep the
+        orphan sweep away until mark_stored()."""
+        with self._lock:
+            self._pending.add(name)
 
     def mark_stored(self, name: str) -> None:
         with self._lock:
@@ -213,6 +221,25 @@ class Storage:
         return written
 
     # ---- cleanup -------------------------------------------------------
+
+    def sweep_unlisted(self, sub: str, names: set[str], min_age_s: float) -> int:
+        """Delete files in one subdir that no row lists (older than min_age_s)."""
+        if not self.enabled:
+            return 0
+        removed, now = 0, time.time()
+        with self._lock:
+            pending = set(self._pending)
+        with os.scandir(self.root / sub) as it:
+            for entry in it:
+                if entry.name in names or entry.name in pending or not _NAME.match(entry.name):
+                    continue
+                try:
+                    if now - entry.stat(follow_symlinks=False).st_mtime >= min_age_s:
+                        os.unlink(entry.path)
+                        removed += 1
+                except FileNotFoundError:
+                    pass
+        return removed
 
     def sweep_orphans(self, known: dict[str, set[str]]) -> int:
         """Delete files on disk that no database row refers to (e.g. after a
