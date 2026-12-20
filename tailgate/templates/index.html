@@ -66,7 +66,7 @@
     </div>
     <h1 id="app-title" class="brand large-title">Orbit</h1>
     <div class="topbar-side topbar-right">
-      <button id="settings-btn" class="glass-btn settings-btn" type="button" aria-label="Account and settings">
+      <button id="settings-btn" class="glass-btn settings-btn" type="button" aria-label="Menu: your profile and settings">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       </button>
     </div>
@@ -92,15 +92,21 @@
         <p id="g-empty" class="empty-state">No groups yet. Tap <strong>New group</strong> and pick who to invite. Only people you invite can see a group.</p>
       </div>
       <div id="g-convo" class="dm-convo pane-chat" hidden>
-        <div class="dm-head">
-          <button id="g-back" class="round-btn" type="button" aria-label="Back to chats">
+        <div class="dm-head convo-head">
+          <button id="g-back" class="glass-btn head-back" type="button" aria-label="Back to chats">
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <span id="g-avatar" class="avatar big g-avatar" aria-hidden="true"></span>
-          <span class="dm-who"><span class="dm-name-row"><span id="g-name" class="dm-name"></span><span id="g-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span><span id="g-sub" class="dm-sub"></span></span>
-          <button id="g-more" class="round-btn" type="button" aria-label="Group info">
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
-          </button>
+          <div class="head-pill">
+            <button id="g-who" class="head-who" type="button" aria-label="Group info">
+              <span id="g-avatar" class="avatar head-avatar g-avatar" aria-hidden="true"></span>
+              <span class="dm-name-row"><span id="g-name" class="dm-name"></span><span id="g-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span>
+              <span id="g-sub" class="dm-sub sr-only"></span>
+            </button>
+            <button id="g-more" class="head-icon" type="button" aria-label="Group info">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
+            </button>
+          </div>
+          <span class="head-online-slot"></span>
         </div>
         <div id="scroller" class="scroller">
           <div id="g-e2ee" class="e2ee-top">
@@ -150,18 +156,24 @@
         <p id="dm-empty" class="empty-state">No conversations yet. Tap <strong>New message</strong> to talk one-on-one. DMs burn out after 24 hours too.</p>
       </div>
       <div id="dm-convo" class="dm-convo pane-chat" hidden>
-        <div class="dm-head">
-          <button id="dm-back" class="round-btn" type="button" aria-label="Back to conversations">
+        <div class="dm-head convo-head">
+          <button id="dm-back" class="glass-btn head-back" type="button" aria-label="Back to conversations">
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <span id="dm-avatar" class="avatar big"></span>
-          <span class="dm-who"><span class="dm-name-row"><span id="dm-name" class="dm-name"></span><span id="dm-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span><span id="dm-sub" class="dm-sub"></span></span>
-          <button id="dm-call" class="round-btn" type="button" aria-label="Voice call" hidden>
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg>
-          </button>
-          <button id="dm-more" class="round-btn" type="button" aria-label="Conversation options">
-            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
-          </button>
+          <div class="head-pill">
+            <button id="dm-who" class="head-who" type="button" aria-label="Conversation options">
+              <span id="dm-avatar" class="avatar head-avatar" aria-hidden="true"></span>
+              <span class="dm-name-row"><span id="dm-name" class="dm-name"></span><span id="dm-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span>
+              <span id="dm-sub" class="dm-sub sr-only"></span>
+            </button>
+            <button id="dm-call" class="head-icon" type="button" aria-label="Voice call" hidden>
+              <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M6.6 3.5l2.3 2.3c.6.6.6 1.5.1 2.1L7.6 9.4a12.5 12.5 0 0 0 7 7l1.5-1.4c.6-.5 1.5-.5 2.1.1l2.3 2.3c.6.6.6 1.6 0 2.2l-1.3 1.3c-.8.8-2 1.1-3.1.7A19 19 0 0 1 2.4 7.9c-.4-1.1-.1-2.3.7-3.1l1.3-1.3c.6-.6 1.6-.6 2.2 0z" fill="currentColor"/></svg>
+            </button>
+            <button id="dm-more" class="head-icon" type="button" aria-label="Conversation options">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
+            </button>
+          </div>
+          <span class="head-online-slot"></span>
         </div>
         <div id="dm-scroller" class="scroller">
           <div id="dm-e2ee" class="e2ee-top">
@@ -256,49 +268,118 @@
   <div class="sheet-actions"><button type="button" class="btn ghost" id="online-close">Close</button></div>
 </dialog>
 
-<dialog id="settings" class="sheet">
-  <form id="settings-form" method="dialog">
-    <h2>Menu</h2>
-    <p class="muted">Signed in via Tailscale as <code>{{ me.login }}</code></p>
-    <label for="nickname">Nickname</label>
-    <input id="nickname" name="nickname" type="text" autocomplete="off" placeholder="{{ me.fallback_name }}">
-    <p class="muted small">Leave empty to use your Tailscale name.</p>
-    <p id="settings-error" class="error" hidden></p>
-    <div id="blocked-section" class="blocked-section" hidden>
-      <p class="label">Blocked people</p>
-      <ul id="blocked-list" class="blocked-list"></ul>
-    </div>
-    <div id="push-section" class="push-section" hidden>
-      <p class="label">Notifications</p>
-      <p class="muted small">Notifications never show what was said or who said it, just "New DM", "New message in the chat" or "New story".</p>
-      <button type="button" class="btn primary wide" id="push-enable">Enable notifications</button>
-      <div id="push-on" hidden>
-        <label class="toggle-row"><span>Direct messages and group invites</span><input type="checkbox" id="push-dm"></label>
-        <label class="toggle-row"><span>Messages in my groups</span><input type="checkbox" id="push-chat"></label>
-        <label class="toggle-row"><span>New stories</span><input type="checkbox" id="push-story"></label>
-        <div class="push-actions">
-          <button type="button" class="btn ghost" id="push-test">Send test notification</button>
-          <button type="button" class="btn ghost" id="push-off">Turn off notifications</button>
-        </div>
+<dialog id="settings" class="sheet menu-sheet" aria-label="Menu" data-version="{{ app_version }}">
+  <div class="ms-grab" aria-hidden="true"></div>
+  <div class="ms-screens">
+    <section class="ms-screen" data-screen="main">
+      <div class="ms-hero">
+        <span class="ms-ring"><span id="ms-avatar" class="avatar ms-avatar" aria-hidden="true"></span></span>
+        <h2 id="ms-name" class="ms-name">{{ me.fallback_name }}</h2>
+        <p class="ms-sub">Signed in with Tailscale</p>
       </div>
-      <p id="push-msg" class="muted small" role="status" hidden></p>
-    </div>
-    <div id="devices-section" class="devices-section">
-      <p class="label">Encryption devices</p>
-      <p class="muted small">Each phone or computer where you use Orbit has its own encryption keys. You can have up to 5. Remove ones you no longer use.</p>
-      <ul id="devices-list" class="devices-list"></ul>
-      <p id="devices-msg" class="muted small" role="status" hidden></p>
-    </div>
-    <button type="button" class="menu-row" id="rules-btn">
-      {% include "_flame.html" %}<span>House rules</span>
-      <svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-    </button>
-    <div class="sheet-actions">
-      {% if is_admin %}<a class="btn ghost" href="/admin">Admin</a>{% endif %}
-      <button type="button" class="btn ghost" id="settings-cancel">Close</button>
-      <button type="submit" class="btn primary" id="settings-save">Save</button>
-    </div>
-  </form>
+      <div class="ms-card">
+        <button type="button" class="ms-row" data-go="settings"><span class="ms-ico tint-gray"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span><span class="ms-label">Settings</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button type="button" class="ms-row" data-go="whatsnew" id="ms-whatsnew-row"><span class="ms-ico tint-blue"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9z" fill="currentColor"/><path d="M19 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" fill="currentColor"/></svg></span><span class="ms-label">What&rsquo;s new</span><span class="ms-value">Version {{ app_version }}</span><span id="ms-new-dot" class="ms-dot" aria-label="New" hidden></span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button type="button" class="ms-row" id="rules-btn"><span class="ms-ico tint-orange"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 22a6 6 0 006-6c0-3.5-2.5-5-3.5-8-1 1.5-2 2.5-3.5 3 .5-3-1-6-3-8 0 4-4 6.5-4 11a6 6 0 006 6z" fill="currentColor"/></svg></span><span class="ms-label">House rules</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      </div>
+      {% if is_admin %}
+      <p class="ms-caps">Admin only</p>
+      <div class="ms-card">
+        <a class="ms-row" href="/admin"><span class="ms-ico tint-purple"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z" fill="currentColor"/></svg></span><span class="ms-label">Admin</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></a>
+      </div>
+      {% endif %}
+      <p class="ms-foot">Orbit &middot; version {{ app_version }}</p>
+    </section>
+
+    <section class="ms-screen" data-screen="settings" aria-labelledby="ms-settings-title" hidden>
+      <div class="ms-nav">
+        <button type="button" class="glass-btn ms-back" data-back aria-label="Back"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 id="ms-settings-title" class="ms-title">Settings</h2>
+        <button type="button" class="glass-btn ms-done" data-done>Done</button>
+      </div>
+      <p class="ms-caps">Profile</p>
+      <div class="ms-card">
+        <label class="ms-row ms-field" for="nickname"><span class="ms-label">Nickname</span>
+          <input id="nickname" name="nickname" type="text" autocomplete="off" enterkeyhint="done" placeholder="{{ me.fallback_name }}"></label>
+        <div class="ms-row ms-static"><span class="ms-label">Tailscale account</span><code class="ms-value ms-login">{{ me.login }}</code></div>
+      </div>
+      <p class="ms-note muted small">Leave the nickname empty to use your Tailscale name.</p>
+      <p id="settings-error" class="error" role="alert" hidden></p>
+
+      <p class="ms-caps">Notifications</p>
+      <div class="ms-card ms-pad">
+        <div id="push-section" class="push-section" hidden>
+          <button type="button" class="btn primary wide" id="push-enable">Enable notifications</button>
+          <div id="push-on" hidden>
+            <label class="toggle-row"><span>Direct messages and group invites</span><input type="checkbox" role="switch" id="push-dm"></label>
+            <label class="toggle-row"><span>Messages in my groups</span><input type="checkbox" role="switch" id="push-chat"></label>
+            <label class="toggle-row"><span>New stories</span><input type="checkbox" role="switch" id="push-story"></label>
+            <div class="push-actions">
+              <button type="button" class="btn ghost" id="push-test">Send test notification</button>
+              <button type="button" class="btn ghost" id="push-off">Turn off notifications</button>
+            </div>
+          </div>
+          <p id="push-msg" class="muted small" role="status" hidden></p>
+        </div>
+        <p class="ms-push-none muted small">Notifications work when Orbit is on your Home Screen, on a browser that supports them.</p>
+      </div>
+      <p class="ms-note muted small">Notifications never show what was said or who said it, just &ldquo;New DM&rdquo;, &ldquo;New message in the chat&rdquo; or &ldquo;New story&rdquo;.</p>
+
+      <p class="ms-caps">Privacy</p>
+      <div class="ms-card">
+        <button type="button" class="ms-row" data-go="devices"><span class="ms-ico tint-gray"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span><span class="ms-label">Encryption devices</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button type="button" class="ms-row" data-go="blocked"><span class="ms-ico tint-gray"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M6.5 17.5l11-11" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span><span class="ms-label">Blocked people</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      </div>
+
+      <p class="ms-caps">About</p>
+      <div class="ms-card">
+        <button type="button" class="ms-row" data-go="about"><span class="ms-ico tint-blue"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.01" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="ms-label">What Orbit can and can&rsquo;t see</span><svg class="chev" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      </div>
+    </section>
+
+    <section class="ms-screen" data-screen="devices" aria-labelledby="ms-devices-title" hidden>
+      <div class="ms-nav">
+        <button type="button" class="glass-btn ms-back" data-back aria-label="Back"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 id="ms-devices-title" class="ms-title">Devices</h2>
+        <button type="button" class="glass-btn ms-done" data-done>Done</button>
+      </div>
+      <div id="devices-section" class="devices-section ms-card ms-pad">
+        <p class="muted small">Each phone or computer where you use Orbit has its own encryption keys. You can have up to 5. Remove ones you no longer use.</p>
+        <ul id="devices-list" class="devices-list"></ul>
+        <p id="devices-msg" class="muted small" role="status" hidden></p>
+      </div>
+    </section>
+
+    <section class="ms-screen" data-screen="blocked" aria-labelledby="ms-blocked-title" hidden>
+      <div class="ms-nav">
+        <button type="button" class="glass-btn ms-back" data-back aria-label="Back"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 id="ms-blocked-title" class="ms-title">Blocked</h2>
+        <button type="button" class="glass-btn ms-done" data-done>Done</button>
+      </div>
+      <div id="blocked-section" class="blocked-section ms-card ms-pad" hidden>
+        <ul id="blocked-list" class="blocked-list"></ul>
+      </div>
+      <p class="ms-blocked-none muted small">You haven&rsquo;t blocked anyone. You can block someone from a DM&rsquo;s &ctdot; menu.</p>
+    </section>
+
+    <section class="ms-screen" data-screen="about" aria-labelledby="ms-about-title" hidden>
+      <div class="ms-nav">
+        <button type="button" class="glass-btn ms-back" data-back aria-label="Back"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 id="ms-about-title" class="ms-title">What Orbit sees</h2>
+        <button type="button" class="glass-btn ms-done" data-done>Done</button>
+      </div>
+      <div id="about-text" class="ms-card ms-pad about-text"><p class="muted small">Loading&hellip;</p></div>
+    </section>
+
+    <section class="ms-screen" data-screen="whatsnew" aria-labelledby="ms-whatsnew-title" hidden>
+      <div class="ms-nav">
+        <button type="button" class="glass-btn ms-back" data-back aria-label="Back"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <h2 id="ms-whatsnew-title" class="ms-title">What&rsquo;s new</h2>
+        <button type="button" class="glass-btn ms-done" data-done>Done</button>
+      </div>
+      <div id="whatsnew-list" class="whatsnew-list"><p class="muted small">Loading&hellip;</p></div>
+    </section>
+  </div>
 </dialog>
 
 <div id="menu-backdrop" class="menu-backdrop" hidden></div>
@@ -626,5 +707,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/media-prep.js') }} {{ url_for('static', filename='js/mp4strip.js') }} {{ url_for('static', filename='js/attach.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devicestore.js') }} {{ url_for('static', filename='js/prekeystore.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/secure.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/sharedcore.js') }} {{ url_for('static', filename='js/shared.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/media-prep.js') }} {{ url_for('static', filename='js/mp4strip.js') }} {{ url_for('static', filename='js/attach.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devicestore.js') }} {{ url_for('static', filename='js/prekeystore.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/secure.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/sharedcore.js') }} {{ url_for('static', filename='js/shared.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }} {{ url_for('static', filename='js/ui.js') }}"></script>
 {% endblock %}

@@ -21,8 +21,8 @@
     onlineBtn: $("online-btn"), onlineCount: $("online-count"), onlineAvatars: $("online-avatars"),
     onlineSheet: $("online-sheet"), onlineList: $("online-list"), onlineClose: $("online-close"),
     title: $("app-title"), attach: $("attach-btn"),
-    settings: $("settings"), settingsBtn: $("settings-btn"), settingsForm: $("settings-form"),
-    settingsCancel: $("settings-cancel"), settingsError: $("settings-error"), nickname: $("nickname"),
+    settings: $("settings"), settingsBtn: $("settings-btn"),
+    settingsError: $("settings-error"), nickname: $("nickname"),
     menu: $("msg-menu"), menuBackdrop: $("menu-backdrop"), menuEmojis: $("menu-emojis"),
     menuReply: $("menu-reply"), menuCopy: $("menu-copy"), menuReport: $("menu-report"), menuExpiry: $("menu-expiry"),
     welcome: $("welcome"), rulesAgree: $("rules-agree"), rulesClose: $("rules-close"), rulesError: $("rules-error"),
@@ -1397,6 +1397,7 @@
     state.reactionSet = h.reactions;
     state.rulesOk = h.me.rules_ok;
     state.rulesVersion = h.rules_version;
+    state.version = Number.isInteger(h.version) ? h.version : 0;   // the newest changelog entry (Phase E4)
     state.calls = h.calls === true;   // a flag only; TURN details arrive during a call
     state.blocked = false;
     state.users = new Map(Object.entries(h.users));
@@ -1471,25 +1472,31 @@
     tab.addEventListener("click", () => showPane(tab.dataset.pane));
   }
 
-  // ---------- menu sheet (nickname, rules, blocked people) ----------
+  // ---------- menu sheet (ui.js draws its screens) ----------
   els.settingsBtn.addEventListener("click", () => {
     els.nickname.value = state.me ? state.me.nickname : "";
     els.settingsError.hidden = true;
     document.dispatchEvent(new CustomEvent("tailgate:settings"));
     openSheet(els.settings);
   });
-  els.settingsCancel.addEventListener("click", () => els.settings.close());
-  els.settingsForm.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    socket.timeout(8000).emit("set_nickname", { nickname: els.nickname.value }, (err, res) => {
+  // Phase E4: the nickname is saved on Done or when the field loses focus.
+  // -> Promise<boolean> (true: saved or nothing to save)
+  window.Tailgate.saveNickname = () => new Promise((resolve) => {
+    const v = els.nickname.value;
+    if (!state.me || v.trim() === (state.me.nickname || "")) { resolve(true); return; }
+    socket.timeout(8000).emit("set_nickname", { nickname: v }, (err, res) => {
       if (err || !res.ok) {
-        els.settingsError.textContent = "Couldn't save. Try again.";
+        els.settingsError.textContent = "Couldn't save your nickname. Try again.";
         els.settingsError.hidden = false;
+        resolve(false);
         return;
       }
+      els.settingsError.hidden = true;
       state.me.nickname = res.nickname;
       state.me.name = res.name;
-      els.settings.close();
+      els.nickname.value = res.nickname;
+      document.dispatchEvent(new CustomEvent("tailgate:me"));
+      resolve(true);
     });
   });
 
