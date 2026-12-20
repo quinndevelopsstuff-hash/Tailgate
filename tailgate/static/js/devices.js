@@ -1,11 +1,13 @@
 // Orbit device keys and key directory (Phase E1).
 //
 // This device's keys: an X25519 pair (key agreement) and an Ed25519 pair
-// (signing), made by OrbitE2EE.generateDevice with NON-EXTRACTABLE private
-// keys and kept as CryptoKey objects in IndexedDB ("orbit-e2ee"). The page
-// can use them; nothing can read them out. Only the public bundle goes to
-// the server (device_register), which checks its signature and keeps it in
-// the key directory.
+// (signing). devicestore.js keeps them in IndexedDB ("orbit-e2ee") as
+// PKCS#8 bytes (record format v2) and re-imports them as NON-EXTRACTABLE
+// CryptoKeys on every load; a new record is read back and checked before
+// the device is registered. A record that exists but can't be loaded is
+// never replaced silently: Settings and a status line say so. Only the
+// public bundle goes to the server (device_register), which checks its
+// signature and keeps it in the key directory.
 //
 // Also here: the keys_for cache (the public bundles of the two people in a
 // DM), the "Encryption devices" list in Settings, and the per-conversation
@@ -15,7 +17,8 @@
   "use strict";
   const T = window.Tailgate;
   const E = window.OrbitE2EE;
-  if (!T || !E) return;
+  const DS = window.OrbitDeviceStore;
+  if (!T || !E || !DS) return;
   const { socket, el } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -29,23 +32,30 @@
       req.onerror = () => reject(req.error);
     });
   }
-  async function idbGet() {
+  // A fresh connection per call, closed afterwards, so a read-back really
+  // comes from storage.
+  async function idbReq(mode, fn) {
     const db = await idb();
-    return new Promise((resolve, reject) => {
-      const r = db.transaction(STORE, "readonly").objectStore(STORE).get(KEY);
-      r.onsuccess = () => resolve(r.result || null);
-      r.onerror = () => reject(r.error);
-    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, mode);
+        const r = fn(tx.objectStore(STORE));
+        let out;
+        if (r) { r.onsuccess = () => { out = r.result; }; r.onerror = () => reject(r.error); }
+        tx.oncomplete = () => resolve(out);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error("abort"));
+      });
+    } finally { db.close(); }
   }
-  async function idbPut(value) {
-    const db = await idb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).put(value, KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  }
+  const MARK = "v1-mark";
+  const backend = {
+    has: async () => (await idbReq("readonly", (st) => st.getKey(KEY))) !== undefined,   // doesn't deserialize the value
+    get: async () => (await idbReq("readonly", (st) => st.get(KEY))) || null,
+    put: (rec) => idbReq("readwrite", (st) => { st.put(rec, KEY); st.delete(MARK); }),
+    mark: (m) => idbReq("readwrite", (st) => { st.put(m, MARK); }),
+    getMark: async () => (await idbReq("readonly", (st) => st.get(MARK))) || null,
+  };
 
   // ---------- this device ----------
   // status: "loading" -> "ready" | "too_many" | "error"
@@ -59,16 +69,30 @@
   D.whenSettled = () => (D.status !== "loading" ? Promise.resolve() : new Promise((r) => readyWaiters.push(r)));
   D.ready = () => D.status === "ready" && !!D.device;
 
+  // D.notice: why this device's keys were replaced (shown in Settings).
+  // D.errorText: why there are no usable keys at all.
+  D.notice = ""; D.errorText = "";
+  let persisted = false;
   async function newDevice() {
-    const g = await E.generateDevice(Date.now());
-    const rec = { deviceId: g.deviceId, createdAt: g.createdAt, xPriv: g.xPriv, edPriv: g.edPriv, bundle: g.bundle };
-    await idbPut(rec);
-    return rec;
+    const dev = await DS.create(E, backend, Date.now());   // saved, read back, checked
+    if (!persisted && navigator.storage && navigator.storage.persist) {
+      persisted = true;
+      navigator.storage.persist().catch(() => {});
+    }
+    return dev;
   }
   async function loadDevice() {
-    const rec = await idbGet();
-    if (rec && rec.bundle && rec.xPriv && rec.edPriv) return rec;
-    return newDevice();
+    const r = await DS.load(E, backend);
+    if (r.state === "ok") return r.device;
+    if (r.state === "unavailable") throw new DS.StoreError("unavailable");
+    if (r.state === "broken") {
+      D.notice = "This device's encryption keys couldn't be loaded" + (r.reason === "legacy" ? " (they were saved in an older format this device can't read back)" : "") +
+        ", so Orbit set up new ones. Messages sent to the old keys can't be read here. You can remove the old entry below.";
+      const dev = await newDevice();
+      T.showStatus("This device's encryption keys couldn't be loaded, so Orbit set up new ones. See Settings → Encryption devices.", 10000);
+      return dev;
+    }
+    return newDevice();   // no record: first run
   }
   const emitAck = (ev, data) => new Promise((resolve) => {
     socket.timeout(8000).emit(ev, data, (err, res) => resolve(err ? { ok: false, error: "timeout" } : res));
@@ -86,10 +110,17 @@
         res = await emitAck("device_register", rec.bundle);
       }
       D.device = Object.assign({}, rec, { xPub: rec.bundle.x25519_pub, edPub: rec.bundle.ed25519_pub });
-      if (res.ok) { setStatus("ready"); watchAccount(); }
+      if (res.ok) { D.errorText = ""; setStatus("ready"); watchAccount(); }
       else if (res.error === "too_many_devices") { D.max = res.max || 5; setStatus("too_many"); }
       else if (D.status === "loading" || res.error !== "timeout") setStatus("error");
-    } catch (_e) {
+    } catch (e) {
+      const code = e && e.code;
+      if (code === "verify_failed" || code === "save_failed") {
+        D.errorText = "Orbit couldn't save this device's encryption keys, so it didn't add this device: they would have been lost. Encrypted chats won't work here until it can. Make sure there's free storage, then reopen Orbit.";
+        T.showStatus("Orbit couldn't save this device's encryption keys. See Settings → Encryption devices.", 10000);
+      } else if (code === "unavailable") {
+        D.errorText = "This device's encryption keys couldn't be loaded. Reopen Orbit to try again.";
+      }
       setStatus("error");
     }
   }
@@ -190,15 +221,21 @@
     socket.timeout(8000).emit("device_list", (err, res) => {
       if (err || !res || !res.ok) { showMsg("Couldn't load your devices."); return; }
       const mine = D.device && D.device.deviceId;
-      if (D.status === "too_many") showMsg("This device can't use encrypted chats yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
-      else if (D.status === "error") showMsg("Encryption keys couldn't be set up on this device. Reopen Orbit to try again.");
-      else showMsg("");
-      ui.list.replaceChildren(...res.devices.map((d) => {
+      const lines = [];
+      if (D.status === "too_many") lines.push("This device can't use encrypted chats yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
+      else if (D.status === "error") lines.push(D.errorText || "Encryption keys couldn't be set up on this device. Reopen Orbit to try again.");
+      if (D.notice) lines.push(D.notice);
+      showMsg(lines.join("\n"));
+      // this device first, clearly marked, so old entries are easy to spot
+      const devices = res.devices.slice().sort((a, b) => (b.device_id === mine) - (a.device_id === mine));
+      ui.list.replaceChildren(...devices.map((d) => {
         const li = el("li", "device-row");
         const txt = el("span", "device-text");
         const isThis = d.device_id === mine;
-        txt.append(el("span", "device-name", isThis ? "This device" : "Device " + d.device_id.slice(0, 6)),
-          el("span", "device-sub", "Added " + fmtDate(d.created_at) + (isThis ? "" : " · last used " + fmtDate(d.last_seen))));
+        const name = el("span", "device-name", isThis ? "This device" : "Device " + d.device_id.slice(0, 6));
+        if (isThis) { li.classList.add("this-device"); name.appendChild(el("span", "device-badge", "in use here")); }
+        txt.append(name,
+          el("span", "device-sub", (isThis ? "Device " + d.device_id.slice(0, 6) + " · added " : "Added ") + fmtDate(d.created_at) + (isThis ? "" : " · last used " + fmtDate(d.last_seen))));
         li.appendChild(txt);
         if (!isThis) {
           const b = el("button", "btn ghost small-btn", "Remove");

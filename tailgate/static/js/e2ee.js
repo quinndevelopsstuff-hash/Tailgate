@@ -103,6 +103,54 @@
     };
   }
 
+  // Storage format v2 (devicestore.js): the pairs are generated EXTRACTABLE
+  // only so their private keys can be exported once as PKCS#8 bytes for
+  // IndexedDB; the page then uses non-extractable copies re-imported from
+  // those bytes (importDeviceKeys). The extractable CryptoKeys never leave
+  // this function. (iPhone home-screen apps can lose CryptoKey objects
+  // stored in IndexedDB across a relaunch; plain bytes survive.)
+  async function generateDeviceForStorage(now) {
+    const x = await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+    const ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+    const deviceId = b64e(getRandom(16));
+    const createdAt = now || Date.now();
+    const xPub = await raw(x.publicKey), edPub = await raw(ed.publicKey);
+    const sig = new Uint8Array(await subtle.sign({ name: "Ed25519" }, ed.privateKey, bundleBytes(deviceId, xPub, edPub, createdAt)));
+    return {
+      deviceId, createdAt,
+      xPkcs8: new Uint8Array(await subtle.exportKey("pkcs8", x.privateKey)),
+      edPkcs8: new Uint8Array(await subtle.exportKey("pkcs8", ed.privateKey)),
+      bundle: { device_id: deviceId, x25519_pub: b64e(xPub), ed25519_pub: b64e(edPub), created_at: createdAt, bundle_sig: b64e(sig) },
+    };
+  }
+  // PKCS#8 bytes -> NON-extractable private keys, as generateDevice makes them.
+  async function importDeviceKeys(xPkcs8, edPkcs8) {
+    return {
+      xPriv: await subtle.importKey("pkcs8", xPkcs8, { name: "X25519" }, false, ["deriveBits"]),
+      edPriv: await subtle.importKey("pkcs8", edPkcs8, { name: "Ed25519" }, false, ["sign"]),
+    };
+  }
+  // Proves the private keys work AND belong to the public bundle: an Ed25519
+  // signature that verifies under bundle.ed25519_pub, and an X25519 secret
+  // derived with xPriv that matches the one a fresh pair derives against
+  // bundle.x25519_pub. -> true | false, never throws.
+  async function checkDeviceKeys(dev) {
+    try {
+      const b = dev.bundle;
+      const probe = getRandom(32);
+      const sig = await subtle.sign({ name: "Ed25519" }, dev.edPriv, probe);
+      const edPub = await subtle.importKey("raw", b64d(b.ed25519_pub, 32), { name: "Ed25519" }, false, ["verify"]);
+      if (!(await subtle.verify({ name: "Ed25519" }, edPub, sig, probe))) return false;
+      const eph = await subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
+      const xPub = await subtle.importKey("raw", b64d(b.x25519_pub, 32), { name: "X25519" }, false, []);
+      const a = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: eph.publicKey }, dev.xPriv, 256));
+      const c = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: xPub }, eph.privateKey, 256));
+      return a.length === 32 && compareBytes(a, c) === 0;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   async function verifyBundle(b) {
     try {
       const xPub = b64d(b.x25519_pub, 32), edPub = b64d(b.ed25519_pub, 32);
@@ -542,7 +590,7 @@
   }
 
   const api = {
-    supported, generateDevice, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
+    supported, generateDevice, generateDeviceForStorage, importDeviceKeys, checkDeviceKeys, verifyBundle, encryptDM, decryptDM, safetyCode, b64e, b64d, bundleBytes,
     encryptV2, openEnvelope, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
     ATT_CHUNK, ATT_MAX, ATT_TYPES, ATT_ID, chunkCount, ciphertextSize, ctRange, newAttachmentSecret, importAttKey,
     encryptChunk, decryptChunk, encryptBlob, decryptChunks,

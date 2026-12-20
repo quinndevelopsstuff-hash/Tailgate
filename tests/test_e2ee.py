@@ -14,7 +14,7 @@ reporter's copy, flagged as such; and nothing from an envelope is logged.
 
 The crypto itself (round trip, tampering, wrong device, replays) is in
 tests/js/e2ee.test.js (and the key-change notices in tests/js/keywatch.test.js; E3 attachments
-in tests/js/e3_attach.test.js and mp4strip.test.js),
+in tests/js/e3_attach.test.js and mp4strip.test.js; device key storage in devicestore.test.js),
 run with Node; test_js_crypto_suite below runs them too when `node` is installed.
 """
 
@@ -367,7 +367,7 @@ class E2EETest(unittest.TestCase):
 
     def test_js_crypto_suite(self):
         node = shutil.which("node")
-        files = ["e2ee.test.js", "e2ee_v2.test.js", "keywatch.test.js", "e3_attach.test.js", "mp4strip.test.js"]
+        files = ["e2ee.test.js", "e2ee_v2.test.js", "keywatch.test.js", "e3_attach.test.js", "mp4strip.test.js", "devicestore.test.js"]
         if not node:
             self.skipTest("node is not installed; run: node --test " + " ".join("tests/js/" + f for f in files))
         r = subprocess.run([node, "--test", *(str(REPO / "tests" / "js" / f) for f in files)],
