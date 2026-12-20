@@ -1040,6 +1040,14 @@ body.doodling { overflow: hidden; }
 .e2ee-plain { font-size: 11px; color: var(--text-2); font-weight: 600; padding: 0 4px 2px; }
 .msg.mine .e2ee-plain { color: rgba(255, 255, 255, 0.8); }
 .msg.undecryptable .text { font-style: italic; color: var(--text-2); }
+/* Phase E2: dice are rolled by the server (they don't hide the label);
+   "sending…" while a slow encrypted send runs */
+.e2ee-server { font-size: 11px; color: var(--text-2); font-weight: 600; padding: 0 4px 2px; }
+.msg.mine .e2ee-server { color: rgba(255, 255, 255, 0.8); }
+.msg.pending .bubble { opacity: .6; }
+.e2ee-warning { white-space: pre-line; }
+.dm-banner { white-space: pre-line; }
+.g-joined { margin-top: -4px; }
 .msg.mine.undecryptable .text { color: rgba(255, 255, 255, 0.8); }
 /* verify sheet: 12 groups of 5 digits */
 .safety-code {

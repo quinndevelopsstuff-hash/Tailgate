@@ -5,10 +5,18 @@
 // and the "New group" sheet. The server checks membership on every event;
 // this file only ever shows what it was sent.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
+//
+// Phase E2: text, polls, plans, votes and reactions are end-to-end encrypted
+// to every active device of every current member (secure.js, shared with
+// DMs). Dice are rolled by the server; photos, files, voice and doodles stay
+// plaintext until E3. Sending is blocked (never a plaintext fallback) while
+// a member has no encryption keys.
 (() => {
   "use strict";
   const T = window.Tailgate;
-  if (!T) return;
+  const S = window.OrbitSecure;
+  const D = T && T.e2ee;
+  if (!T || !S || !D) return;
   const { socket, el, state } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -17,6 +25,8 @@
     groupsCaps: $("g-groups-caps"), invitesSection: $("g-invites-section"), invites: $("g-invites"),
     convo: $("g-convo"), back: $("g-back"), avatar: $("g-avatar"), name: $("g-name"), sub: $("g-sub"), more: $("g-more"),
     badge: $("g-badge"), tab: $("tab-chat"), welcome: $("welcome"),
+    label: $("g-e2ee-label"), headLock: $("g-head-lock"), keychange: $("g-keychange"), banner: $("g-banner"),
+    joined: $("g-joined"), composer: $("composer"),
     // new group
     newDialog: $("g-new"), newForm: $("g-new-form"), newName: $("g-new-name"), newEmoji: $("g-new-emoji"),
     newPeople: $("g-new-people"), newPeopleEmpty: $("g-new-people-empty"), newError: $("g-new-error"),
@@ -65,6 +75,8 @@
   const membersText = (n) => n + (n === 1 ? " member" : " members");
 
   // ---------- the group view ----------
+  const ctx = () => (current ? { scope: "group", id: current.id } : null);
+  const reply = (p) => p.then((res) => res, () => ({ ok: false, error: "encrypt_failed" }));
   const view = T.createChatView({
     messages: $("messages"), scroller: $("scroller"), seenRow: $("seen-row"), typing: $("typing"),
     replyBar: $("reply-bar"), replyName: $("reply-name"), replySnippet: $("reply-snippet"), replyCancel: $("reply-cancel"),
@@ -72,20 +84,79 @@
     seenMode: "group",
     visible: () => !!current && !ui.pane.hidden && !ui.convo.hidden && ui.welcome.hidden,
     backend: {
-      send: (payload, cb) => socket.timeout(8000).emit("g_send", Object.assign({ group: current.id }, payload), cb),
-      react: (id, emoji, cb) => socket.timeout(6000).emit("g_react", { group: current.id, id, emoji }, cb),
+      // text, polls, plans, votes and reactions are end-to-end encrypted (secure.js)
+      send: (payload, cb) => { reply(chat.sendText(ctx(), payload)).then((res) => cb(null, res)); },
+      react: (id, emoji, cb) => { reply(chat.react(ctx(), id, emoji)).then((res) => cb(null, res)); },
       seen: (id) => { socket.emit("g_seen", { group: current.id, id }); setUnread(current.id, false); },
       typing: () => socket.emit("g_typing", { group: current.id }),
       report: (entry) => report(entry),
       // the "+" menu: every one of these is checked for membership on the server
-      post: (payload, cb) => socket.timeout(8000).emit("g_post", Object.assign({ group: current.id }, payload), cb),
-      vote: (id, choice, cb) => socket.timeout(6000).emit("g_vote", { group: current.id, id, choice }, cb),
+      post: (payload, cb) => { reply(chat.post(ctx(), payload)).then((res) => cb(null, res)); },
+      vote: (id, choice, cb) => { reply(chat.vote(ctx(), id, choice)).then((res) => cb(null, res)); },
       closePoll: (id, cb) => socket.timeout(6000).emit("g_poll_close", { group: current.id, id }, cb),
       viewOnce: (id, cb) => socket.timeout(6000).emit("g_viewonce_open", { group: current.id, id }, cb),
       attachHeaders: () => ({ "X-Group": current.id }),
     },
     plusBtn: $("attach-btn"), uploads: $("chat-uploads"),
-    onSendError: (err) => { if (err === "not_found" && current) loadGroup(current.id); },
+    onSendError: (err) => {
+      if (!current) return;
+      if (err === "not_found") loadGroup(current.id);
+      if (err === "no_keys" || err === "no_device" || err === "devices_changed" || err === "members_changed") {
+        D.invalidate("g:" + current.id);
+        refreshE2EE();
+      }
+    },
+    decorate: (e) => S.decorate(e),
+  });
+  const chat = S.createChat({ scope: "group", view, key: "group",
+    events: { send: "g_send", post: "g_post", vote: "g_vote", react: "g_react" } });
+  const enqueue = chat.enqueue;
+
+  // ---------- end-to-end encryption: label, notices, key changes ----------
+  let keysNow = null;   // keys of the open group, when known
+  function renderE2EE() {
+    const on = !!current && !!keysNow && keysNow.id === current.id;
+    const st = on ? S.labelState(keysNow, view) : { active: false, missing: [] };
+    ui.label.hidden = !st.active;
+    ui.headLock.hidden = !st.active;
+    const lines = on ? S.changeNotices(keysNow, T.nameOf) : [];
+    ui.keychange.textContent = lines.join("\n");
+    ui.keychange.hidden = !lines.length;
+    // a member with no keys yet: nothing can be sent (no plaintext fallback, ever)
+    let note = "";
+    if (current) {
+      if (D.status === "too_many") note = "This device can't send encrypted messages: you already have " + D.max + " devices. Remove one in the menu, under Encryption devices.";
+      else if (D.status === "error") note = "Encryption keys aren't set up on this device. Reopen Orbit to try again.";
+      else if (st.missing.length) {
+        note = st.missing.filter((u) => u !== me()).map((u) => T.nameOf(u) + " hasn't set up encryption yet; messages can't be sent until they open the latest Orbit.").join("\n");
+      }
+    }
+    view.keepBottom(() => { ui.banner.textContent = note; ui.banner.hidden = !note; });
+    view.canSend = !!current && !note && D.ready();
+    view.updateSendState();
+  }
+
+  async function refreshE2EE() {
+    if (!current) return;
+    const c = ctx();
+    const ks = await chat.keysOf(c);
+    if (!isOpen(c.id)) return;
+    keysNow = ks;
+    if (ks) {
+      const changed = S.checkKeys(c, ks);
+      if (changed.length) {
+        T.showStatus((changed.includes(me()) ? "Your security code changed." : T.nameOf(changed[0]) + "'s security code changed.")
+          + " You can verify it in the group info.", 4000);
+      }
+    }
+    renderE2EE();
+  }
+  // tapping the label opens the info sheet (each member has a Verify button)
+  ui.label.addEventListener("click", () => openInfo());
+  document.addEventListener("orbit:verify", () => { if (current) renderE2EE(); });
+  document.addEventListener("orbit:e2ee", () => { if (current) loadGroup(current.id); refreshList(); });
+  document.addEventListener("orbit:keys", (ev) => {
+    if (current && !ev.detail.conv && (!ev.detail.group || ev.detail.group === current.id)) refreshE2EE();
   });
 
   // ---------- list ----------
@@ -138,7 +209,13 @@
     g.muted.hidden = !d.muted;
     if (d.last && d.last.expires_at > T.now()) {
       const who = d.last.kind === "system" ? "" : d.last.author === me() ? "You: " : T.nameOf(d.last.author) + ": ";
-      g.preview.textContent = who + d.last.body.replace(/\s+/g, " ");
+      let body = d.last.body;
+      if (d.last.kind === "enc") {
+        const got = chat.cached({ id: d.id }, d.last.id);
+        body = got ? S.previewOf(got) : "Encrypted message";
+        if (!got && d.last.envelope) previewDecrypt(g);
+      }
+      g.preview.textContent = who + body.replace(/\s+/g, " ");
       T.applyEmber(g.li, g.label, d.last.created_at, d.last.expires_at, T.now());
     } else {
       g.preview.textContent = membersText(d.members);
@@ -147,6 +224,18 @@
     }
     g.dot.hidden = !d.unread;
     g.li.classList.toggle("unread", !!d.unread);
+  }
+
+  function previewDecrypt(g) {
+    const d = g.data, last = d.last;
+    if (!D.ready() || last.pending) return;
+    last.pending = true;
+    const c = { scope: "group", id: d.id };
+    enqueue(async () => chat.prepare(c, { id: last.id, group: d.id, author: last.author, kind: "enc",
+      envelope: last.envelope, data: last.data, created_at: last.created_at, expires_at: last.expires_at },
+    await chat.keysOf(c))).then(() => {
+      if (groups.get(d.id) === g && g.data.last === last) fillRow(g);
+    });
   }
 
   function buildInvite(inv) {
@@ -224,12 +313,13 @@
   function setHeader(h) {
     if (!current || current.id !== h.id) view.setFuse(null);   // a short fuse belongs to one chat
     current = h;
+    if (!current || current.id !== h.id) keysNow = null;
     paintAvatar(ui.avatar, h.id, h.name, h.emoji);
     ui.name.textContent = h.name;
     ui.sub.textContent = membersText(h.members) + (h.muted ? " \u00B7 muted" : "");
     ui.sub.classList.add("g-members-sub");
-    view.canSend = true;
-    view.updateSendState();
+    if (h.joined_later !== undefined) ui.joined.hidden = !h.joined_later;
+    renderE2EE();
   }
 
   function showConvo(on) {
@@ -247,6 +337,7 @@
       view.lastSeenSent = null;
     }
     T.showPane("pane-chat");
+    if (!current || current.id !== h.id) ui.joined.hidden = true;
     setHeader({ id: h.id, name: h.name, emoji: h.emoji, members: h.members, owner: !!h.owner, muted: !!h.muted });
     showConvo(true);
     loadGroup(h.id);
@@ -262,18 +353,49 @@
         return;
       }
       setHeader(res.group);
-      view.seenBy = new Map(Object.entries(res.seen));
-      view.lastSeenSent = res.seen[me()] || null;
-      view.replaceAll(res.messages);
-      view.maybeMarkSeen();
-      requestAnimationFrame(view.maybeMarkSeen);
+      enqueue(async () => {
+        const c = { scope: "group", id: gid };
+        const keys = await chat.keysOf(c);
+        const shown = [];
+        for (const m of res.messages) shown.push(await chat.prepare(c, m, keys));
+        if (!isOpen(gid)) return;
+        const batch = new Map(shown.map((d) => [d.id, d]));
+        for (const d of shown) fillReply(d, batch);
+        view.seenBy = new Map(Object.entries(res.seen));
+        view.lastSeenSent = res.seen[me()] || null;
+        view.replaceAll(shown);
+        view.maybeMarkSeen();
+        requestAnimationFrame(view.maybeMarkSeen);
+        await refreshE2EE();
+      });
     });
+  }
+
+  // Reply quotes of encrypted messages come from messages this device has
+  // already decrypted (the server doesn't know the reply target).
+  function quoteOf(target) {
+    if (!target || target.undecryptable || target.pending) return null;
+    const text = S.previewOf(target);
+    const body = text.length > 120 ? text.slice(0, 120).trimEnd() + "\u2026" : text;
+    return { id: target.id, expired: false, author: target.author, name: target.name, body };
+  }
+  function fillReply(d, batch) {
+    if (!d.e2ee || d.reply_to == null) return d;
+    const fromBatch = batch && batch.get(d.reply_to);
+    const fromView = view.msgs.get(String(d.reply_to));
+    d.reply = quoteOf(fromBatch || (fromView && fromView.data)) || { id: d.reply_to, expired: true };
+    return d;
   }
 
   function closeGroup() {
     T.closeMenu();
     for (const d of [ui.info, ui.invite]) if (d.open) d.close();
     current = null;
+    keysNow = null;
+    ui.label.hidden = true;
+    ui.headLock.hidden = true;
+    ui.keychange.hidden = true;
+    ui.banner.hidden = true;
     view.cancelReply();
     view.clearTypers();
     view.replaceAll([]);
@@ -359,6 +481,14 @@
       av.style.setProperty("background", T.colorFor(m.uid));
       row.append(av, el("span", "person-name", m.uid === me() ? m.name + " (you)" : m.name));
       if (m.owner) row.append(el("span", "person-owner", "owner"));
+      if (m.uid !== me()) {
+        // the SAME pairwise safety code as your DM with them
+        const vb = el("button", "btn ghost small-btn", "Verify");
+        vb.type = "button";
+        vb.setAttribute("aria-label", "Verify encryption with " + m.name);
+        vb.addEventListener("click", () => { if (current) S.openVerify(ctx(), m.uid, m.name); });
+        row.append(vb);
+      }
       if (g.owner && m.uid !== me()) {
         const rm = el("button", "btn danger small-btn", "Remove");
         rm.type = "button";
@@ -383,14 +513,15 @@
     });
   }
 
-  ui.more.addEventListener("click", () => {
+  function openInfo() {
     if (!current) return;
     showErr(ui.infoError, "");
     ui.infoTitle.textContent = current.name;
     ui.members.replaceChildren(el("li", "muted small", "Loading\u2026"));
     T.openSheet(ui.info);
     loadInfo();
-  });
+  }
+  ui.more.addEventListener("click", openInfo);
   ui.infoClose.addEventListener("click", () => ui.info.close());
 
   ui.mute.addEventListener("change", () => {
@@ -487,9 +618,15 @@
   // ---------- report ----------
   function report(entry) {
     if (!current) return;
-    const ok = window.confirm("Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this group.");
+    if (entry.data.undecryptable) { T.showStatus("A message that couldn't be decrypted can't be reported.", 3000); return; }
+    const enc = !!entry.data.e2ee;
+    const ok = window.confirm(enc
+      ? "Report this message to the admin? It's end-to-end encrypted, so your phone sends them a decrypted copy of this one message, marked as provided by you, with who sent it and when. Nothing else from this group."
+      : "Report this message to the admin? They'll see this one message, who sent it and when. Nothing else from this group.");
     if (!ok) return;
-    socket.timeout(8000).emit("g_report", { group: current.id, id: entry.data.id }, (err, res) => {
+    const data = { group: current.id, id: entry.data.id };
+    if (enc) data.copy = S.reportCopy(entry.data);
+    socket.timeout(8000).emit("g_report", data, (err, res) => {
       if (err || !res.ok) T.showStatus(res && T.ERRORS[res.error] ? T.ERRORS[res.error] : "Couldn't report that.", 3000);
       else T.showStatus("Reported to the admin.", 2500);
     });
@@ -510,27 +647,38 @@
     if (current) loadGroup(current.id);   // reconnect: catch up (and re-check membership)
   });
 
-  socket.on("g_message", (m) => {
+  socket.on("g_message", (raw) => enqueue(async () => {
+    const c = { scope: "group", id: raw.group };
+    const m = fillReply(await chat.prepare(c, raw, await chat.keysOf(c)));
     const mine = m.author === me();
     if (isOpen(m.group)) {
       view.clearTyper(m.author);
       view.add(m, { forceScroll: mine, live: true });
+      renderE2EE();
     }
     const g = groups.get(m.group);
     if (!g) { refreshList(); return; }
-    g.data.last = { id: m.id, author: m.author, kind: m.kind, body: m.body.slice(0, 120), created_at: m.created_at, expires_at: m.expires_at };
+    g.data.last = { id: m.id, author: m.author, kind: raw.kind === "enc" ? "text" : m.kind, body: S.previewOf(m).slice(0, 120),
+      created_at: m.created_at, expires_at: m.expires_at };
     g.data.unread = g.data.unread || (!mine && m.kind !== "system" && !openAndVisible(m.group));
     fillRow(g);
     ui.list.prepend(g.li);
     renderBadge();
-  });
-  socket.on("g_removed", (p) => {
-    if (isOpen(p.group)) view.remove(p.ids, true);
+  }));
+  socket.on("g_removed", (p) => enqueue(() => {
+    if (isOpen(p.group)) { view.remove(p.ids, true); renderE2EE(); }
+    chat.forget({ id: p.group }, p.ids);
     refreshList();
-  });
-  socket.on("g_reactions", (p) => { if (isOpen(p.group)) view.setReactions(p.id, p.reactions); });
-  socket.on("g_votes", (p) => { if (isOpen(p.group)) view.setVotes(p.id, p.votes); });
-  socket.on("g_message_data", (p) => { if (isOpen(p.group)) view.setData(p.id, p.data); });
+  }));
+  // one person's new encrypted vote or reaction: decrypted and re-tallied here
+  socket.on("g_extra", (p) => { if (isOpen(p.group)) chat.onExtra(ctx(), p); });
+  // a poll was closed (a server flag): keep what was decrypted, mark it closed
+  socket.on("g_message_data", (p) => enqueue(() => {
+    if (!isOpen(p.group)) return;
+    const e = view.msgs.get(String(p.id));
+    if (e && e.data.e2ee) view.setData(p.id, Object.assign({}, e.data.data, { closed: !!(p.data && p.data.closed) }));
+    else view.setData(p.id, p.data);
+  }));
   socket.on("g_viewonce_opened", (p) => { if (isOpen(p.group)) view.setOpened(p.id, p.opened); });
   socket.on("g_typing", (t) => { if (isOpen(t.group)) view.setTyper(t.uid, t.name); });
   socket.on("g_seen", (s) => {
@@ -540,6 +688,8 @@
   // name, emoji or members changed: refetch what's on screen
   socket.on("g_changed", (p) => {
     if (isOpen(p.group)) {
+      D.invalidate("g:" + p.group);   // the member list may have changed: new recipients
+      refreshE2EE();
       if (ui.info.open) loadInfo();
       else socket.emit("g_info", { group: p.group }, (res) => { if (res && res.ok && isOpen(p.group)) setHeader(res.group); });
     }

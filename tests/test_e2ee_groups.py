@@ -304,17 +304,17 @@ class E2EEGroupsTest(unittest.TestCase):
         g = next(x for x in carol.emit("g_list", callback=True)["groups"] if x["id"] == gid)
         self.assertEqual(g["last"]["id"], after)
 
-    def test_history_carries_only_the_readers_recipient_entries(self):
+    def test_history_carries_the_whole_envelope(self):
+        # the signature covers every recipient entry, so history and the list
+        # preview must give the reader the envelope exactly as it was sent
         alice, bob, _m, gid = self.trio()
         mid = g_send(alice, gid)["id"]
         live = self.received(bob, "g_message")[-1]
-        self.assertEqual(len(live["envelope"]["recipients"]), 2)   # the room gets every entry
+        self.assertEqual(len(live["envelope"]["recipients"]), 2)
         msg = next(m for m in bob.emit("g_history", {"group": gid}, callback=True)["messages"] if m["id"] == mid)
-        self.assertEqual([r["device_id"] for r in msg["envelope"]["recipients"]], [self.dev(bob)])
-        for k in ("aad", "nonce", "ciphertext", "sig"):
-            self.assertEqual(msg["envelope"][k], live["envelope"][k])   # still verifiable
+        self.assertEqual(msg["envelope"], live["envelope"])
         g = next(x for x in bob.emit("g_list", callback=True)["groups"] if x["id"] == gid)
-        self.assertEqual([r["device_id"] for r in g["last"]["envelope"]["recipients"]], [self.dev(bob)])
+        self.assertEqual(g["last"]["envelope"], live["envelope"])
 
     # ---- 6. size ----
 

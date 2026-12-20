@@ -120,9 +120,32 @@
     }
     return keyCache.get(conv);
   };
+  // Phase E2: every current member's public bundles for ONE group, only for
+  // a member (the server's member() check). Cached as "g:<group id>".
+  // -> { members: [uid], byUid: Map uid -> [bundle] } | null
+  D.keysForGroup = (gid) => {
+    const k = "g:" + gid;
+    if (!keyCache.has(k)) {
+      const p = (async () => {
+        const res = await emitAck("g_keys_for", { group: gid });
+        if (!res || !res.ok || !Array.isArray(res.members)) return null;
+        const members = res.members.filter((u) => typeof u === "string");
+        const byUid = new Map(members.map((u) => [u, []]));
+        for (const b of res.devices) {
+          if (!byUid.has(b.uid) || !(await E.verifyBundle(b))) continue;
+          byUid.get(b.uid).push(b);
+        }
+        return { members, byUid };
+      })();
+      p.then((v) => { if (!v) keyCache.delete(k); }, () => keyCache.delete(k));
+      keyCache.set(k, p);
+    }
+    return keyCache.get(k);
+  };
   socket.on("keys_changed", (p) => {
     if (p && typeof p.conv === "string") D.invalidate(p.conv);
-    document.dispatchEvent(new CustomEvent("orbit:keys", { detail: { conv: p && p.conv } }));
+    if (p && typeof p.group === "string") D.invalidate("g:" + p.group);
+    document.dispatchEvent(new CustomEvent("orbit:keys", { detail: { conv: p && p.conv, group: p && p.group } }));
   });
   socket.on("devices_changed", () => {
     D.invalidate();
@@ -153,7 +176,8 @@
     });
   }
 
-  // The safety code: both people's ACTIVE device keys.
+  // The safety code: both people's ACTIVE device keys (the same code in your
+  // DM with someone and in every group you share with them).
   D.safetyCode = (keys) => E.safetyCode(keys.me.concat(keys.other).filter((b) => !b.removed).map((b) => b.ed25519_pub));
 
   // ---------- Settings: Encryption devices ----------
@@ -166,7 +190,7 @@
     socket.timeout(8000).emit("device_list", (err, res) => {
       if (err || !res || !res.ok) { showMsg("Couldn't load your devices."); return; }
       const mine = D.device && D.device.deviceId;
-      if (D.status === "too_many") showMsg("This device can't use encrypted DMs yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
+      if (D.status === "too_many") showMsg("This device can't use encrypted chats yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
       else if (D.status === "error") showMsg("Encryption keys couldn't be set up on this device. Reopen Orbit to try again.");
       else showMsg("");
       ui.list.replaceChildren(...res.devices.map((d) => {
@@ -180,7 +204,7 @@
           const b = el("button", "btn ghost small-btn", "Remove");
           b.type = "button";
           b.addEventListener("click", () => {
-            if (!window.confirm("Remove this device? It won't be able to read new DMs, and the people you talk to will see your security code change.")) return;
+            if (!window.confirm("Remove this device? It won't be able to read new messages, and the people you talk to will see your security code change.")) return;
             b.disabled = true;
             socket.timeout(8000).emit("device_remove", { device_id: d.device_id }, (e2, r) => {
               if (e2 || !r || !r.ok) { b.disabled = false; showMsg("Couldn't remove that device."); return; }

@@ -14,7 +14,7 @@ Internally the code, service and config are still named tailgate; that's intenti
 - Typing indicators: a gray bubble with three dots.
 - "Seen by Sam" (or "Seen by 3") under your latest message.
 - **DMs:** private one-on-one conversations with the same bubbles, reactions, replies and typing indicator, plus "Seen". Includes an unread badge, block, and report-to-admin. They burn out after 24 hours too.
-- **End-to-end encrypted DM text:** each phone has its own keys, and DM text is encrypted on the sender's phone for the other person's devices (and the sender's own). The server stores only scrambled data. A safety code lets two people check nobody is in the middle. Polls, plans, dice, photos, files, voice and view once in DMs aren't encrypted yet and say so. See "End-to-end encrypted DMs" below.
+- **End-to-end encryption:** each phone has its own keys. Messages, polls, plans, votes and reactions, in DMs and in groups, are encrypted on the sender's phone for every device of everyone in the chat (the sender's own included). The server stores only scrambled data. A safety code lets two people check nobody is in the middle. Photos, videos, files, voice messages and doodles aren't encrypted yet and say so; dice are rolled by the server and say that. See "End-to-end encryption" below.
 - House rules that everyone agrees to on their first visit.
 - **Files:** share anything up to 1 GB (1.5 GB per person), with an upload progress bar and a quota meter. Files burn out after 24 hours too.
 - **Stories:** photos and videos of up to 15 seconds, shown as story rings with a full-screen viewer. Location and other metadata are stripped. The poster can see who viewed.
@@ -364,6 +364,40 @@ Everyone sees a full-screen "Welcome to Orbit" card with the rules on their firs
   sudo systemctl restart tailgate
   ```
 
+### Upgrading to encrypted groups, polls, plans, votes and reactions (Phase E2)
+
+Phase E2 extends E1's encryption to group chats, and to polls, plans, votes and reactions everywhere. No new dependencies. Things to know **before** you pull:
+
+- **Updating to E2 wipes existing group messages, polls and plans.** On the first start the database upgrades itself and deletes every plaintext group text message, every plaintext poll and plan (in groups and DMs), and every plaintext vote and reaction (in groups and DMs). Photos, videos, files, voice, doodles, view once and dice stay. They'd all burn out within a day anyway. From then on the server refuses plaintext text, polls, plans, votes and reactions (`encryption_required`).
+- **Everyone in a group needs the new version.** A group shows "<Name> hasn't set up encryption yet; messages can't be sent until they open the latest Orbit." and nothing can be sent there until every member has opened it once. There's no plaintext fallback.
+- **New house rule text, version 5.** Rule 8 now covers groups. If you use the example rules unchanged, copy them over:
+
+  ```bash
+  cp rules.example.md rules.md
+  ```
+
+  If you keep your own `rules.md` and added E1's rule 8, replace that line with the new one:
+
+  ```bash
+  sed -i "s/^8\. DMs are end-to-end encrypted:.*/8. Messages, polls, plans, votes and reactions are end-to-end encrypted, in DMs and in groups: the server stores only scrambled data. Photos, videos, files, voice messages and doodles aren't encrypted yet. The server still sees who talks to whom and when, and because Orbit is a web app, whoever runs the server delivers the app's code./" rules.md && grep -n '^8\.' rules.md
+  ```
+
+  Then set `version = 5` under `[rules]` in `config.toml` so everyone reads and agrees again:
+
+  ```bash
+  sed -i 's/^version = 4$/version = 5/' config.toml && grep -n '^version' config.toml
+  ```
+
+Pull and restart, then check it started cleanly:
+
+```bash
+cd ~/tailgate && git pull && sudo systemctl restart tailgate
+```
+
+```bash
+sudo journalctl -u tailgate -n 30 --no-pager
+```
+
 ### Upgrading to end-to-end encrypted DMs (Phase E1)
 
 Phase E1 encrypts DM text end to end. No new Python dependencies (the signature check uses `cryptography`, which pywebpush already installed). Things to know **before** you pull:
@@ -648,35 +682,50 @@ View-once photos get the same stripping. Voice messages are recorded as AAC in a
 
 **Microphone permission:** voice messages are the only thing that uses the microphone. Orbit's `Permissions-Policy` allows it for this site only (`microphone=(self)`), and the browser only asks when you tap **Voice message**. Camera (outside the photo picker), location and payment stay blocked.
 
-## End-to-end encrypted DMs
+## End-to-end encryption
 
-DM text is encrypted on the sender's phone and decrypted on the receiver's. The server passes it along and stores it, but can't read it. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
+Messages, polls, plans, votes and reactions are encrypted on the sender's phone and decrypted on the readers' phones, in DMs and in groups. The server passes them along and stores them, but can't read them. Everything uses the browser's built-in WebCrypto (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM, SHA-256); there's no crypto library and no home-made crypto.
+
+**What's encrypted, and what isn't.**
+
+| | |
+|---|---|
+| Encrypted | Text messages (and what they reply to), polls (question, options, multiple choice), plans (title, place, time), votes (what you picked), reactions (which emoji) |
+| Not encrypted yet | Photos, videos, files, voice messages, doodles and view once. They say "not encrypted yet", and the chat shows no encryption label while one is in view |
+| Made by the server | Dice and coin flips: the server rolls so nobody can fake a roll. They say "rolled by the server" and don't hide the label |
 
 **Devices.** The first time Orbit opens on a phone (or computer), it makes two key pairs for that device: X25519 for encryption and Ed25519 for signing. The private keys are created **non-extractable** and kept in the browser's IndexedDB: the page can use them, but nothing (not Orbit's own code, not the server) can read them out. The public keys, a random device id and the creation time are signed and sent to the server's key directory, which checks the signature. Each person can have up to **5 devices**; a 6th is refused with a message until you remove an old one under **Menu → Encryption devices**. Removing a device (or deleting Orbit from a phone) means that device can't read new messages. Removing someone from the guest list deletes all of their devices.
 
-**Sending.** Each message gets a fresh random 256-bit key and is encrypted with AES-256-GCM. That key is then wrapped separately for every device of the other person and every other device of yours (and the sending device itself, so it can show its own message after a reload), each with a fresh X25519 key exchange. The sender's device signs the whole envelope with Ed25519. The server checks only the envelope's shape: field sizes (64 KB in all), that it's addressed to exactly the two people's current devices, and that it was written for this conversation by one of the sender's devices.
+**Sending.** Each message, poll, plan, vote or reaction gets a fresh random 256-bit key and is encrypted with AES-256-GCM. That key is then wrapped separately for every active device of everyone in the chat (in a group: every current member; the sending device included, so it can show its own message after a reload), each with a fresh X25519 key exchange. The sender's device signs the whole envelope, recipient list included, with Ed25519. The signed header says what it is (`dm` or `group` for messages, `vote` or `react`), which DM or group it belongs to, and for a vote or reaction which message it's for. The server checks only the envelope's shape: field sizes, that it was written for this chat by one of the sender's devices, and that it's addressed to **exactly** the right devices, no more and no fewer (a device added or removed in the meantime, or a member who joined or left, makes the phone refetch the keys and try once more).
 
-**Receiving.** The phone checks the signature against the sender's device key **before** anything is shown, checks the message was written for this conversation (so the server can't move it to another chat), drops a repeated message id (so the server can't replay it), then decrypts. Anything that fails shows "Couldn't decrypt this message", never the raw data. A device only gets messages sent after it was set up: on a new phone, older DMs show "Couldn't decrypt this message".
+**Receiving.** The phone checks the signature against a device of the message's author **before** anything else, then the header (the right kind, the right DM or group, the right message for a vote or reaction, so the server can't move anything elsewhere), drops a repeated message id (so the server can't replay it), decrypts, and checks the content is exactly the shape it should be (a poll has 2–6 options, the same length limits as when sending, and so on). Anything that fails shows "Couldn't decrypt this message", never the raw data. A device only gets messages sent after it was set up: on a new phone, older messages show "Couldn't decrypt this message".
 
-**The label.** A small lock with "end-to-end encrypted" sits at the top of a DM, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, the other person has theirs, and everything in the chat is encrypted. While keys are loading, if the other person hasn't set up yet, if anything failed to decrypt, or while a plaintext item (a poll, a photo, …) is in the chat, there's no label. Group chats never show it: they aren't encrypted yet. Plaintext items in DMs say "not encrypted yet".
+**Groups.** Every message in a group is encrypted for every active device of every current member. Someone who joins a group only gets messages sent after they joined, with the line "Messages sent before you joined aren't visible to you." at the top; they can't see, vote on, react to or report anything older. If a member has no keys yet (they haven't opened the new version), the group says "<Name> hasn't set up encryption yet; messages can't be sent until they open the latest Orbit." and sending is blocked until they do. Groups can have up to 50 members with 5 devices each, so an envelope can have up to 250 recipients: the server accepts group envelopes up to 76 KB (DMs stay at 64 KB, text stays at 2,000 characters), and the socket's buffer is 128 KB. Encrypting to 250 devices took about 110–160 ms in the Node test on the dev machine (2,000-character text, a 54 KB envelope); a phone is slower, so if a send takes more than a quarter of a second the bubble shows "sending…" until it's done. History and the Chats list send each reader the whole envelope (the signature covers every recipient entry), so a very large group's history is bigger than a DM's.
 
-**Verifying.** Tap the label, or **⋯ → Verify encryption** in a DM, to see a safety code: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones. **Mark as verified** remembers it on that phone. The code covers both people's devices, so if either person's devices change (a new phone, a reinstall, a removed device), the DM shows "<Name>'s security code changed" (or "Your security code changed" when it was your account) above the label and the verified mark is cleared. You can keep chatting; compare the new code when you can.
+**Votes and reactions.** A vote or reaction is its own small encrypted envelope, tied to one message. The server keeps one per person per message and replaces it when you change your mind; it knows **that** you voted or reacted, not what. Each phone counts the votes itself: only the newest valid vote per person counts, only if it's signed by one of that person's devices, and choices that don't fit the poll are ignored. Closing a poll is still a flag on the server, and votes on a closed poll or an expired message are refused. You get one reaction per message (from the usual set of emoji); tapping it again removes it.
 
-**New devices on your account.** Each phone remembers which devices your account had the last time it looked. When one it hasn't seen before shows up, it says "A new device was added to your account. If this wasn't you, remove it in Settings → Encryption devices." (A brand-new phone just records the list the first time.) That matters because a new device on your account can read your new DMs.
+**The label.** A small lock with "end-to-end encrypted" sits at the top of a DM or group, and a lock appears in its header and on each encrypted bubble, **only** when this device has its keys, everyone in the chat has at least one device with keys, and nothing in view is unencrypted user content or failed to decrypt (dice don't count). While keys are loading, if someone hasn't set up yet, if anything failed to decrypt, or while a photo, file, voice message or doodle is in view, there's no label.
 
-**Reports.** Reporting an encrypted message sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text.
+**Verifying.** In a DM, tap the label or **⋯ → Verify encryption**. In a group, tap the label (or **⋯**) to open the group info, then **Verify** next to a member. Either way you see the same safety code for the two of you: 12 groups of 5 digits, made from both people's device signing keys (SHA-256 over the sorted keys). Compare it in person or on a call; it's the same on both phones, and the same in your DM and in every group you share. **Mark as verified** remembers it on that phone. Phones remember each **person's** devices (not each chat's), so when someone's devices change (a new phone, a reinstall, a removed device), every DM and group with them shows "<Name>'s security code changed" (or "Your security code changed" for your own account) and their verified mark is cleared. You can keep chatting; compare the new code when you can. Updating from E1 carries over what each phone already knew, so it raises no false alarms.
+
+**New devices on your account.** Each phone remembers which devices your account had the last time it looked. When one it hasn't seen before shows up, it says "A new device was added to your account. If this wasn't you, remove it in Settings → Encryption devices." (A brand-new phone just records the list the first time.) That matters because a new device on your account can read your new messages.
+
+**Reports.** Reporting an encrypted message (in a DM or a group) sends the admin a decrypted copy of that one message from the reporter's phone. The admin page marks it "Provided by the reporter", because the server can't confirm the text.
 
 **What the server still sees** (metadata):
 
-- who talks to whom (the conversation's two people), and when each message was sent and when it expires;
+- group names and emoji, and each group's member list, owner, invites and who joined, left or was removed when;
+- who talks to whom (a DM's two people, a group's members), who sent each message and when, and when it expires;
+- what kind of encrypted item each one is (text, poll or plan), whether a poll is closed, and a short fuse's duration (so it can delete it on time);
+- who voted or reacted on which message, and when (but not what);
 - how many messages there are and roughly how long each is (the envelope's size);
 - inside each envelope, in readable form: which of the sender's devices sent it, which devices it's addressed to, a random message id and the sender's clock time;
-- a message's short-fuse duration (so it can delete it on time), reactions (who reacted with which emoji), typing, "Seen", blocks, and the push notification it triggers (which carries no content);
+- typing, "Seen", blocks, mutes, and the push notification each message triggers (which carries no content);
 - each person's devices: their public keys, when they were added and last used;
 - a reported message's text, as provided by the reporter;
-- everything that isn't DM text: polls, plans, dice, photos, files, voice and view once in DMs, all group chats, Stories and Files.
+- everything that isn't encrypted (see the table above), plus Stories and Files.
 
-**Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages aren't re-encrypted for a new device, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device.
+**Limits, honestly.** Orbit is a web app, so whoever runs the server delivers the app's code every time it loads; a malicious server could ship code that leaks keys or messages. End-to-end encryption protects against someone who gets a copy of the database or watches the server, not against the server's operator changing the app. Verifying safety codes protects against a server that swaps in its own keys. Old messages aren't re-encrypted for a new device or a new group member, and a phone that loses its IndexedDB (deleting Orbit from the Home Screen, clearing website data) starts over as a new device.
 
 ## Configuration
 
@@ -1043,7 +1092,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 11. **Automated checks.** `tests/test_calls.py` has an outsider try to start a call in someone else's DM and to accept, decline, cancel, hang up, signal, resume and fetch TURN credentials for a call they're not in (all `not_found`), and checks they never receive a call event. It also covers blocked users (both ways), block mid-ring, busy, the call rate limit, TURN credentials going only to the two participants of an active call and expiring after an hour, signals going only to the device that answered, signal shapes and the 16 KB cap, ring timeout, the reconnect grace, the DM log lines, the call push carrying nothing about the caller, and the switch: with `enabled = false`, `call_start`, `call_turn` and `call_resume` are refused with `calls_disabled` and nothing (no ringing, no credentials, no push, no log line) reaches the other person.
 12. **Calls switched off.** Set `enabled = false` under `[calls]` and restart Orbit. The phone button is still in the DM header; tapping it shows "Calls are temporarily unavailable due to a server issue.", no call screen opens and the other phone doesn't ring. Set it back to `true`, restart, and calls work again.
 
-**R. Encrypted DMs (two phones)**
+**R. Encryption (two or three phones)**
 
 1. **Keys.** Open the new version on both phones. **Menu → Encryption devices** lists "This device".
 2. **The label.** Open a DM between you: a small lock with "end-to-end encrypted" sits at the top, and a lock next to the name in the header. Send a message: it arrives with a small lock in the bubble. Reload: it still reads normally.
@@ -1053,16 +1102,19 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
    .venv/bin/python -c "import sqlite3; print(sqlite3.connect('data/tailgate.db').execute('select kind, substr(body,1,160) from dm_messages order by seq desc limit 1').fetchone())"
    ```
 4. **Safety code.** Tap the label on both phones: the same 12 groups of 5 digits. Tap **Mark as verified** on one.
-5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label, and the verified mark is gone. That person's first phone shows "A new device was added to your account…" and, in the DM, "Your security code changed". The new device can read new messages; older ones there say "Couldn't decrypt this message".
-6. **Plaintext items.** Roll a die in the DM: it says "not encrypted yet", and the label disappears until it burns out.
-7. **Groups.** No group chat shows the label.
-8. **Reports.** Report an encrypted message from the other phone. The admin page shows it with "Provided by the reporter".
-9. **Too many devices.** With 5 devices, a 6th says it can't send encrypted messages; removing one under **Encryption devices** and reopening fixes it.
-10. **Old iOS.** On a phone older than iOS 17 Orbit shows "Update iOS to use Orbit" and nothing else.
-11. **Automated checks.** `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) and the key-change notices (a device added to your account or theirs) are tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed):
+5. **Key change.** Add Orbit on a second device of one person (or remove and re-add it on the Home Screen). The other phone shows "<Name>'s security code changed" above the label (in the DM and in every group you share), and the verified mark is gone. That person's first phone shows "A new device was added to your account…" and "Your security code changed". The new device can read new messages; older ones there say "Couldn't decrypt this message".
+6. **Unencrypted items.** Roll a die in the DM: it says "rolled by the server" and the label stays. Send a photo: it says "not encrypted yet", and the label disappears until it burns out.
+7. **Groups.** Start a group with the other phone. The label and the header lock show once both have opened the new version. Send a message, a poll and a plan; vote and react from the other phone: the counts and reactions update on both. Print the newest group row on the Pi: it's `enc` and base64, like the DM row in step 3 (`g_messages` instead of `dm_messages`).
+8. **Verify in a group.** Tap the group's label: the group info opens with **Verify** next to the other member, and the code is the same as in your DM.
+9. **Joining later.** Invite a third person. Their group starts with "Messages sent before you joined aren't visible to you." and none of the earlier messages; new ones read normally.
+10. **A member without keys.** Invite someone who hasn't opened the new version yet (or whose only device was removed). Once they've joined, the group says "<Name> hasn't set up encryption yet; messages can't be sent until they open the latest Orbit.", the label is gone and Send stays disabled.
+11. **Reports.** Report an encrypted message from the other phone, in the DM and in the group. The admin page shows it with "Provided by the reporter".
+12. **Too many devices.** With 5 devices, a 6th says it can't send encrypted messages; removing one under **Encryption devices** and reopening fixes it.
+13. **Old iOS.** On a phone older than iOS 17 Orbit shows "Update iOS to use Orbit" and nothing else.
+14. **Automated checks.** `tests/test_e2ee_groups.py` covers groups, votes and reactions: plaintext text, polls, plans, votes and reactions refused (`encryption_required`); exact recipients (an extra or missing device, a removed member, a non-member's device); a non-member can't fetch keys, send, vote or react; one vote and one reaction row per person, replaced; closed polls refused; a vote's target must exist in that group; a new member's history starts at their join; the migration; and that the log never contains envelope contents. `tests/test_e2ee.py` covers bundle signatures, the 5-device limit, removing devices, `keys_for` refusing anyone who isn't in that DM, envelopes addressed to unknown or foreign devices, written for another conversation, too big or malformed, plaintext DM text being refused, the migration deleting old plaintext DM text, allowlist removal deleting devices, reporter-provided copies, and that the server's logs never contain envelope contents. The crypto itself (a round trip, tampered ciphertext, nonce, aad or wrapped key, a removed recipient entry, a signature from another device, a message replayed into another conversation, a duplicate message id) and the key-change notices (a device added to your account or theirs) are tested with Node, which has the same WebCrypto (dev only; the Python suite runs it too when `node` is installed). `tests/js/e2ee_v2.test.js` adds envelope v2: round trips for every kind; a tampered signature, the wrong group, the wrong target, a vote moved to another message and an invalid choice all fail; tallies count only the newest vote per person and ignore a vote signed by someone else's device; the per-person notices (an E1 record carries over without a warning, a changed device warns); and it prints how long encrypting to 250 devices takes:
 
    ```bash
-   node --test tests/js/e2ee.test.js tests/js/keywatch.test.js
+   node --test tests/js/e2ee.test.js tests/js/e2ee_v2.test.js tests/js/keywatch.test.js
    ```
 
 ## Security notes
@@ -1097,7 +1149,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Group events only go to the group's room.** Each group has its own Socket.IO room. A socket joins it only after the membership check (on connect, on accepting an invite, on opening the group). On leaving or removal, all of that person's open sockets leave the room *before* anything else happens, so they don't receive the system line about it. Before anything is sent to a room, members no longer on the allowlist are taken out. The only things sent outside a room are to a person's own sockets: a content-free "your invites changed" nudge, and "you're out of this group".
 - **Invitees see only the invite card:** the group's name and emoji, who invited them, the member count, and the invite's id and expiry. Not the group id, not the members, not messages. Declining tells nobody.
 - **View-once recipients in a group** are the people who were members when it was sent (and still are). Someone who joins later can't open it.
-- **The admin can't read DMs or groups.** The admin page only shows messages someone reported: a copy of that one message (for an encrypted DM, the copy the reporter's phone decrypted, marked "Provided by the reporter") (text, sender, time, reporter, and whether it came from a DM or a group), with no conversation or group id or name, so it can't be used to browse one. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
+- **The admin can't read DMs or groups.** The admin page only shows messages someone reported: a copy of that one message (for an encrypted message, the copy the reporter's phone decrypted, marked "Provided by the reporter") (text, sender, time, reporter, and whether it came from a DM or a group), with no conversation or group id or name, so it can't be used to browse one. Reports expire after 24 hours. Blocks are a safety setting and are kept until you unblock.
 - DMs and groups share one per-person rate limit, so one can't be used to get around the other.
 - The systemd unit runs as your user with a read-only filesystem. The only writable paths are `data/`, `allowlist.txt` and the upload folder. Files are created with `UMask=0077`.
 - **The Home Screen requirement is a UX gate, not a security boundary.** The check runs in the browser (`gate.js`) and anyone can fake it. It only keeps friends on the installed app, where the layout is right, and stops a browser tab from opening the socket or loading chat data. Access is still decided only by Tailscale identity and the allowlist on the server.
@@ -1111,7 +1163,7 @@ You need two people with Orbit on their Home Screens, both with the Tailscale gr
 - **Call audio never goes phone to phone.** Both phones use `iceTransportPolicy: "relay"`, so their only candidates are coturn's relay addresses on fivepi's Tailscale IP and no home or cellular IP is ever shared. coturn listens only on that IP (`listening-ip`/`relay-ip`), and its `denied-peer-ip` rules block every private and special range and then every address there is, except `allowed-peer-ip` = fivepi's own Tailscale IP (where the other phone's relay address is). So it relays call audio between two Orbit users and nothing else: it can't be used to reach the home LAN, the tailnet or the internet (SSRF). On top of that, an nftables table (`deploy/orbit-turn.nft`, loaded at boot) lets coturn's own packets reach that IP only on the relay ports 49160-49200, because `allowed-peer-ip` is by address and would otherwise let the relay reach any UDP port on the Pi. It has small quotas (20 sessions, 4 per user), no TLS (Tailscale already encrypts everything), no CLI, and doesn't log credentials.
 - **No fixed TURN password.** coturn uses `use-auth-secret`: Orbit mints credentials as username `<unix expiry>:<random id>` and password `base64(HMAC-SHA1(secret, username))`, valid for 1 hour. They're sent only in socket events to the two participants of an answered call (never in the page HTML or the hello payload), and the random id means coturn's log doesn't say who called. The secret lives in `/etc/turnserver-secret`, `/etc/turnserver.conf` (both `root:turnserver 0640`) and `config.toml` (`0600`), never in the repo. `turn_host` must be a Tailscale address (`100.64.0.0/10`) or Orbit refuses to start.
 - **Calls use the microphone only after a tap** on Call or Accept, and every way a call ends stops the microphone and closes the connection. Remote audio plays through a plain `<audio>` element. The page's CSP and `Permissions-Policy` are unchanged (WebRTC isn't governed by `connect-src`, and `microphone=(self)` was already there for voice messages).
-- **DM text is end-to-end encrypted** with WebCrypto only (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM), with non-extractable private keys in IndexedDB. If X25519 or Ed25519 is missing, the app doesn't start ("Update iOS to use Orbit"); it never falls back to weaker crypto. The server checks device bundle signatures, keeps at most 5 devices per person, answers `keys_for` only for a participant of that DM, and checks each envelope's shape and recipients without reading it. Envelope contents are never logged; the key directory logs only "a device was added/removed". See "End-to-end encrypted DMs" for exactly what the server still sees, and for the limit that matters most: the server delivers the app's code.
+- **Messages, polls, plans, votes and reactions are end-to-end encrypted**, in DMs and groups, with WebCrypto only (X25519, Ed25519, HKDF-SHA-256, AES-256-GCM), with non-extractable private keys in IndexedDB. If X25519 or Ed25519 is missing, the app doesn't start ("Update iOS to use Orbit"); it never falls back to weaker crypto, and a chat where someone has no keys can't send at all. The server checks device bundle signatures, keeps at most 5 devices per person, answers `keys_for` only for a participant of that DM and `g_keys_for` only for a member of that group, refuses plaintext, and checks each envelope's shape and exact recipients without reading it. Envelope contents are never logged; the key directory logs only "a device was added/removed". See "End-to-end encryption" for exactly what the server still sees, and for the limit that matters most: the server delivers the app's code.
 - **The calls switch is on the server.** With `[calls] enabled = false`, `call_start`, `call_accept`, `call_turn` and `call_resume` are refused with `calls_disabled` and no TURN credentials are minted; hiding a button isn't the check.
 - The server is Werkzeug's threaded server. That's fine for a handful of friends on localhost behind `tailscale serve`, and it keeps the dependencies small. You'll see a "development server" notice in the log.
 
@@ -1137,11 +1189,11 @@ tailgate/
   uploads_api.py   upload/download routes and Socket.IO events for files, stories and chat attachments (incl. view-once tokens, voice, doodles)
   media.py         file sniffing, photo metadata stripping and doodle re-encoding (Pillow), ffprobe/ffmpeg for video and voice
   templates/       index (chats, DMs, stories, files, rules card), admin, gate (not invited / no identity)
-  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, devices.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
+  static/          css, js (gate.js, app.js, push.js, sw.js, e2ee.js, devices.js, keywatch.js, secure.js, dms.js, groups.js, files.js, stories.js, plus.js, calls.js, admin.js), sounds/ring.wav, PWA manifest, icons (icon.svg and icon-maskable.svg are the sources), vendored socket.io
                    gate.js runs first: Home Screen check, install page, WebCrypto check ("Update iOS"), debug panel; it loads the chat scripts only in the app
-                   e2ee.js is the DM encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache, keywatch.js spots key changes
+                   e2ee.js is the encryption (WebCrypto only), devices.js keeps this device's keys and the key directory cache, keywatch.js spots key changes per person, secure.js encrypts and decrypts for the DM and group views (label, notices, votes, reactions)
 rules.example.md   default house rules (copy to rules.md)
-tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, migration, logs; tests/js/e2ee.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
+tests/             unit tests: end-to-end encryption (key directory, keys_for, envelopes, groups, votes, reactions, migrations, logs; tests/js/*.test.js for the crypto, run with Node); push payloads never contain user content; calls (forged requests, busy, blocks, TURN credentials, signaling); groups (forged requests, invites, limits, owner handoff, deletion); the + menu (incl. forged DM requests); view once, voice and doodle limits
 tailgate.service   systemd unit template
 deploy/coturn.conf the coturn (TURN relay) config for calls; the Tailscale IP and secret are filled in at install
 deploy/coturn-override.conf  systemd drop-in: start coturn after tailscaled, restart on failure

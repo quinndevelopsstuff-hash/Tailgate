@@ -86,7 +86,7 @@ def install(socketio, cfg, db, allow, h):
     react_limiter, report_limiter, clean_body, reactions, uid, rx_uids,
     login_for_uid, ids, notify(kind, actor, recipients), wake_sweeper,
     viewonce_token, admin_nudge, check_envelope(env, gid, sender, scope,
-    target), devices_of(login), trim(envelope text, device ids). Logins never
+    target), envelope(stored text) -> dict. Logins never
     go to browsers."""
     server = socketio.server
     typing_last: dict[tuple[str, str], float] = {}
@@ -155,24 +155,24 @@ def install(socketio, cfg, db, allow, h):
         return {"id": row["r_id"], "expired": False, "author": h.uid(row["r_author"]),
                 "name": h.display_name(row["r_author"], row["r_display_name"], row["r_nickname"]), "body": body}
 
-    def sealed(extras_of_msg, kind: str, trim_for) -> list[dict]:
+    def sealed(extras_of_msg, kind: str) -> list[dict]:
         """[{author uid, envelope}] for one message's encrypted votes or
-        reactions. trim_for: the reader's device ids, whose recipient entries
-        are kept (history), or None (a live emit to the room: everything)."""
-        return [{"author": h.uid(lg), "envelope": h.trim(env, trim_for)}
+        reactions. Envelopes go out whole: the signature covers the
+        recipient list, so a reader needs every entry to verify it."""
+        return [{"author": h.uid(lg), "envelope": h.envelope(env)}
                 for lg, env in (extras_of_msg or {}).get(kind, []) if allow.is_allowed(lg)]
 
-    def msg_payload(row, extras_of_msg=None, trim_for=None) -> dict:
+    def msg_payload(row, extras_of_msg=None) -> dict:
         gid = row["group_id"]
-        common = {"sealed_votes": sealed(extras_of_msg, "vote", trim_for),
-                  "sealed_reactions": sealed(extras_of_msg, "react", trim_for)}
+        common = {"sealed_votes": sealed(extras_of_msg, "vote"),
+                  "sealed_reactions": sealed(extras_of_msg, "react")}
         if row["kind"] == "enc":
             # end-to-end encrypted: the envelope goes out as stored; the server
             # knows no body and no reply target (both are inside it)
             return {
                 "id": row["id"], "group": gid, "author": h.uid(row["author_login"]),
                 "name": h.display_name(row["author_login"], row["display_name"], row["nickname"]),
-                "kind": "enc", "envelope": h.trim(row["body"], trim_for), "data": extras.loads(row["data"]),
+                "kind": "enc", "envelope": h.envelope(row["body"]), "data": extras.loads(row["data"]),
                 "votes": {}, "body": "", "created_at": row["created_at"], "expires_at": row["expires_at"],
                 "reply_to": None, "reply": None, "reactions": {}, **common,
             }
@@ -309,14 +309,14 @@ def install(socketio, cfg, db, allow, h):
             "inviter_name": h.display_name(r["inviter_login"], r["i_display_name"], r["i_nickname"]),
             "created_at": r["created_at"], "expires_at": r["expires_at"],
         } for r in db.g_invites_for(login)]
-        groups, mine = [], h.devices_of(login)
+        groups = []
         for r in db.g_list(login):
             last = None
             if r["last_id"]:
                 body, enc = r["last_body"], {}
                 if r["last_kind"] == "enc":
-                    # the phone decrypts its own preview; only its devices' entries
-                    body, enc = "", {"envelope": h.trim(r["last_body"], mine),
+                    # the phone decrypts its own preview
+                    body, enc = "", {"envelope": h.envelope(r["last_body"]),
                                      "data": extras.loads(r["last_data"])}
                 elif len(body) > PREVIEW_CHARS:
                     body = body[:PREVIEW_CHARS].rstrip() + "\u2026"
@@ -433,10 +433,9 @@ def install(socketio, cfg, db, allow, h):
         join(login, g["id"], sids=[request.sid])   # after the membership check
         since = joined_at(g["id"], login)   # nothing from before they joined
         ex = db.g_extras_for(g["id"], since)
-        mine = h.devices_of(login)
         return {
             "ok": True, "group": header(g, login),
-            "messages": [msg_payload(r, ex.get(r["id"]), trim_for=mine)
+            "messages": [msg_payload(r, ex.get(r["id"]))
                          for r in db.g_history(g["id"], cfg.history_limit, since)],
             "seen": {h.uid(lg): mid for lg, mid in db.g_seen_map(g["id"]).items() if allow.is_allowed(lg)},
         }

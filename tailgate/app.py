@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -535,8 +536,7 @@ def create_app(cfg: Config):
         admin_nudge=admin_nudge,
         check_envelope=lambda env, gid, sender, scope, target: e2ee.check_group_envelope(
             env, gid, sender, scope=scope, target=target),
-        devices_of=lambda login: {r["device_id"] for r in db.dev_for([login])},
-        trim=e2eemod.trim,
+        envelope=json.loads,
     ))
 
     # ---- end-to-end encryption: the public key directory ----------------------

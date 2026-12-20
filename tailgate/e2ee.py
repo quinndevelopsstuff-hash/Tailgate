@@ -172,17 +172,6 @@ def addressed_to(env) -> set[str]:
     return {r["device_id"] for r in recips if isinstance(r, dict) and isinstance(r.get("device_id"), str)}
 
 
-def trim(text: str, device_ids: set[str] | None) -> dict:
-    """A stored envelope with only the recipient entries of these devices
-    (None: all of them). The signature doesn't cover the recipient list (each
-    entry is bound to its device by its own AES-GCM tag), so a reader's copy
-    stays verifiable, and a 250-device group history stays small."""
-    env = json.loads(text)
-    if device_ids is not None:
-        env["recipients"] = [r for r in env["recipients"] if r["device_id"] in device_ids]
-    return env
-
-
 def install(socketio, cfg, db, allow, h):
     """h: current_login, uid, now_ms, dm (check_participant, room_of),
     conversations_of(login) -> conv ids."""
@@ -262,7 +251,8 @@ def install(socketio, cfg, db, allow, h):
         if err:
             return {"ok": False, "error": err}
         people = [lg for lg in db.g_member_logins(g["id"]) if allow.is_allowed(lg)]
-        return {"ok": True, "group": g["id"], "devices": [bundle_out(r) for r in db.dev_for(people)]}
+        return {"ok": True, "group": g["id"], "members": [h.uid(lg) for lg in people],
+                "devices": [bundle_out(r) for r in db.dev_for(people)]}
 
     def check_dm_envelope(env, conv, sender: str, other: str, *, scope: str = "dm", target: str | None = None,
                           allow_v1: bool = True):

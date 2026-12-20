@@ -97,13 +97,18 @@
             <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <span id="g-avatar" class="avatar big g-avatar" aria-hidden="true"></span>
-          <span class="dm-who"><span id="g-name" class="dm-name"></span><span id="g-sub" class="dm-sub"></span></span>
+          <span class="dm-who"><span class="dm-name-row"><span id="g-name" class="dm-name"></span><span id="g-head-lock" class="dm-head-lock" title="End-to-end encrypted" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></span></span><span id="g-sub" class="dm-sub"></span></span>
           <button id="g-more" class="round-btn" type="button" aria-label="Group info">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></svg>
           </button>
         </div>
         <div id="scroller" class="scroller">
+          <div id="g-e2ee" class="e2ee-top">
+            <p id="g-keychange" class="e2ee-warning" role="status" hidden></p>
+            <button id="g-e2ee-label" class="e2ee-label" type="button" aria-label="End-to-end encrypted. Show the members and their safety codes" hidden><svg class="lock-ico" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span>end-to-end encrypted</span></button>
+          </div>
           <p class="intro">Only members can see this group. Messages burn out after 24 hours.</p>
+          <p id="g-joined" class="intro g-joined" hidden>Messages sent before you joined aren't visible to you.</p>
           <ol id="messages" class="messages" aria-live="polite"></ol>
           <div id="seen-row" class="seen-row" hidden></div>
           <div id="typing" class="typing" role="status" aria-live="polite"></div>
@@ -117,6 +122,7 @@
                 <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
               </button>
             </div>
+            <p id="g-banner" class="dm-banner" hidden></p>
             <div id="chat-uploads" class="uploads chat-uploads"></div>
             <form id="composer" class="composer" autocomplete="off">
               <button id="attach-btn" class="round-btn plus" type="button" aria-label="More: photos, files, polls and more" aria-haspopup="menu" aria-expanded="false" aria-controls="plus-menu">
@@ -604,5 +610,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/secure.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
 {% endblock %}
