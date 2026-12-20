@@ -1,9 +1,11 @@
-// Tailgate Stories tab: rings, upload, and the full-screen viewer.
+// Tailgate Stories tab: rings, posting, and the full-screen viewer.
+// Phase E4: stories are end-to-end encrypted and shared with an audience
+// the poster picks (shared.js); the viewer decrypts them on the phone.
 // All user text goes through textContent; nothing user-supplied reaches innerHTML.
 (() => {
   "use strict";
-  const T = window.Tailgate;
-  if (!T || !T.uploads) return;
+  const T = window.Tailgate, S = window.OrbitShared, A = window.OrbitAttach;
+  if (!T || !T.uploads || !S || !A) return;
   const { socket, el } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -83,12 +85,8 @@
     if (!limits.enabled) parts.push("Uploads are off on the server.");
     else {
       parts.push("Story storage " + T.usedText(limits.stories_used, limits.stories_quota));
-      if (limits.video_ok) {
-        parts.push("Videos today " + limits.videos_today + " / " + limits.videos_per_day);
-        parts.push("videos up to " + limits.video_max_seconds + "s");
-      } else {
-        parts.push("photos only (video support isn't installed on the server)");
-      }
+      parts.push("Videos today " + limits.videos_today + " / " + limits.videos_per_day);
+      parts.push("videos up to " + limits.video_max_seconds + "s");
     }
     ui.limits.textContent = parts.join(" \u00B7 ");
   }
@@ -96,6 +94,8 @@
   function load() {
     socket.emit("stories_state", (res) => {
       if (!res || !res.ok) return;
+      const fresh = new Set(res.stories.map((s) => s.id));
+      for (const old of stories.values()) if (!fresh.has(old.id)) S.release("story", old);
       stories.clear();
       for (const s of res.stories) stories.set(s.id, s);
       limits = res.limits;
@@ -117,23 +117,39 @@
   });
 
   async function uploadStory(file) {
-    const video = (file.type || "").startsWith("video/");
-    const row = T.uploads.uploadRow(ui.uploads, file.name || (video ? "video" : "photo"), file.size);
-    if (video && limits && !limits.video_ok) { row.fail("videos aren't supported on this server"); return; }
-    if (limits && file.size > limits.story_max) { row.fail("too big (max " + T.fmtSize(limits.story_max) + ")"); return; }
-    row.progress(0, "Checking…");
-    const pre = await T.uploads.precheck("story", file.size, video);
+    if (!limits) { T.showStatus("Still loading. Try again in a moment.", 2500); return; }
+    // who sees it: the poster must pick (nothing preselected the first time)
+    const audience = await S.pickAudience("story");
+    if (!audience) return;
+    const row = T.uploads.uploadRow(ui.uploads, file.name || "story", file.size);
+    row.progress(0, "Preparing\u2026");
+    let prep;
+    try { prep = await A.prepare("auto", file); }
+    catch (e) { row.fail((e && e.userMessage) || "couldn't prepare it"); return; }
     if (row.cancelled) return;
-    if (!pre.ok) { row.fail(pre.message); return; }
-    const headers = video ? { "X-Media-Kind": "video" } : {};
-    const res = await T.uploads.send("/api/stories", file, headers, row,
-      () => row.progress(1, video ? "Checking video…" : "Processing…"));
-    if (res.aborted) return;
+    const f = prep.fields;
+    if (f.type !== "photo" && f.type !== "video") { row.fail("stories are photos or videos"); return; }
+    if (f.type === "video") {
+      // the length is checked here (the server can't see it); count and size there too
+      if (!Number.isInteger(f.duration_ms) || f.duration_ms > limits.video_max_seconds * 1000 + 250) {
+        row.fail("videos can be at most " + limits.video_max_seconds + " seconds"); return;
+      }
+      if (limits.videos_today >= limits.videos_per_day) {
+        row.fail("you've posted " + limits.videos_per_day + " videos in the last 24 hours"); return;
+      }
+    }
+    if (prep.blob.size > limits.story_max) { row.fail("too big (max " + T.fmtSize(limits.story_max) + ")"); return; }
+    const res = await S.post("story", prep, audience, row, limits);
+    if (res.cancelled) return;
     if (!res.ok) { row.fail(res.message); return; }
     row.done();
-    const s = res.body.story;
+    const s = res.item;
     if (s) { s.seen = true; s.views = s.views || 0; stories.set(s.id, s); renderRings(); }
-    if (res.body.limits) { limits = res.body.limits; renderLimits(); }
+    if (res.limits) { limits = res.limits; renderLimits(); }
+    if (res.stale && res.stale.length) {
+      T.showStatus(res.stale.length === 1 ? "One person won't see it until their phone is back online."
+        : res.stale.length + " people won't see it until their phones are back online.", 4000);
+    }
   }
 
   // ---------- viewer ----------
@@ -167,6 +183,8 @@
     ui.img.removeAttribute("src");
     ui.viewers.hidden = true;
     ui.viewer.hidden = true;
+    // decrypted copies don't outlive the viewer
+    for (const st of stories.values()) S.release("story", st);
     document.body.classList.remove("viewing");
     renderRings();
   }
@@ -214,33 +232,41 @@
     cancelAnimationFrame(viewer.raf);
     ui.loading.hidden = false;
     ui.loading.textContent = "Loading…";
-    const src = "/stories/" + s.id + "/media";
-
-    if (s.kind === "video") {
-      ui.img.hidden = true;
-      ui.img.removeAttribute("src");
-      ui.video.hidden = false;
-      ui.video.muted = false;
-      ui.video.src = src;
-      viewer.duration = s.duration_ms || 15000;
-      const p = ui.video.play();
-      if (p && p.catch) {
-        p.catch(() => {
-          if (token !== viewer.token) return;
-          // autoplay with sound refused: play muted rather than stall
-          ui.video.muted = true;
-          ui.video.play().catch(() => {});
-        });
+    ui.img.hidden = true;
+    ui.img.removeAttribute("src");
+    ui.video.pause();
+    ui.video.hidden = true;
+    ui.video.removeAttribute("src");
+    viewer.duration = s.kind === "video" ? 15000 : PHOTO_MS;
+    S.openItem("story", s, limits).then(async (o) => {
+      if (token !== viewer.token) return;
+      if (!o.ok) { cantShow(token, S.failText(o.reason)); return; }
+      let r;
+      try { r = await S.fetchItem("story", s, o.plain); }
+      catch (e) { if (token === viewer.token) cantShow(token, (e && e.userMessage) || "Couldn't load this story."); return; }
+      if (token !== viewer.token) return;
+      if (!r.inline) { cantShow(token, "Couldn't decrypt this"); return; }
+      if (o.plain.type === "video") {
+        ui.video.hidden = false;
+        ui.video.muted = false;
+        ui.video.src = r.url;
+        viewer.duration = o.plain.duration_ms || 15000;
+        const p = ui.video.play();
+        if (p && p.catch) {
+          p.catch(() => {
+            if (token !== viewer.token) return;
+            // autoplay with sound refused: play muted rather than stall
+            ui.video.muted = true;
+            ui.video.play().catch(() => {});
+          });
+        }
+      } else {
+        ui.img.hidden = false;
+        viewer.duration = PHOTO_MS;
+        ui.img.src = r.url;
+        if (ui.img.complete && ui.img.naturalWidth) mediaReady(token);
       }
-    } else {
-      ui.video.pause();
-      ui.video.hidden = true;
-      ui.video.removeAttribute("src");
-      ui.img.hidden = false;
-      viewer.duration = PHOTO_MS;
-      ui.img.src = src;
-      if (ui.img.complete && ui.img.naturalWidth) mediaReady(token);
-    }
+    });
 
     markSeen(s);
   }
@@ -255,12 +281,15 @@
   ui.img.addEventListener("load", () => mediaReady(viewer.token));
   ui.video.addEventListener("playing", () => mediaReady(viewer.token));
   ui.video.addEventListener("ended", () => { if (viewer.open) next(); });
+  function cantShow(token, text) {
+    if (!viewer.open || token !== viewer.token) return;
+    ui.loading.hidden = false;
+    ui.loading.textContent = text;
+    setTimeout(() => { if (token === viewer.token) next(); }, 1800);
+  }
   const onMediaError = () => {
     if (!viewer.open || !viewer.story) return;
-    const token = viewer.token;
-    ui.loading.hidden = false;
-    ui.loading.textContent = "Couldn't load this story.";
-    setTimeout(() => { if (token === viewer.token) next(); }, 1500);
+    cantShow(viewer.token, "Couldn't load this story.");
   };
   ui.img.addEventListener("error", () => { if (ui.img.getAttribute("src")) onMediaError(); });
   ui.video.addEventListener("error", () => { if (ui.video.getAttribute("src")) onMediaError(); });
@@ -397,6 +426,7 @@
     socket.emit("story_delete", { id: s.id }, (res) => {
       if (!res || !res.ok) { T.showStatus("Couldn't delete that story.", 3000); resume(); return; }
       stories.delete(s.id);
+      S.release("story", s);
       resyncViewer();
       renderRings();
       if (s.owner === me()) load();
@@ -424,6 +454,7 @@
     for (const id of d.ids) {
       const s = stories.get(id);
       if (s && s.owner === me()) mine = true;
+      if (s) S.release("story", s);
       stories.delete(id);
     }
     if (viewer.open) resyncViewer();
@@ -441,7 +472,7 @@
     const t = ev.detail.now;
     const gone = [...stories.values()].filter((s) => s.expires_at <= t).map((s) => s.id);
     if (gone.length) {
-      for (const id of gone) stories.delete(id);
+      for (const id of gone) { S.release("story", stories.get(id)); stories.delete(id); }
       if (viewer.open) resyncViewer();
       renderRings();
     }

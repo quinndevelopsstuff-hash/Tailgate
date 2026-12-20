@@ -1084,3 +1084,10 @@ body.doodling { overflow: hidden; }
 .device-sub { font-size: .76rem; color: var(--text-2); }
 #dm-options .menu-row { margin: 4px 0 12px; }
 #dm-options .menu-row .lock-ico { color: var(--text-2-float); }
+
+/* ---------- Phase E4: audience picker ---------- */
+.aud-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.aud-tools .btn { min-height: 44px; padding: 0 18px; }
+.aud-sheet .contact-list { max-height: 46vh; }
+.file-row.undecryptable .file-name { color: var(--text-2); font-weight: 500; }
+.icon-btn.busy { opacity: .55; }

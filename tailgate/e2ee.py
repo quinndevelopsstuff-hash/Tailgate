@@ -438,6 +438,20 @@ def install(socketio, cfg, db, allow, h):
         return {"ok": True, "members": [h.uid(lg) for lg in [login] + aud],
                 "devices": bundles_out(db.dev_for([login] + aud)), "server_time": h.now_ms()}
 
+    @socketio.on("shared_sender_keys")
+    def on_shared_sender_keys(data):
+        """Phase E4: the poster's device bundles (removed ones included: older
+        items were signed by them) for ONE story or file the caller may see,
+        so the phone can check the poster's signature. Else not_found."""
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        d = data if isinstance(data, dict) else {}
+        owner = h.shared_owner(login, d.get("kind"), d.get("id"))
+        if owner is None:
+            return {"ok": False, "error": "not_found"}
+        return {"ok": True, "owner": h.uid(owner), "devices": bundles_out(db.dev_for([owner])), "server_time": h.now_ms()}
+
     def check_audience_envelope(env, att_id: str, sender: str, audience: list[str], scope: str):
         """Recipients: every active, non-stale device of every audience member
         and of the poster, no more, no less, each with its current daily key.

@@ -185,10 +185,12 @@
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // where: {group} or {conv}. Returns { att, secret } or throws AttachError.
-  async function upload(where, type, blob, onProgress, cancelled) {
+  // where: {group} or {conv}, or {scope: "story"|"file"} (Phase E4, with
+  // that scope's own size limit in maxOverride). Returns { att, secret } or
+  // throws AttachError.
+  async function upload(where, type, blob, onProgress, cancelled, maxOverride) {
     const size = blob.size;
-    const max = E.ATT_MAX[type];
+    const max = maxOverride || E.ATT_MAX[type];
     if (size > max) throw new AttachError("Too big to send (max " + Math.round(max / MB) + " MB).");
     const start = await api("POST", "/api/attach/start", Object.assign({ kind: type, total_ciphertext_size: E.ciphertextSize(size) }, where), true);
     if (!start.ok) throw new AttachError(start.message);
@@ -257,7 +259,8 @@
   }
 
   function load(s, onProgress) {
-    const url = "/a/" + encodeURIComponent(s.att_id);
+    // s.url: a story's or shared file's own ciphertext route (Phase E4)
+    const url = s.url || "/a/" + encodeURIComponent(s.att_id);
     const getChunk = (i) => { const [a, z] = E.ctRange(i, s.ct_size); return fetchRange(url, a, z); };
     const memOnly = s.type === "photo" || s.type === "doodle" || s.type === "voice";
     if (memOnly || s.size <= MEM_MAX) {

@@ -229,6 +229,15 @@ def install(app, socketio, cfg, db, h):
             return True
         return login in db.audience(table, row["id"]) and not blocked(login, row["owner_login"])
 
+    def shared_owner(login: str, kind, item_id):
+        """Who posted story/file `item_id`, if `login` may see it, else None
+        (the same rule as every other read)."""
+        table = {"story": "stories", "file": "files"}.get(kind)
+        if table is None or not isinstance(item_id, int) or isinstance(item_id, bool):
+            return None
+        row = (db.get_story if table == "stories" else db.get_file)(item_id)
+        return row["owner_login"] if can_see(login, table, row) else None
+
     def tell(logins, event: str, payload_for) -> None:
         """Send to each of these people's sockets (never a broadcast)."""
         for lg in logins:
@@ -672,6 +681,23 @@ def install(app, socketio, cfg, db, h):
             for s_ in h.presence.sids_for(lg):
                 socketio.emit(event, {"ids": its, **({"reason": reason} if reason else {})}, to=s_)
 
+    @socketio.on("audience_candidates")
+    def on_audience_candidates(*_args):
+        """Who a story or file can be shared with: everyone on Orbit except
+        the caller and anyone with a block either way (the same rule
+        parse_audience applies when posting)."""
+        login = h.current_login()
+        if not login:
+            return {"ok": False, "error": "not_invited"}
+        people = []
+        for r in db.all_users():
+            lg = r["login"]
+            if lg == login or h.login_for_uid(h.uid(lg)) != lg or blocked(login, lg):
+                continue
+            people.append({"uid": h.uid(lg), "name": h.display_name(lg, r["display_name"], r["nickname"])})
+        people.sort(key=lambda p: p["name"].lower())
+        return {"ok": True, "people": people, "max": MAX_AUDIENCE}
+
     @socketio.on("file_post")
     def on_file_post(data):
         return post_shared("files", data)
@@ -802,4 +828,5 @@ def install(app, socketio, cfg, db, h):
     return type("Uploads", (), {"sweep": staticmethod(sweep), "admin_payload": staticmethod(admin_payload),
                                 "storage": storage, "issue_view_token": staticmethod(issue_view_token),
                                 "claim": staticmethod(claim), "report_attachment": staticmethod(report_attachment),
-                                "parse_audience": staticmethod(parse_audience)})()
+                                "parse_audience": staticmethod(parse_audience),
+                                "shared_owner": staticmethod(shared_owner)})()

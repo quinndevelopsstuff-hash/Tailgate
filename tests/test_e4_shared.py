@@ -176,6 +176,37 @@ class SharedTest(unittest.TestCase):
         self.assertTrue(admin.emit("story_delete", {"id": r["story"]["id"]}, callback=True)["ok"])
         self.assertEqual(self.get(BOB, f"/stories/{r['story']['id']}/ct").status_code, 404)
 
+    def test_picker_candidates_and_sender_keys(self):
+        a, b = self.client(ALICE), self.client(BOB)
+        self.client(CAROL)
+        m = self.client(MALLORY)
+        r = a.emit("audience_candidates", callback=True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["max"], 50)
+        names = [p["name"] for p in r["people"]]
+        self.assertEqual(names, ["bob", "carol", "mallory"], "everyone on the allowlist but me, by name")
+        # blocked either way: not offered
+        self.assertTrue(m.emit("dm_block", {"uid": self.uid(m, ALICE)}, callback=True)["ok"])
+        self.assertTrue(a.emit("dm_block", {"uid": self.uid(a, CAROL)}, callback=True)["ok"])
+        self.assertEqual([p["name"] for p in a.emit("audience_candidates", callback=True)["people"]], ["bob"])
+        # off the allowlist: not offered
+        (self.tmp / "allowlist.txt").write_text("\n".join([ALICE, CAROL, MALLORY]) + "\n")
+        os.utime(self.tmp / "allowlist.txt", (time.time() + 5, time.time() + 5))
+        self.assertEqual(a.emit("audience_candidates", callback=True)["people"], [])
+        (self.tmp / "allowlist.txt").write_text("\n".join([ALICE, BOB, CAROL, MALLORY]) + "\n")
+        os.utime(self.tmp / "allowlist.txt", (time.time() + 10, time.time() + 10))
+        # the poster's keys, only for someone who can see the item
+        r, _ = self.post(a, "story", [BOB])
+        sid_ = r["story"]["id"]
+        k = b.emit("shared_sender_keys", {"kind": "story", "id": sid_}, callback=True)
+        self.assertTrue(k["ok"], k)
+        self.assertEqual(k["owner"], self.uid(b, ALICE))
+        self.assertEqual([d["device_id"] for d in k["devices"]], [a.e2ee_dev["device_id"]])
+        for who, args in ((m, {"kind": "story", "id": sid_}), (b, {"kind": "file", "id": sid_}),
+                          (b, {"kind": "story", "id": sid_ + 99}), (b, {"kind": "story", "id": str(sid_)})):
+            self.assertEqual(who.emit("shared_sender_keys", args, callback=True)["error"], "not_found", args)
+        self.assertTrue(a.emit("shared_sender_keys", {"kind": "story", "id": sid_}, callback=True)["ok"])
+
     def test_live_updates_go_only_to_the_audience(self):
         a, b, m = self.client(ALICE), self.client(BOB), self.client(MALLORY)
         r, _ = self.post(a, "story", [BOB])

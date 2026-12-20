@@ -1,9 +1,13 @@
-// Tailgate Files tab. All user text (file names, display names) goes through
+// Tailgate Files tab. Phase E4: files are end-to-end encrypted and shared
+// with an audience the sender picks (shared.js). The name, size and type
+// travel inside the envelope; the phone decrypts them for the row, previews
+// only bytes that really are JPEG/PNG/GIF/WebP, and decrypts the file itself
+// on download. All user text (file names, display names) goes through
 // textContent; nothing user-supplied is ever put into innerHTML.
 (() => {
   "use strict";
-  const T = window.Tailgate;
-  if (!T) return;
+  const T = window.Tailgate, S = window.OrbitShared, A = window.OrbitAttach;
+  if (!T || !S || !A) return;
   const { socket, el } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -54,49 +58,90 @@
   function buildRow(f) {
     const li = el("li", "file-row");
     li.dataset.id = String(f.id);
+    const entry = { data: f, li, label: null, plain: null };
 
     const thumb = el("div", "file-thumb");
-    if (f.preview) {
-      const img = document.createElement("img");
-      img.loading = "lazy";
-      img.decoding = "async";
-      img.alt = "";
-      img.src = "/files/" + f.id + "/preview";
-      img.draggable = false;
-      thumb.appendChild(img);
-    } else {
-      thumb.appendChild(el("span", "file-ext", extOf(f.name)));
-    }
+    const ext = el("span", "file-ext", "\u2026");
+    thumb.appendChild(ext);
 
     const info = el("div", "file-info");
-    info.appendChild(el("div", "file-name", f.name));
+    const nameEl = el("div", "file-name", "Decrypting\u2026");
+    info.appendChild(nameEl);
     const meta = el("div", "file-meta");
-    meta.appendChild(el("span", "", fmtSize(f.size)));
-    meta.appendChild(el("span", "sep", "·"));
+    const sizeEl = el("span", "", "");
+    meta.appendChild(sizeEl);
+    meta.appendChild(el("span", "sep", "\u00B7"));
     meta.appendChild(el("span", "", T.state.me && f.owner === T.state.me.uid ? "You" : f.owner_name));
-    meta.appendChild(el("span", "sep", "·"));
+    meta.appendChild(el("span", "sep", "\u00B7"));
     const label = el("span", "file-left");
     meta.appendChild(label);
     info.appendChild(meta);
+    entry.label = label;
 
     const actions = el("div", "file-actions");
-    const dl = el("a", "icon-btn");
-    dl.href = "/files/" + f.id + "/download";
-    dl.setAttribute("download", "");
+    const dl = el("button", "icon-btn");
+    dl.type = "button";
+    dl.disabled = true;
     dl.setAttribute("aria-label", "Download");
     dl.appendChild(icon("M12 4v11M7 10l5 5 5-5M5 20h14"));
+    dl.addEventListener("click", () => download(entry, dl));
     actions.appendChild(dl);
     if (canDelete(f)) {
       const del = el("button", "icon-btn danger");
       del.type = "button";
       del.setAttribute("aria-label", "Delete");
       del.appendChild(icon("M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"));
-      del.addEventListener("click", () => removeFile(f));
+      del.addEventListener("click", () => removeFile(entry));
       actions.appendChild(del);
     }
 
     li.append(thumb, info, actions);
-    return { data: f, li, label };
+
+    // the details are inside the envelope: decrypt them on this phone
+    S.openItem("file", f, limits).then((o) => {
+      if (!files.has(f.id) || files.get(f.id) !== entry) return;
+      if (!o.ok) {
+        nameEl.textContent = S.failText(o.reason);
+        li.classList.add("undecryptable");
+        ext.textContent = "?";
+        return;
+      }
+      const p = o.plain;
+      entry.plain = p;
+      nameEl.textContent = p.name;
+      sizeEl.textContent = fmtSize(p.size);
+      ext.textContent = extOf(p.name);
+      dl.disabled = false;
+      dl.setAttribute("aria-label", "Download " + p.name);
+      S.previewUrl(f, p).then((url) => {
+        if (!url || files.get(f.id) !== entry) return;
+        const img = document.createElement("img");
+        img.alt = "";
+        img.decoding = "async";
+        img.draggable = false;
+        img.src = url;
+        thumb.replaceChildren(img);
+      });
+    });
+    return entry;
+  }
+
+  async function download(entry, btn) {
+    if (!entry.plain) return;
+    btn.disabled = true;
+    const old = btn.getAttribute("aria-label");
+    btn.setAttribute("aria-label", "Decrypting\u2026");
+    btn.classList.add("busy");
+    try {
+      const r = await S.fetchItem("file", entry.data, entry.plain);
+      A.download(r, entry.plain.name);
+    } catch (e) {
+      T.showStatus((e && e.userMessage) || A.FAIL, 3500);
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("busy");
+      btn.setAttribute("aria-label", old);
+    }
   }
 
   function extOf(name) {
@@ -121,7 +166,7 @@
 
   function addFile(f) {
     if (files.has(f.id)) return;
-    const entry = buildRow(f);
+    const entry = buildRow(f);   // its details decrypt asynchronously, after this
     files.set(f.id, entry);
     // newest first
     let before = null;
@@ -140,14 +185,17 @@
       if (!e) continue;
       e.li.remove();
       files.delete(id);
+      S.release("file", e.data);
     }
     renderEmpty();
   }
 
   function renderEmpty() { ui.empty.hidden = files.size > 0; }
 
-  function removeFile(f) {
-    if (!window.confirm("Delete \u201C" + f.name + "\u201D for everyone?")) return;
+  function removeFile(entry) {
+    const f = entry.data;
+    const what = entry.plain ? "\u201C" + entry.plain.name + "\u201D" : "this file";
+    if (!window.confirm("Delete " + what + " for everyone who has it?")) return;
     socket.emit("file_delete", { id: f.id }, (res) => {
       if (!res || !res.ok) T.showStatus("Couldn't delete that file.", 3000);
       else refreshLimits();
@@ -171,14 +219,19 @@
     if (!T.rulesOk()) { T.showRules(); return; }
     ui.input.click();
   });
-  ui.input.addEventListener("change", () => {
-    for (const file of ui.input.files) enqueue(file);
+  ui.input.addEventListener("change", async () => {
+    const picked = [...ui.input.files];
     ui.input.value = "";
+    if (!picked.length || !limits) return;
+    // who gets them: the sender must pick (nothing preselected the first time)
+    const audience = await S.pickAudience("file");
+    if (!audience) return;
+    for (const file of picked) enqueue(file, audience);
   });
 
-  function enqueue(file) {
+  function enqueue(file, audience) {
     const row = uploadRow(file.name, file.size);
-    queue.push({ file, row });
+    queue.push({ file, row, audience });
     pump();
   }
 
@@ -229,70 +282,31 @@
     upload(job).finally(() => { busy = false; pump(); });
   }
 
-  // Shared by stories.js: precheck over the socket, then stream the raw body.
-  function precheck(kind, size, video) {
-    return new Promise((resolve) => {
-      socket.timeout(8000).emit("upload_check", { kind, size, video }, (err, res) => {
-        if (err) resolve({ ok: true });            // server will check again anyway
-        else resolve(res || { ok: false, message: "Upload check failed." });
-      });
-    });
-  }
-
-  function send(url, file, headers, row, onSent) {
-    return new Promise((resolve) => {
-      const xhr = new XMLHttpRequest();
-      row.xhr = xhr;
-      xhr.open("POST", url);
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.setRequestHeader("X-Tailgate", "1");
-      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
-      xhr.responseType = "json";
-      xhr.upload.onprogress = (ev) => {
-        if (!ev.lengthComputable) return;
-        const frac = ev.loaded / ev.total;
-        row.progress(frac, Math.floor(frac * 100) + "% \u00B7 " + fmtSize(ev.loaded) + " / " + fmtSize(ev.total));
-      };
-      xhr.upload.onload = () => { if (onSent) onSent(); };
-      xhr.onload = () => {
-        const body = xhr.response || {};
-        if (xhr.status === 200 && body.ok) resolve({ ok: true, body });
-        else resolve({ ok: false, message: body.message || errorText(xhr.status) });
-      };
-      xhr.onerror = () => resolve({ ok: false, message: "Upload failed. Check your connection." });
-      xhr.onabort = () => resolve({ ok: false, aborted: true });
-      xhr.send(file);
-    });
-  }
-
-  function errorText(status) {
-    if (status === 413) return "Too big, or over your storage limit.";
-    if (status === 429) return "Too many uploads right now. Try again later.";
-    if (status === 0) return "Upload failed. Check your connection.";
-    return "Upload failed (" + status + ").";
-  }
-
-  async function upload({ file, row }) {
+  async function upload({ file, row, audience }) {
     if (limits && file.size > limits.max_file) {
       row.fail("too big (max " + gb(limits.max_file) + " GB)");
       return;
     }
-    row.progress(0, "Checking…");
-    const pre = await precheck("file", file.size, false);
+    row.progress(0, "Preparing\u2026");
+    let prep;
+    // sent as it is (never redrawn or converted), typed by its bytes
+    try { prep = await A.prepare("file", file); }
+    catch (e) { row.fail((e && e.userMessage) || "couldn't read it"); return; }
     if (row.cancelled) return;
-    if (!pre.ok) { row.fail(pre.message); return; }
-    const res = await send("/api/files", file, { "X-Filename": encodeURIComponent(file.name || "file") }, row,
-      () => row.progress(1, "Saving…"));
-    if (res.aborted) return;
+    const res = await S.post("file", prep, audience, row, limits);
+    if (res.cancelled) return;
     if (!res.ok) { row.fail(res.message); return; }
     row.done();
-    addFile(res.body.file);
-    limits = res.body.limits;
-    renderQuota();
+    if (res.item) addFile(res.item);
+    if (res.limits) { limits = res.limits; renderQuota(); }
+    if (res.stale && res.stale.length) {
+      T.showStatus(res.stale.length === 1 ? "One person won't get it until their phone is back online."
+        : res.stale.length + " people won't get it until their phones are back online.", 4000);
+    }
   }
 
-  T.uploads = { precheck, send, uploadRow: (host, name, size) => {
-    // stories.js puts its rows in its own container
+  // stories.js puts its upload rows in its own container
+  T.uploads = { uploadRow: (host, name, size) => {
     const r = uploadRow(name, size);
     host.appendChild(r.box);
     return r;

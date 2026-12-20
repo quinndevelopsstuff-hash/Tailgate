@@ -110,12 +110,15 @@
     errEl.hidden = state.uploads_enabled;
     errEl.textContent = state.uploads_enabled ? "" : "Uploads are off: " + (state.uploads_error || "upload folder unavailable");
 
+    const people = (n) => (n === 1 ? "1 person" : n + " people");
     const filesEl = $("admin-files");
     if (!state.files.length) empty(filesEl, "No live files.");
     else filesEl.replaceChildren(...state.files.map((f) => {
       const li = el("li");
       const body = el("div", "grow");
-      body.append(el("div", "sub", f.owner_name + " · " + fmtTime(f.created_at) + " · " + fmtSize(f.size)), el("div", "text", f.name));
+      // end-to-end encrypted: the name and contents aren't visible here
+      body.append(el("div", "sub", f.owner_name + " · " + fmtTime(f.created_at) + " · " + fmtSize(f.size)),
+        el("div", "text", "Encrypted file · shared with " + people(f.audience)));
       const btn = el("button", "btn danger", "Delete");
       btn.type = "button";
       btn.addEventListener("click", () => {
@@ -132,12 +135,8 @@
     else storiesEl.replaceChildren(...state.stories.slice().reverse().map((s) => {
       const li = el("li");
       const body = el("div", "grow");
-      const kind = s.kind === "video" ? "Video, " + Math.round((s.duration_ms || 0) / 1000) + "s" : "Photo";
-      body.append(el("div", "sub", s.owner_name + " · " + fmtTime(s.created_at)), el("div", "text", kind));
-      const view = el("a", "btn ghost", "View");
-      view.href = "/stories/" + s.id + "/media";
-      view.target = "_blank";
-      view.rel = "noopener noreferrer";
+      const kind = (s.kind === "video" ? "Encrypted video" : "Encrypted photo") + " · shared with " + people(s.audience);
+      body.append(el("div", "sub", s.owner_name + " · " + fmtTime(s.created_at) + " · " + fmtSize(s.size)), el("div", "text", kind));
       const btn = el("button", "btn danger", "Delete");
       btn.type = "button";
       btn.addEventListener("click", () => {
@@ -145,7 +144,7 @@
         btn.disabled = true;
         call("story_delete", { id: s.id }, "Story deleted");
       });
-      li.append(body, view, btn);
+      li.append(body, btn);
       return li;
     }));
   }

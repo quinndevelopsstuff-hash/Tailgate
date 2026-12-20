@@ -132,6 +132,7 @@
   // The server's time, as far as this phone knows it (app.js keeps the
   // offset; it's refreshed from every answer that carries server_time).
   function noteServerTime(t) { if (Number.isFinite(t)) T.state.offset = t - Date.now(); }
+  D.noteServerTime = noteServerTime;
   D.serverNow = () => T.now();
   // D.prekeys: "ok" | "failed" (this device can't receive new messages
   // until a top-up works) | "unknown"

@@ -568,6 +568,7 @@ def create_app(cfg: Config):
         current_login=current_login, presence=presence, uid=uid, now_ms=lambda: now_ms(),
         dm=dm, conversations_of=dm.conversations_of, group_member=grp.member,
         audience=up.parse_audience,
+        shared_owner=up.shared_owner,
     ))
 
     # ---- 1:1 voice calls ---------------------------------------------------

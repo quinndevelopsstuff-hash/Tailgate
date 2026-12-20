@@ -435,6 +435,22 @@
   </button>
 </div>
 
+<dialog id="aud-sheet" class="sheet aud-sheet" aria-labelledby="aud-title">
+  <h2 id="aud-title">Who sees this?</h2>
+  <p id="aud-lead" class="muted small"></p>
+  <div class="aud-tools">
+    <span id="aud-count" class="muted small" role="status"></span>
+    <button type="button" class="btn ghost small" id="aud-all">Everyone</button>
+  </div>
+  <ul id="aud-list" class="contact-list pick-list"></ul>
+  <p id="aud-empty" class="muted small" hidden>Nobody else is on Orbit for you to share with yet.</p>
+  <p id="aud-error" class="error" role="alert" hidden></p>
+  <div class="sheet-actions">
+    <button type="button" class="btn ghost" id="aud-cancel">Cancel</button>
+    <button type="button" class="btn primary" id="aud-post" disabled>Post</button>
+  </div>
+</dialog>
+
 <dialog id="dm-new" class="sheet">
   <h2>New message</h2>
   <p class="muted small">Pick someone on the guest list.</p>
@@ -610,5 +626,5 @@
 
 {# The chat scripts are only loaded by gate.js once we're in the Home Screen app. #}
 <script src="{{ url_for('static', filename='js/gate.js') }}"
-        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/media-prep.js') }} {{ url_for('static', filename='js/mp4strip.js') }} {{ url_for('static', filename='js/attach.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devicestore.js') }} {{ url_for('static', filename='js/prekeystore.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/secure.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
+        data-scripts="{{ url_for('static', filename='vendor/socket.io.min.js') }} {{ url_for('static', filename='js/app.js') }} {{ url_for('static', filename='js/push.js') }} {{ url_for('static', filename='js/e2ee.js') }} {{ url_for('static', filename='js/media-prep.js') }} {{ url_for('static', filename='js/mp4strip.js') }} {{ url_for('static', filename='js/attach.js') }} {{ url_for('static', filename='js/keywatch.js') }} {{ url_for('static', filename='js/devicestore.js') }} {{ url_for('static', filename='js/prekeystore.js') }} {{ url_for('static', filename='js/devices.js') }} {{ url_for('static', filename='js/secure.js') }} {{ url_for('static', filename='js/dms.js') }} {{ url_for('static', filename='js/groups.js') }} {{ url_for('static', filename='js/sharedcore.js') }} {{ url_for('static', filename='js/shared.js') }} {{ url_for('static', filename='js/files.js') }} {{ url_for('static', filename='js/stories.js') }} {{ url_for('static', filename='js/plus.js') }} {{ url_for('static', filename='js/calls.js') }}"></script>
 {% endblock %}
