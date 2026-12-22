@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 
 from tailgate import calls as callsmod, push as pushmod
+from e2ee_helpers import call_envelope, device_of, dm_devices, register
 from tailgate.app import create_app
 from tailgate.config import Config
 
@@ -37,6 +38,7 @@ ADMIN = "admin@example.com"
 TURN_HOST = "100.101.102.103"
 TURN_SECRET = "f" * 64
 ENDPOINT = "https://web.push.apple.com/QGcallTest"
+# Phase E5: plaintext signals as they were before (now always refused)
 OFFER = {"type": "offer", "sdp": "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n"}
 ANSWER = {"type": "answer", "sdp": "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\ns=-\r\n"}
 CAND = {"type": "candidate", "candidate": {"candidate": "candidate:1 1 udp 1 100.101.102.103 49170 typ relay",
@@ -113,9 +115,21 @@ class CallsTest(unittest.TestCase):
 
     def setup_call(self):
         alice, bob, mallory = self.client(ALICE), self.client(BOB), self.client(MALLORY)
+        for c in (alice, bob, mallory):
+            device_of(c)
         conv = self.conv(alice, BOB)
         bob.get_received()
+        alice.get_received()
+        self.conv_id = conv
         return alice, bob, mallory, conv
+
+    def sig(self, c, cid, kind, n=1, *, recipients=None, conv=None, **over):
+        """call_signal with a shape-valid scope "call" envelope from c's
+        device, addressed (by default) to both people's current devices."""
+        conv = conv or self.conv_id
+        ids = recipients if recipients is not None else dm_devices(c, conv)
+        env = call_envelope(cid, conv, device_of(c)["device_id"], ids, kind, n, over=over)
+        return c.emit("call_signal", {"call": cid, "envelope": env}, callback=True), env
 
     # ---- authorization ----
 
@@ -141,15 +155,18 @@ class CallsTest(unittest.TestCase):
         self.assertEqual(names, ["call_ringing"])
         self.assertEqual([n for n, _ in self.call_events(bob2)], ["call_ringing"])
         for ev, extra in (("call_accept", {}), ("call_decline", {}), ("call_cancel", {}), ("call_hangup", {}),
-                          ("call_signal", {"signal": OFFER}), ("call_turn", {}), ("call_resume", {"token": "A" * 22})):
+                          ("call_signal", {"signal": OFFER}), ("call_signal", {"envelope": {}}),
+                          ("call_turn", {}), ("call_resume", {"token": "A" * 22})):
             r = mallory.emit(ev, {"call": cid, **extra}, callback=True)
             self.assertEqual(r, {"ok": False, "error": "not_found"}, ev)
         # the call is still ringing, untouched
         self.assertEqual(self.sio_calls()[cid].state, "ringing")
 
         self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
-        alice.emit("call_signal", {"call": cid, "signal": OFFER}, callback=True)
+        self.assertTrue(self.sig(alice, cid, "offer")[0]["ok"])
+        env = call_envelope(cid, conv, device_of(mallory)["device_id"], dm_devices(alice, conv), "answer")
         for ev, extra in (("call_signal", {"signal": ANSWER}), ("call_signal", {"signal": CAND}),
+                          ("call_signal", {"envelope": env}),
                           ("call_hangup", {}), ("call_turn", {}), ("call_accept", {})):
             r = mallory.emit(ev, {"call": cid, **extra}, callback=True)
             self.assertEqual(r, {"ok": False, "error": "not_found"}, ev)
@@ -334,50 +351,135 @@ class CallsTest(unittest.TestCase):
 
     # ---- signaling ----
 
-    def test_signals_only_between_the_two_bound_sockets(self):
+    def test_signals_only_between_the_two_bound_sockets_and_relayed_verbatim(self):
         alice, bob, mallory, conv = self.setup_call()
         bob2 = self.client(BOB)
+        register(bob2)    # Bob's second phone: its device is a recipient too
         cid = self.ring(alice, conv)
         # no signaling while ringing
-        self.assertEqual(alice.emit("call_signal", {"call": cid, "signal": OFFER}, callback=True)["error"], "not_found")
+        self.assertEqual(self.sig(alice, cid, "offer")[0]["error"], "not_found")
         self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
         # Bob's other device stops ringing, and can't signal or accept
         self.assertIn(("call_ended", {"call": cid, "reason": "answered_elsewhere"}), self.call_events(bob2))
-        self.assertFalse(bob2.emit("call_signal", {"call": cid, "signal": ANSWER}, callback=True)["ok"])
+        self.assertEqual(self.sig(bob2, cid, "answer")[0]["error"], "not_found")
         self.assertFalse(bob2.emit("call_accept", {"call": cid}, callback=True)["ok"])
         self.assertFalse(bob2.emit("call_hangup", {"call": cid}, callback=True)["ok"])
-        self.assertTrue(alice.emit("call_signal", {"call": cid, "signal": OFFER}, callback=True)["ok"])
-        self.assertTrue(alice.emit("call_signal", {"call": cid, "signal": CAND}, callback=True)["ok"])
+        r1, offer = self.sig(alice, cid, "offer", 1)
+        r2, cand = self.sig(alice, cid, "candidate", 2)
+        self.assertTrue(r1["ok"] and r2["ok"])
         got = [a for n, a in self.call_events(bob) if n == "call_signal"]
-        self.assertEqual(got, [{"call": cid, "signal": OFFER}, {"call": cid, "signal": CAND}])
+        self.assertEqual(got, [{"call": cid, "envelope": offer}, {"call": cid, "envelope": cand}])
+        # byte-for-byte: the same JSON text as sent
+        self.assertEqual(json.dumps(got[0]["envelope"], sort_keys=True), json.dumps(offer, sort_keys=True))
         self.assertEqual([n for n, _ in self.call_events(bob2)], [])
-        self.assertTrue(bob.emit("call_signal", {"call": cid, "signal": ANSWER}, callback=True)["ok"])
-        self.assertEqual([a for n, a in self.call_events(alice) if n == "call_signal"], [{"call": cid, "signal": ANSWER}])
+        r, answer = self.sig(bob, cid, "answer")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([a for n, a in self.call_events(alice) if n == "call_signal"], [{"call": cid, "envelope": answer}])
         self.assertEqual(self.call_events(mallory), [])
+        self.assertEqual(self.call_events(bob2), [])
 
-    def test_signal_shapes_and_size_are_checked(self):
+    def test_plaintext_signals_are_refused(self):
         alice, bob, mallory, conv = self.setup_call()
         cid = self.ring(alice, conv)
         self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
-        bad = [None, "offer", [], {"type": "offer"}, {"type": "offer", "sdp": ""},
-               {"type": "offer", "sdp": "x" * (16 * 1024 + 1)}, {"type": "offer", "sdp": "v=0", "extra": 1},
-               {"type": "bogus"}, {"type": "candidate"}, {"type": "candidate", "candidate": "str"},
-               {"type": "candidate", "candidate": {"candidate": 5}},
-               {"type": "candidate", "candidate": {"candidate": "c", "sdpMLineIndex": -1}},
-               {"type": "candidate", "candidate": {"candidate": "c", "sdpMLineIndex": True}},
-               {"type": "candidate", "candidate": {"candidate": "c", "evil": "x"}},
-               {"type": "candidate", "candidate": {"candidate": "c" * 3000}},
-               {"type": "restart", "x": 1},
-               ANSWER]   # only the callee answers
-        for sig in bad:
-            r = alice.emit("call_signal", {"call": cid, "signal": sig}, callback=True)
-            self.assertEqual(r, {"ok": False, "error": "bad_signal"}, sig)
-        self.assertEqual(bob.emit("call_signal", {"call": cid, "signal": OFFER}, callback=True)["error"], "bad_signal")
-        self.assertTrue(bob.emit("call_signal", {"call": cid, "signal": {"type": "restart"}}, callback=True)["ok"])
-        self.assertTrue(alice.emit("call_signal", {"call": cid, "signal": {"type": "candidate", "candidate": None}},
-                                   callback=True)["ok"])
-        self.assertEqual([a["signal"] for n, a in self.call_events(bob) if n == "call_signal"],
-                         [{"type": "candidate", "candidate": None}])
+        _, env = self.sig(alice, cid, "offer")   # (accepted; used below with extra keys)
+        bob.get_received()
+        for payload in ({"signal": OFFER}, {"signal": CAND}, {"signal": {"type": "restart"}}, {},
+                        {"envelope": env, "signal": OFFER}, {"envelope": env, "type": "offer"}):
+            r = alice.emit("call_signal", {"call": cid, **payload}, callback=True)
+            self.assertEqual(r, {"ok": False, "error": "encryption_required"}, payload)
+        self.assertEqual(self.call_events(bob), [])
+
+    def test_envelope_must_address_exactly_both_peoples_current_devices(self):
+        alice, bob, mallory, conv = self.setup_call()
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        both = dm_devices(alice, conv)
+        a_dev, b_dev, m_dev = (device_of(c)["device_id"] for c in (alice, bob, mallory))
+        self.assertEqual(set(both), {a_dev, b_dev})
+        self.assertEqual(self.sig(alice, cid, "offer", recipients=[a_dev])[0]["error"], "devices_changed")
+        self.assertEqual(self.sig(alice, cid, "offer", recipients=[b_dev])[0]["error"], "devices_changed")
+        self.assertEqual(self.sig(alice, cid, "offer", recipients=both + [m_dev])[0]["error"], "unknown_device")
+        # a new device of Bob's appears: the old recipient list no longer fits
+        bob3 = self.client(BOB)
+        register(bob3)
+        self.assertEqual(self.sig(alice, cid, "offer", recipients=both)[0]["error"], "devices_changed")
+        self.assertTrue(self.sig(alice, cid, "offer")[0]["ok"])
+        # the sender_device must be one of the sender's own devices
+        self.assertEqual(self.sig(alice, cid, "candidate", 2, sender_device=b_dev)[0]["error"], "unknown_device")
+        self.assertEqual(self.sig(alice, cid, "candidate", 2, sender_device=m_dev)[0]["error"], "unknown_device")
+
+    def test_aad_must_name_this_call_and_its_dm(self):
+        alice, bob, mallory, conv = self.setup_call()
+        carol = self.client(CAROL)
+        device_of(carol)
+        other_conv = self.conv(alice, CAROL)
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        bob.get_received()
+        self.assertEqual(self.sig(alice, cid, "offer", call="A" * 16)[0]["error"], "wrong_call")
+        r, _ = self.sig(alice, cid, "offer")
+        self.assertTrue(r["ok"])
+        env = call_envelope(cid, other_conv, device_of(alice)["device_id"], dm_devices(alice, conv), "offer", 2)
+        self.assertEqual(alice.emit("call_signal", {"call": cid, "envelope": env}, callback=True)["error"],
+                         "wrong_conversation")
+        for over in ({"scope": "dm"}, {"sig_type": "bogus"}, {"seq": 0}, {"seq": -1}, {"seq": True}, {"seq": "1"},
+                     {"seq": 2 ** 31}, {"seq": None}, {"sig_type": None}, {"call": None}, {"extra": 1}, {"v": 2}):
+            r, _ = self.sig(alice, cid, "candidate", 3, **over)
+            self.assertFalse(r["ok"], over)
+            self.assertIn(r["error"], ("bad_envelope", "wrong_call"), over)
+        got = [a for n, a in self.call_events(bob) if n == "call_signal"]
+        self.assertEqual(len(got), 1)
+
+    def test_offer_only_from_caller_answer_only_from_callee(self):
+        alice, bob, mallory, conv = self.setup_call()
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        self.assertEqual(self.sig(bob, cid, "offer")[0], {"ok": False, "error": "bad_signal"})
+        self.assertEqual(self.sig(alice, cid, "answer")[0], {"ok": False, "error": "bad_signal"})
+        for who, t in ((alice, "offer"), (alice, "candidate"), (alice, "restart"),
+                       (bob, "answer"), (bob, "candidate"), (bob, "restart")):
+            self.assertTrue(self.sig(who, cid, t, 5)[0]["ok"], (who, t))
+
+    def test_oversized_signals_are_refused(self):
+        alice, bob, mallory, conv = self.setup_call()
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        bob.get_received()
+        ids = dm_devices(alice, conv)
+        dev = device_of(alice)["device_id"]
+        ok = call_envelope(cid, conv, dev, ids, "offer", ciphertext=b"x" * (17 * 1024))   # a big real SDP
+        self.assertTrue(alice.emit("call_signal", {"call": cid, "envelope": ok}, callback=True)["ok"])
+        big = call_envelope(cid, conv, dev, ids, "offer", 2, ciphertext=b"x" * (25 * 1024))
+        self.assertEqual(alice.emit("call_signal", {"call": cid, "envelope": big}, callback=True)["error"], "too_long")
+        for bad in (None, "x", [], {"v": 3}):
+            r = alice.emit("call_signal", {"call": cid, "envelope": bad}, callback=True)
+            self.assertEqual(r["error"], "bad_envelope", bad)
+        self.assertEqual(len([1 for n, _ in self.call_events(bob) if n == "call_signal"]), 1)
+
+    def test_signals_are_rate_limited(self):
+        alice, bob, mallory, conv = self.setup_call()
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        ids = dm_devices(alice, conv)
+        dev = device_of(alice)["device_id"]
+        errors = []
+        for i in range(callsmod.SIGNALS_PER_10S + 1):
+            env = call_envelope(cid, conv, dev, ids, "candidate", i + 1)
+            errors.append(alice.emit("call_signal", {"call": cid, "envelope": env}, callback=True).get("error"))
+        self.assertEqual(errors[:-1], [None] * callsmod.SIGNALS_PER_10S)
+        self.assertEqual(errors[-1], "rate_limited")
+
+    def test_with_calls_off_signals_are_refused(self):
+        alice, bob, mallory, conv = self.setup_call()
+        cid = self.ring(alice, conv)
+        self.assertTrue(bob.emit("call_accept", {"call": cid}, callback=True)["ok"])
+        bob.get_received()
+        self.cfg.calls_on = False
+        self.assertEqual(self.sig(alice, cid, "offer")[0], {"ok": False, "error": "calls_disabled"})
+        self.assertEqual(alice.emit("call_signal", {"call": cid, "signal": OFFER}, callback=True),
+                         {"ok": False, "error": "calls_disabled"})
+        self.assertEqual(self.call_events(bob), [])
 
     # ---- outcomes and the DM log ----
 

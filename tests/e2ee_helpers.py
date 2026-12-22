@@ -264,3 +264,20 @@ def encrypt_attachment(plain: bytes, att_id: str) -> tuple[bytes, str, str, int]
         aad = b"orbit/v1/att" + att_id.encode() + i.to_bytes(8, "big") + bytes([1 if i == n - 1 else 0])
         out += aes.encrypt(nonce, plain[i * ATT_CHUNK:(i + 1) * ATT_CHUNK], aad)
     return out, b64(key), b64(base), n
+
+
+# ---- Phase E5: call signals ----------------------------------------------------
+
+def call_envelope(call_id: str, conv: str, sender_device: str, recipient_ids, sig_type: str, seq: int = 1, *,
+                  ciphertext: bytes | None = None, aad: dict | None = None, over: dict | None = None) -> dict:
+    """A shape-valid scope "call" envelope (random bytes for the crypto). Keys
+    in `over` replace or add aad fields (None removes one)."""
+    if aad is None:
+        aad = {"v": 3, "scope": "call", "conv": conv, "call": call_id, "sig_type": sig_type, "seq": seq,
+               "sender_device": sender_device, "client_id": rand_id(), "ts": int(time.time() * 1000)}
+        for k, val in (over or {}).items():
+            if val is None:
+                aad.pop(k, None)
+            else:
+                aad[k] = val
+    return envelope("", sender_device, recipient_ids, ciphertext=ciphertext, aad=aad)

@@ -10,10 +10,25 @@
 // getUserMedia is only called inside the tap on Call or Accept; every way
 // a call ends stops all tracks and closes the RTCPeerConnection.
 // All user text goes through textContent.
+//
+// Phase E5: every signal (offer, answer, ICE candidate, restart request) is
+// a signed v3 envelope with scope "call" (e2ee.js), encrypted to both
+// people's current devices; the server only relays it. This phone checks
+// each one before use: the signature, from a device of the OTHER person;
+// this call and this DM; the signal type against its contents; the device
+// bound by the first valid signal; no replayed seq. Each SDP must carry
+// exactly one SHA-256 DTLS fingerprint and audio only. Once connected, the
+// remote certificate's fingerprint (getStats) must equal the signed one.
+// Only then does the screen say "end-to-end encrypted" and show the 4-word
+// call code. Anything that fails the checks is dropped (and logged without
+// its contents); a bad SDP or certificate ends the call.
 (() => {
   "use strict";
   const T = window.Tailgate;
-  if (!T) return;
+  const E = window.OrbitE2EE;
+  const S = window.OrbitSecure;
+  const D = T && T.e2ee;
+  if (!T || !E || !S || !D) return;
   const { socket, state } = T;
   const $ = (id) => document.getElementById(id);
 
@@ -25,12 +40,15 @@
     acceptWrap: $("call-accept-wrap"), accept: $("call-accept"),
     endWrap: $("call-end-wrap"), end: $("call-end"), endLabel: $("call-end-label"),
     remote: $("call-remote"), ring: $("call-ring"), banner: $("call-banner"), bannerClose: $("call-banner-close"),
+    secure: $("call-secure"), lock: $("call-lock"), code: $("call-code"), codeHelp: $("call-code-help"),
   };
   if (!ui.screen) return;
 
   const CONNECT_TIMEOUT_MS = 20000;   // accepted, but no audio path by then: "Call couldn't connect"
   const MIC = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false };
   const RESUME_KEY = "orbit-call";
+  const UNVERIFIED = "Call ended: the connection couldn't be verified";
+  const RETRY = new Set(["devices_changed", "unknown_device", "no_keys", "prekeys_changed"]);
 
   // The one call this device is part of (or null). States:
   // outgoing (ringing them) | incoming (ringing me) | connecting | active | ended
@@ -78,6 +96,7 @@
     ui.end.setAttribute("aria-label", mode === "outgoing" ? "Cancel call" : "End call");
     ui.muteWrap.hidden = mode !== "live";
     ui.speakerWrap.hidden = mode !== "live" || !speakerSupported;
+    if (mode !== "live") hideSecure();
     for (const b of [ui.accept, ui.decline, ui.end]) b.disabled = false;
   }
   const setStatus = (text) => { ui.status.textContent = text; };
@@ -177,7 +196,7 @@
   function makePeer(turn) {
     const pc = new RTCPeerConnection({ iceServers: iceServers(turn), iceTransportPolicy: "relay" });
     for (const track of call.stream.getTracks()) pc.addTrack(track, call.stream);
-    pc.onicecandidate = (e) => signal({ type: "candidate", candidate: e.candidate ? e.candidate.toJSON() : null });
+    pc.onicecandidate = (e) => signal("candidate", { kind: "call_ice", candidate: E.callCandidate(e.candidate ? e.candidate.toJSON() : null) });
     pc.ontrack = (e) => {
       const stream = e.streams && e.streams[0] ? e.streams[0] : new MediaStream([e.track]);
       if (ui.remote.srcObject !== stream) ui.remote.srcObject = stream;
@@ -196,6 +215,8 @@
       }
     };
     call.pc = pc;
+    // signals that arrived before the peer connection existed
+    for (const env of call.early.splice(0)) receive(env);
     call.connectTimer = setTimeout(() => { if (call && call.pc === pc && !call.connectedAt) fail(); }, CONNECT_TIMEOUT_MS);
     return pc;
   }
@@ -210,11 +231,152 @@
     startTimer();
     keepAwake();
     refreshOutputs();
+    verifyConnection();
   }
 
-  function signal(sig) {
-    if (!call || !call.id) return;
-    socket.emit("call_signal", { call: call.id, signal: sig });
+  // ---------- the call code and the "end-to-end encrypted" label ----------
+  function hideSecure() {
+    ui.secure.hidden = true;
+    ui.codeHelp.hidden = true;
+    ui.lock.setAttribute("aria-expanded", "false");
+    ui.code.replaceChildren();
+  }
+  ui.lock.addEventListener("click", () => {
+    const open = ui.codeHelp.hidden;
+    ui.codeHelp.hidden = !open;
+    ui.lock.setAttribute("aria-expanded", String(open));
+  });
+  async function showSecure(c) {
+    const local = c.pc && c.pc.localDescription ? E.checkCallSdp(c.pc.localDescription.sdp) : null;
+    if (!local || !local.ok || !c.remoteFp) return;
+    let words;
+    try { words = await E.callCode(local.fingerprint, c.remoteFp); } catch (_e) { return; }
+    if (call !== c || c.state !== "active") return;
+    ui.code.replaceChildren(...words.map((w) => { const sp = document.createElement("span"); sp.textContent = w; return sp; }));
+    ui.secure.hidden = false;
+  }
+
+  // After connecting: the certificate the other phone actually used for
+  // DTLS must be the one whose fingerprint came in the SIGNED SDP.
+  // getStats: transport.remoteCertificateId -> certificate stats
+  // {fingerprint, fingerprintAlgorithm}. Where the browser doesn't expose
+  // it, WebRTC's own DTLS handshake already refuses any certificate that
+  // doesn't match the a=fingerprint we set with setRemoteDescription, and
+  // that SDP passed the signature and SDP checks above, so we rely on that.
+  async function remoteCertFingerprint(pc) {
+    const stats = await pc.getStats();
+    let found = null;
+    stats.forEach((r) => {
+      if (r.type !== "transport" || !r.remoteCertificateId) return;
+      const cert = stats.get(r.remoteCertificateId);
+      if (cert && cert.fingerprint) found = { alg: String(cert.fingerprintAlgorithm || "").toLowerCase(), fp: cert.fingerprint };
+    });
+    return found;
+  }
+  async function verifyConnection() {
+    const c = call;
+    if (!c || !c.pc || c.verified) return;
+    let found = null;
+    for (let i = 0; i < 3 && !found; i++) {
+      try { found = await remoteCertFingerprint(c.pc); } catch (_e) { found = null; }
+      if (!found) await new Promise((r) => setTimeout(r, 400));
+      if (call !== c) return;
+    }
+    if (found && (found.alg !== "sha-256" || E.normFingerprint(found.fp) !== c.remoteFp)) {
+      console.warn("[calls] the DTLS certificate doesn't match the signed fingerprint");
+      unverified();
+      return;
+    }
+    c.verified = true;
+    c.certChecked = !!found;
+    showSecure(c);
+  }
+
+  function unverified() {
+    if (!call) return;
+    if (call.id) socket.emit("call_hangup", { call: call.id, failed: true });
+    finish(UNVERIFIED);
+  }
+
+  // ---------- signals: sealed, signed, in order ----------
+  // One at a time (the per-call seq must reach the other phone in order),
+  // with one retry when someone's devices or daily keys changed.
+  function signal(sigType, plain) {
+    const c = call;
+    if (!c || !c.id) return;
+    c.sendChain = c.sendChain.then(() => sendSealed(c, sigType, plain)).catch(() => {});
+  }
+  async function sendSealed(c, sigType, plain) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (call !== c || !c.id) return;
+      const keys = await S.keysOf({ scope: "dm", id: c.conv, other: c.peer.uid });
+      if (!keys || !D.device) { console.warn("[calls] no keys to encrypt a call signal"); return; }
+      const all = [];
+      for (const u of keys.members) all.push(...(keys.byUid.get(u) || []).filter((b) => !b.removed));
+      const { recipients } = await E.recipientsV3(all, D.serverNow());
+      if (!recipients.length) return;
+      const env = await E.encryptV3("call", { conv: c.conv, call: c.id }, D.device, recipients, plain,
+        { sigType, seq: ++c.seq });
+      if (call !== c) return;
+      const res = await new Promise((resolve) => socket.timeout(8000).emit("call_signal", { call: c.id, envelope: env },
+        (err, r) => resolve(err ? { ok: false, error: "network" } : r || { ok: false })));
+      if (res.ok || !RETRY.has(res.error)) {
+        if (!res.ok) console.warn("[calls] a call signal was refused:", res.error);
+        return;
+      }
+      D.invalidate(c.conv);   // devices or daily keys changed: refetch and seal again (no plaintext, ever)
+    }
+  }
+
+  // Incoming: one at a time too (replay checks depend on order).
+  function receive(env) {
+    const c = call;
+    if (!c) return;
+    c.recvChain = c.recvChain.then(() => handle(c, env)).catch(() => {});
+  }
+  async function peerKeys(c, refetch) {
+    if (refetch) D.invalidate(c.conv);
+    const keys = await S.keysOf({ scope: "dm", id: c.conv, other: c.peer.uid });
+    const m = new Map();
+    // the OTHER person's active devices only: never mine, never anyone else's
+    for (const b of (keys && keys.byUid.get(c.peer.uid)) || []) if (!b.removed) m.set(b.device_id, b.ed25519_pub);
+    return m;
+  }
+  async function handle(c, env) {
+    if (call !== c || !c.pc) return;
+    if (!c.sigState) c.sigState = E.newCallState(c.id, c.conv);
+    let r = await E.openCallSignal(env, c.sigState, D.device, await peerKeys(c, false));
+    if (!r.ok && r.reason === "unknown_sender") r = await E.openCallSignal(env, c.sigState, D.device, await peerKeys(c, true));
+    if (call !== c) return;
+    if (!r.ok) { console.warn("[calls] dropped a call signal:", r.reason); return; }   // metadata only
+    const pc = c.pc, t = r.sigType, p = r.plain;
+    try {
+      if ((t === "offer" && c.role === "callee") || (t === "answer" && c.role === "caller")) {
+        const chk = E.checkCallSdp(p.sdp);
+        // one certificate per call: an ICE-restart offer must carry the same one
+        if (!chk.ok || (c.remoteFp && chk.fingerprint !== c.remoteFp)) {
+          console.warn("[calls] the SDP failed its checks:", chk.ok ? "fingerprint_changed" : chk.reason);
+          unverified();
+          return;
+        }
+        c.remoteFp = chk.fingerprint;
+        await pc.setRemoteDescription({ type: t, sdp: p.sdp });
+        await flushCandidates();
+        if (t === "offer") {
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          signal("answer", { kind: "call_sdp", sdp: pc.localDescription.sdp });
+        }
+      } else if (t === "candidate") {
+        if (!p.candidate) return;
+        if (pc.remoteDescription) await pc.addIceCandidate(p.candidate);
+        else c.pending.push(p.candidate);
+      } else if (t === "restart" && c.role === "caller") {
+        restartIce();
+      }
+    } catch (_e) {
+      if (call === c && !c.connectedAt) fail();
+    }
   }
 
   async function sendOffer(iceRestart) {
@@ -223,7 +385,7 @@
     try {
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : {});
       await pc.setLocalDescription(offer);
-      signal({ type: "offer", sdp: pc.localDescription.sdp });
+      signal("offer", { kind: "call_sdp", sdp: pc.localDescription.sdp });
     } catch (_e) {
       if (!call.connectedAt) fail();
     }
@@ -246,7 +408,7 @@
       if (call.pc.restartIce) call.pc.restartIce();
       sendOffer(true);
     } else {
-      signal({ type: "restart" });
+      signal("restart", { kind: "call_restart" });
     }
   }
 
@@ -294,6 +456,11 @@
     finish("Call couldn't connect");
   }
 
+  function newCall(o) {
+    return Object.assign({ pending: [], early: [], stream: null, pc: null, seq: 0, sendChain: Promise.resolve(),
+      recvChain: Promise.resolve(), sigState: null, remoteFp: null, verified: false }, o);
+  }
+
   // ---------- outgoing ----------
   T.startCall = async function startCall(h) {
     if (call) { T.showStatus("You're already in a call.", 2500); return; }
@@ -301,7 +468,7 @@
     if (!T.rulesOk()) { T.showRules(); return; }
     const peer = { uid: h.other, name: h.other_name };
     // claim the slot before the await, so a double tap can't start two calls
-    call = { state: "starting", role: "caller", conv: h.id, peer, pending: [], stream: null, pc: null };
+    call = newCall({ state: "starting", role: "caller", conv: h.id, peer });
     const mine = call;
     const stream = await getMic();   // inside the tap on Call
     if (call !== mine) { if (stream) stream.getTracks().forEach((t) => t.stop()); return; }
@@ -345,7 +512,7 @@
   socket.on("call_ringing", (p) => {
     if (call && call.id === p.call) return;   // already showing it
     if (call) return;                          // busy on this device; the server only lets one call per person anyway
-    call = { id: p.call, state: "incoming", role: "callee", conv: p.conv, peer: { uid: p.uid, name: p.name }, pending: [], stream: null, pc: null };
+    call = newCall({ id: p.call, state: "incoming", role: "callee", conv: p.conv, peer: { uid: p.uid, name: p.name } });
     show(call.peer);
     layout("incoming");
     setStatus("Incoming call\u2026");
@@ -405,29 +572,11 @@
   });
 
   // ---------- signals from the other phone (relayed by the server) ----------
-  socket.on("call_signal", async (p) => {
-    if (!call || call.id !== p.call || !call.pc) return;
-    const pc = call.pc, sig = p.signal || {};
-    try {
-      if (sig.type === "offer" && call.role === "callee") {
-        await pc.setRemoteDescription({ type: "offer", sdp: sig.sdp });
-        await flushCandidates();
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        signal({ type: "answer", sdp: pc.localDescription.sdp });
-      } else if (sig.type === "answer" && call.role === "caller") {
-        await pc.setRemoteDescription({ type: "answer", sdp: sig.sdp });
-        await flushCandidates();
-      } else if (sig.type === "candidate") {
-        if (!sig.candidate) return;
-        if (pc.remoteDescription) await pc.addIceCandidate(sig.candidate);
-        else call.pending.push(sig.candidate);
-      } else if (sig.type === "restart" && call.role === "caller") {
-        restartIce();
-      }
-    } catch (_e) {
-      if (!call.connectedAt) fail();
-    }
+  socket.on("call_signal", (p) => {
+    // a device of mine that didn't take this call has no call here: ignored
+    if (!call || !p || call.id !== p.call || !p.envelope) return;
+    if (!call.pc) { if (call.early.length < 64) call.early.push(p.envelope); return; }
+    receive(p.envelope);
   });
 
   socket.on("call_ended", (p) => {

@@ -1020,6 +1020,18 @@ body.doodling { overflow: hidden; }
 .call-btn.end { background: #D70015; color: #fff; }      /* white on it: 5.4:1 */
 .call-hang { display: grid; transform: rotate(135deg); }
 .call-btn:disabled { opacity: .5; }
+/* Phase E5: the 4-word call code, on a glass pill */
+.call-secure { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 14px; }
+.call-secure[hidden] { display: none; }
+.call-lock { color: var(--text-2-float); }
+.call-code {
+  margin: 0; padding: 8px 16px; border-radius: 18px; font-size: 1.02rem; font-weight: 600; letter-spacing: .02em;
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 10px;
+  background: var(--glass-bg); border: var(--glass-border); box-shadow: var(--glass-shadow);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+}
+.call-code-help { margin: 2px 0 0; max-width: 280px; font-size: .84rem; line-height: 1.35; color: var(--text-2-float); }
+.call-code-help[hidden] { display: none; }
 .call-banner {
   position: fixed; z-index: 60; left: calc(var(--safe-left) + 12px); right: calc(var(--safe-right) + 12px);
   top: calc(var(--safe-top) + 8px); display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 16px;

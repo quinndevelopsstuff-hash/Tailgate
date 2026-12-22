@@ -667,6 +667,12 @@
     <span id="call-avatar" class="avatar call-avatar" aria-hidden="true"></span>
     <h2 id="call-name" class="call-name"></h2>
     <p id="call-status" class="call-status" role="status" aria-live="polite"></p>
+    {# Phase E5: shown only after the signed setup and the DTLS fingerprint were checked #}
+    <div id="call-secure" class="call-secure" hidden>
+      <button id="call-lock" class="e2ee-label call-lock" type="button" aria-expanded="false" aria-controls="call-code-help" aria-label="End-to-end encrypted. What the call code means"><svg class="lock-ico" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6" fill="currentColor"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span>end-to-end encrypted</span></button>
+      <p id="call-code" class="call-code" aria-label="Call code"></p>
+      <p id="call-code-help" class="call-code-help" hidden>If you both see the same words, nobody is listening in.</p>
+    </div>
     <div class="call-actions">
       <span id="call-mute-wrap" class="call-action" hidden>
         <button id="call-mute" class="call-btn" type="button" aria-pressed="false" aria-label="Mute">

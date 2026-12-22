@@ -161,6 +161,12 @@ MAX_GROUP_ENVELOPE_BYTES = 88 * 1024
 AUDIENCE_MAX = 50
 AUDIENCE_MAX_RECIPIENTS = (AUDIENCE_MAX + 1) * MAX_DEVICES
 AUDIENCE_SCOPES = ("story", "file")
+# Phase E5: call setup (SDP and ICE candidates) travels as a v3 envelope
+# with scope "call". Its aad also names the call id, the signal type and a
+# per-call, per-sender sequence number (the phone drops replays).
+CALL_SIG_TYPES = ("offer", "answer", "candidate", "restart")
+MAX_CALL_ENVELOPE_BYTES = 32 * 1024    # a 16 KB SDP is ~22 KB of base64, plus up to 10 recipients
+MAX_CALL_SEQ = 2 ** 31 - 1
 
 
 def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict[str, str], *,
@@ -169,10 +175,12 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
     accepted for anything new).
 
     scope: what is being sent ("dm" or "group" message, "vote", "react",
-    or Phase E4's "story" / "file"). The aad must say exactly that, name
+    Phase E4's "story" / "file", or Phase E5's "call"). The aad must say exactly that, name
     chat_id (as "conv" in a DM, "group" in a group; `group` says which; for a
     story or file "att", the encrypted upload's id, so the key can't be moved
-    to other ciphertext), and for vote/react name `target`, the message id. sender_devices: the sender's ACTIVE device ids.
+    to other ciphertext), and for vote/react name `target`, the message id;
+    for "call", `target` is the call id, and the aad also carries sig_type
+    and seq. sender_devices: the sender's ACTIVE device ids.
     recipients: {device_id: its current prekey_id}, the devices it must be
     addressed to, exactly, each with exactly that daily key. Returns (stored
     JSON text, None) or (None, error code). Never looks at what the message
@@ -186,7 +194,8 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
         text = json.dumps(env, separators=(",", ":"), ensure_ascii=True)
     except (TypeError, ValueError):
         return None, "bad_envelope"
-    if len(text) > (MAX_GROUP_ENVELOPE_BYTES if group else MAX_ENVELOPE_BYTES):
+    if len(text) > (MAX_GROUP_ENVELOPE_BYTES if group else MAX_CALL_ENVELOPE_BYTES if scope == "call"
+                    else MAX_ENVELOPE_BYTES):
         return None, "too_long"
     v = env["v"]
     if isinstance(v, bool) or v != ENVELOPE_VERSION:
@@ -207,6 +216,8 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
     want = {"v", "scope", chat_key, "sender_device", "client_id", "ts"}
     if scope in ("vote", "react"):
         want.add("target")
+    if scope == "call":
+        want |= {"call", "sig_type", "seq"}
     if not isinstance(aad, dict) or set(aad) != want:
         return None, "bad_envelope"
     if aad["v"] != v or isinstance(aad["v"], bool) or not isinstance(aad["ts"], int) or isinstance(aad["ts"], bool):
@@ -219,6 +230,13 @@ def check_envelope(env, chat_id: str, sender_devices: set[str], recipients: dict
         return None, "wrong_conversation"
     if scope in ("vote", "react") and aad["target"] != target:
         return None, "wrong_target"
+    if scope == "call":
+        if aad["call"] != target:
+            return None, "wrong_call"
+        seq = aad["seq"]
+        if aad["sig_type"] not in CALL_SIG_TYPES or isinstance(seq, bool) or not isinstance(seq, int) \
+                or not 1 <= seq <= MAX_CALL_SEQ:
+            return None, "bad_envelope"
     if aad["sender_device"] not in sender_devices:
         return None, "unknown_device"
     recips = env["recipients"]

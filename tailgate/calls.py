@@ -17,7 +17,14 @@ Rules, all enforced here:
   bound to the call: the caller's, and the ONE callee socket that accepted
   (the callee's other devices stop ringing then). Nothing is broadcast:
   every emit here goes to a participant's socket id.
-* Signals are shape-checked and capped at MAX_SIGNAL_BYTES.
+* Phase E5: every signal (SDP offer/answer, ICE candidate, restart request)
+  is a signed, encrypted v3 envelope with scope "call", addressed to exactly
+  both people's current devices (h.check_envelope, the same check as a DM
+  message). The server reads only the envelope's aad: which call, which DM,
+  the signal type (offers only from the caller, answers only from the
+  callee) and the sender's device. It stores nothing and relays the
+  envelope verbatim to the other bound socket. A plaintext signal is
+  refused ("encryption_required"). Signals are rate-limited per person.
 * TURN credentials (coturn's REST scheme, 1 hour) are issued only to the
   bound sockets of an ACTIVE call, never in page HTML or the hello payload.
 * Ringing ends after RING_TIMEOUT_S ("Missed call"). A bound socket that
@@ -48,8 +55,7 @@ RING_TIMEOUT_S = 30.0
 RECONNECT_GRACE_S = 15.0
 TURN_TTL_S = 3600
 CALL_START_PER_MIN = 5
-MAX_SIGNAL_BYTES = 16 * 1024
-MAX_CANDIDATE_CHARS = 2048
+SIGNALS_PER_10S = 100   # ICE trickles a few dozen candidates per (re)connect
 TICK_S = 1.0
 CALL_ID = re.compile(r"^[A-Za-z0-9_-]{16}$")
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{22}$")
@@ -68,43 +74,6 @@ def turn_credentials(secret: str, host: str, port: int, now: float | None = None
         "urls": [f"turn:{host}:{port}?transport=udp", f"turn:{host}:{port}?transport=tcp"],
         "username": username, "credential": password, "expires_at": expiry * 1000,
     }
-
-
-def valid_signal(sig) -> bool:
-    """offer/answer: {type, sdp}. candidate: {type, candidate: {candidate,
-    sdpMid, sdpMLineIndex, usernameFragment} | null}. restart: {type} (the
-    callee asks the caller for an ICE-restart offer). Nothing else."""
-    if not isinstance(sig, dict):
-        return False
-    try:
-        if len(json.dumps(sig, separators=(",", ":"))) > MAX_SIGNAL_BYTES:
-            return False
-    except (TypeError, ValueError):
-        return False
-    t = sig.get("type")
-    if t in ("offer", "answer"):
-        return set(sig) == {"type", "sdp"} and isinstance(sig["sdp"], str) and 0 < len(sig["sdp"]) <= MAX_SIGNAL_BYTES
-    if t == "candidate":
-        if set(sig) != {"type", "candidate"}:
-            return False
-        c = sig["candidate"]
-        if c is None:
-            return True   # end of candidates
-        if not isinstance(c, dict) or not set(c) <= {"candidate", "sdpMid", "sdpMLineIndex", "usernameFragment"}:
-            return False
-        if not isinstance(c.get("candidate"), str) or len(c["candidate"]) > MAX_CANDIDATE_CHARS:
-            return False
-        mid, idx, uf = c.get("sdpMid"), c.get("sdpMLineIndex"), c.get("usernameFragment")
-        if mid is not None and not (isinstance(mid, str) and len(mid) <= 64):
-            return False
-        if idx is not None and not (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx <= 64):
-            return False
-        if uf is not None and not (isinstance(uf, str) and len(uf) <= 256):
-            return False
-        return True
-    if t == "restart":
-        return set(sig) == {"type"}
-    return False
 
 
 def duration_text(seconds: float) -> str:
@@ -139,11 +108,12 @@ class Call:
 
 def install(socketio, cfg, db, allow, h):
     """h: current_login, presence, uid, name_of, dm (check_participant,
-    system_line), notify (push)."""
+    system_line), notify (push), is_bot, check_envelope (e2ee's DM check)."""
     lock = threading.RLock()
     calls: dict[str, Call] = {}
     by_user: dict[str, str] = {}      # login -> call id (one call per user)
     starts: dict[str, deque] = {}     # login -> recent call_start times
+    signals: dict[str, deque] = {}    # login -> recent call_signal times
 
     # ---- helpers ------------------------------------------------------------
 
@@ -164,6 +134,17 @@ def install(socketio, cfg, db, allow, h):
             while q and t - q[0] > 60:
                 q.popleft()
             if len(q) >= CALL_START_PER_MIN:
+                return False
+            q.append(t)
+            return True
+
+    def signal_rate_ok(login: str) -> bool:
+        t = time.monotonic()
+        with lock:
+            q = signals.setdefault(login, deque())
+            while q and t - q[0] > 10:
+                q.popleft()
+            if len(q) >= SIGNALS_PER_10S:
                 return False
             q.append(t)
             return True
@@ -314,20 +295,29 @@ def install(socketio, cfg, db, allow, h):
 
     @socketio.on("call_signal")
     def on_call_signal(data):
+        """{call, envelope}. The envelope is relayed byte-for-byte (as parsed
+        JSON) to the other bound socket; nothing is kept."""
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
+        if not cfg.calls_on:
+            return {"ok": False, "error": "calls_disabled"}
         call = find(data, login)
         if call is None or call.state != "active" or request.sid != call.sid_of(login):
             return {"ok": False, "error": "not_found"}
-        sig = data.get("signal")
-        if not valid_signal(sig):
-            return {"ok": False, "error": "bad_signal"}
-        if sig["type"] == "offer" and login != call.caller:
+        if set(data) != {"call", "envelope"}:
+            return {"ok": False, "error": "encryption_required"}   # no plaintext signals, ever
+        if not signal_rate_ok(login):
+            return {"ok": False, "error": "rate_limited"}
+        env = data["envelope"]
+        _, err = h.check_envelope(env, {"id": call.conv}, login, call.other(login), scope="call", target=call.id)
+        if err:
+            log.info("A call signal was refused (%s)", err)
+            return {"ok": False, "error": err}
+        sig_type = json.loads(base64.urlsafe_b64decode(env["aad"] + "=" * (-len(env["aad"]) % 4)))["sig_type"]   # checked above
+        if (sig_type == "offer" and login != call.caller) or (sig_type == "answer" and login != call.callee):
             return {"ok": False, "error": "bad_signal"}   # the caller is always the offerer
-        if sig["type"] == "answer" and login != call.callee:
-            return {"ok": False, "error": "bad_signal"}
-        to_sid(call.sid_of(call.other(login)), "call_signal", {"call": call.id, "signal": sig})
+        to_sid(call.sid_of(call.other(login)), "call_signal", {"call": call.id, "envelope": env})
         return {"ok": True}
 
     @socketio.on("call_turn")

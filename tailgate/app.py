@@ -639,6 +639,7 @@ def create_app(cfg: Config):
     calls = callsmod.install(socketio, cfg, db, allow, SimpleNamespace(
         current_login=current_login, presence=presence, uid=uid, name_of=name_of,
         dm=dm, notify=push.notify, is_bot=is_bot,
+        check_envelope=lambda env, conv, sender, other, **kw: e2ee.check_dm_envelope(env, conv, sender, other, **kw),
     ))
 
     # ---- expiry sweeper -------------------------------------------------

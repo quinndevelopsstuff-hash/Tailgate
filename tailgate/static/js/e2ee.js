@@ -321,6 +321,12 @@
     const shared = scope === "story" || scope === "file";
     if (shared) { if (!chat.att || plain.att_id !== chat.att) throw new Error("the envelope must name its upload"); aad.att = chat.att; }
     else if (chat.group) aad.group = chat.group; else aad.conv = chat.conv;
+    if (scope === "call") {
+      // Phase E5: which call, which signal, and the per-call, per-sender counter
+      if (!CALL_ID.test(chat.call || "") || !CALL_SIG_TYPES.includes(opts.sigType) || !validSeq(opts.seq)) throw new Error("bad call signal");
+      if (plain.kind !== CALL_KIND_OF[opts.sigType]) throw new Error("the signal type must match its contents");
+      aad.call = chat.call; aad.sig_type = opts.sigType; aad.seq = opts.seq;
+    }
     aad.sender_device = sender.deviceId;
     aad.client_id = opts.clientId || b64e(getRandom(16));
     aad.ts = opts.ts || Date.now();
@@ -364,9 +370,13 @@
       const sharedItem = expect.scope === "story" || expect.scope === "file";
       const chatKey = sharedItem ? "att" : expect.group ? "group" : "conv";
       const targeted = expect.scope === "vote" || expect.scope === "react";
-      const want = ["client_id", chatKey, "scope", "sender_device", "ts", "v"].concat(targeted ? ["target"] : []).sort().join(",");
+      const isCall = expect.scope === "call";
+      const want = ["client_id", chatKey, "scope", "sender_device", "ts", "v"].concat(targeted ? ["target"] : [])
+        .concat(isCall ? ["call", "sig_type", "seq"] : []).sort().join(",");
       if (aad.scope !== expect.scope || keys !== want) return { ok: false, reason: "wrong_scope" };
       if (targeted && aad.target !== expect.target) return { ok: false, reason: "wrong_target" };
+      if (isCall && (aad.call !== expect.call || !CALL_ID.test(expect.call || ""))) return { ok: false, reason: "wrong_call" };
+      if (isCall && (!CALL_SIG_TYPES.includes(aad.sig_type) || !validSeq(aad.seq))) return { ok: false, reason: "shape" };
       if (aad[chatKey] !== (sharedItem ? expect.att : expect.group || expect.conv)) return { ok: false, reason: "wrong_conversation" };
       if (typeof aad.ts !== "number" || !Number.isInteger(aad.ts)) return { ok: false, reason: "shape" };
       // 3. no replays: one client_id, one message (or one vote slot)
@@ -394,6 +404,7 @@
       if (validatePlain(plain, expect.scope, expect.limits)) return { ok: false, reason: "shape" };
       if (sharedItem && plain.att_id !== aad.att) return { ok: false, reason: "wrong_conversation" };
       if (expect.kind && plain.kind !== expect.kind) return { ok: false, reason: "wrong_kind" };
+      if (isCall && plain.kind !== CALL_KIND_OF[aad.sig_type]) return { ok: false, reason: "wrong_kind" };
       seen.set(aad.client_id, seenKey);
       return { ok: true, plain, aad };
     } catch (_e) {
@@ -432,6 +443,7 @@
     if (!p || typeof p !== "object" || Array.isArray(p)) return "not_object";
     if (scope === "story") return validStory(p, L);
     if (scope === "file") return validSharedFile(p, L);
+    if (scope === "call") return validCallPlain(p);
     if (scope === "vote") {
       if (!exactKeys(p, ["kind", "choice"]) || p.kind !== "vote") return "keys";
       const c = p.choice;
@@ -679,6 +691,112 @@
     return null;
   }
 
+  // ---------- Phase E5: call setup ----------
+  // Every call signal (SDP offer/answer, ICE candidate, ICE-restart request)
+  // is a v3 envelope with scope "call", signed by the sending device and
+  // encrypted to both people's current devices. The aad (plaintext but
+  // signed) names the DM, the call, the signal type and a per-call,
+  // per-sender sequence number starting at 1.
+  const CALL_ID = /^[A-Za-z0-9_-]{16}$/;
+  const CALL_SIG_TYPES = ["offer", "answer", "candidate", "restart"];
+  const CALL_KIND_OF = { offer: "call_sdp", answer: "call_sdp", candidate: "call_ice", restart: "call_restart" };
+  const CALL_SDP_MAX = 16 * 1024;
+  const CALL_CANDIDATE_MAX = 2048;
+  const CALL_SEQ_MAX = 2 ** 31 - 1;
+  function validSeq(n) { return Number.isInteger(n) && n >= 1 && n <= CALL_SEQ_MAX; }
+  function validCallPlain(p) {
+    if (p.kind === "call_sdp") {
+      if (!exactKeys(p, ["kind", "sdp"])) return "keys";
+      return typeof p.sdp === "string" && p.sdp.length > 0 && enc.encode(p.sdp).length <= CALL_SDP_MAX ? null : "sdp";
+    }
+    if (p.kind === "call_ice") {
+      if (!exactKeys(p, ["kind", "candidate"])) return "keys";
+      const c = p.candidate;
+      if (c === null) return null;   // end of candidates
+      if (!exactKeys(c, ["candidate", "sdpMid", "sdpMLineIndex", "usernameFragment"])) return "candidate";
+      if (typeof c.candidate !== "string" || c.candidate.length > CALL_CANDIDATE_MAX || CTRL.test(c.candidate)) return "candidate";
+      if (c.sdpMid !== null && !(typeof c.sdpMid === "string" && c.sdpMid.length <= 64)) return "candidate";
+      if (c.sdpMLineIndex !== null && !(Number.isInteger(c.sdpMLineIndex) && c.sdpMLineIndex >= 0 && c.sdpMLineIndex <= 64)) return "candidate";
+      if (c.usernameFragment !== null && !(typeof c.usernameFragment === "string" && c.usernameFragment.length <= 256)) return "candidate";
+      return null;
+    }
+    if (p.kind === "call_restart") return exactKeys(p, ["kind"]) ? null : "keys";
+    return "kind";
+  }
+  // An RTCIceCandidate (or its JSON) -> the strict plaintext shape.
+  function callCandidate(c) {
+    if (!c) return null;
+    return { candidate: String(c.candidate || ""), sdpMid: c.sdpMid == null ? null : String(c.sdpMid),
+      sdpMLineIndex: c.sdpMLineIndex == null ? null : c.sdpMLineIndex, usernameFragment: c.usernameFragment == null ? null : String(c.usernameFragment) };
+  }
+  // Per-call state on the receiving phone: which of the other person's
+  // devices is in the call (fixed by the first valid signal) and the last
+  // seq seen from it.
+  function newCallState(call, conv) { return { call, conv, device: null, lastSeq: new Map(), seen: new Map() }; }
+  // Open one incoming call signal. senderKeys: Map device_id -> ed25519_pub
+  // of the OTHER participant's devices only. Order: signature (inside
+  // openEnvelope, before anything else is used), this call and this DM,
+  // sig_type matching the contents, then device binding and replays.
+  // Returns {ok:true, sigType, plain, device, seq} or {ok:false, reason}.
+  async function openCallSignal(env, state, me, senderKeys) {
+    const r = await openEnvelope(env, { scope: "call", conv: state.conv, call: state.call }, me, senderKeys, state.seen, "call:" + state.call);
+    if (!r.ok) return r;
+    const dev = r.aad.sender_device, seq = r.aad.seq;
+    if (state.device && dev !== state.device) return { ok: false, reason: "other_device" };
+    if (seq <= (state.lastSeq.get(dev) || 0)) return { ok: false, reason: "replay" };
+    state.device = dev;
+    state.lastSeq.set(dev, seq);
+    return { ok: true, sigType: r.aad.sig_type, plain: r.plain, device: dev, seq };
+  }
+
+  // The SDP must carry exactly one a=fingerprint, SHA-256, and exactly one
+  // media section, audio. Returns {ok:true, fingerprint: "AA:BB:..."} (the
+  // signed DTLS certificate hash, upper case) or {ok:false, reason}.
+  const FP_HEX = /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31}$/;
+  function checkCallSdp(sdp) {
+    if (typeof sdp !== "string" || !sdp) return { ok: false, reason: "empty" };
+    const lines = sdp.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const fps = lines.filter((l) => /^a=fingerprint:/i.test(l));
+    if (fps.length !== 1) return { ok: false, reason: fps.length ? "many_fingerprints" : "no_fingerprint" };
+    const m = /^a=fingerprint:(\S+)\s+(\S+)$/i.exec(fps[0]);
+    if (!m || m[1].toLowerCase() !== "sha-256" || !FP_HEX.test(m[2])) return { ok: false, reason: "fingerprint_algorithm" };
+    const media = lines.filter((l) => l.startsWith("m="));
+    if (media.length !== 1 || !/^m=audio\s/.test(media[0])) return { ok: false, reason: "media" };
+    return { ok: true, fingerprint: m[2].toUpperCase() };
+  }
+  // "aa:bb..." or "AABB..." -> "AA:BB:..." (getStats reports colon-separated hex).
+  function normFingerprint(fp) {
+    const hex = String(fp || "").replace(/:/g, "").toUpperCase();
+    return /^[0-9A-F]{64}$/.test(hex) ? hex.match(/../g).join(":") : null;
+  }
+
+  // The call code: 4 words from a fixed list of 256, picked by the first 4
+  // bytes of SHA-256 over both DTLS certificate fingerprints (32 bytes each),
+  // sorted bytewise and concatenated, so both phones get the same words.
+  const CALL_WORDS = ("acid acorn actor alarm album alley amber angel ankle apple apron arrow aspen atlas attic award " +
+    "bacon badge bagel baker bamboo banjo barn basil beach beard berry bike bison blade blaze bloom board boat " +
+    "bonus boots brain brass bread brick bride broom brush bucket bunny cabin cable cactus camel camera candle " +
+    "canoe canyon carpet carrot castle cedar chalk cherry chess cider circus cliff clock cloud clover coast cobra " +
+    "cocoa comet coral cotton cougar crane crayon cricket crown cube daisy dancer delta denim desert diamond dingo " +
+    "donkey dragon drum eagle easel echo eclipse elbow ember engine falcon feather fence ferry fiddle " +
+    "flame flute forest fossil fox frost galaxy garden garlic gecko giant ginger globe goat gold " +
+    "grape gravel guitar hammer harbor harp hawk hazel helmet heron hippo honey hornet igloo iris " +
+    "island ivory jacket jaguar jelly jewel jigsaw kayak kettle kite koala ladder lagoon lantern lemon " +
+    "leopard lily lion lizard llama magnet mango maple marble meadow melon meteor mint mirror monkey " +
+    "moose muffin mule needle nest noodle oak oasis ocean olive onion orange orbit orchid otter owl paddle " +
+    "panda papaya parrot peach peanut pebble penguin pepper piano pickle pigeon pillow pine pirate planet plum " +
+    "pony popcorn potato pumpkin puzzle quail quartz quilt rabbit radar radish rainbow raven reef rhino ribbon river " +
+    "robot rocket rose ruby saddle salmon sandal satin scarf seal shark sheep shell silver skate sloth snail spider " +
+    "spruce squid statue stone sugar sunset swan taco tiger toast tomato topaz tulip turtle " +
+    "valley velvet violin waffle walnut walrus whale willow window wizard wolf yogurt zebra zipper").split(" ");
+  async function callCode(fpA, fpB) {
+    const a = normFingerprint(fpA), b = normFingerprint(fpB);
+    if (!a || !b) throw new Error("bad fingerprint");
+    const bytes = [a, b].map((f) => Uint8Array.from(f.split(":"), (x) => parseInt(x, 16))).sort(compareBytes);
+    const h = new Uint8Array(await subtle.digest("SHA-256", concat(...bytes)));
+    return [0, 1, 2, 3].map((i) => CALL_WORDS[h[i]]);
+  }
+
   // ---------- safety code ----------
   // SHA-256 over BOTH people's device Ed25519 public keys (32 bytes each),
   // sorted bytewise and concatenated. The first 30 bytes (240 bits) become
@@ -701,6 +819,7 @@
     prekeyBytes, PREKEY_WINDOW, validatePlain, oneLine, tallyVotes, tallyReactions, LIMITS,
     ATT_CHUNK, ATT_MAX, ATT_TYPES, ATT_ID, chunkCount, ciphertextSize, ctRange, newAttachmentSecret, importAttKey,
     encryptChunk, decryptChunk, encryptBlob, decryptChunks,
+    CALL_WORDS, CALL_SIG_TYPES, callCandidate, newCallState, openCallSignal, checkCallSdp, normFingerprint, callCode,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.OrbitE2EE = api;

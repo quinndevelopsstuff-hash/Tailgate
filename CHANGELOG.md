@@ -2,6 +2,9 @@
 
 Newest first. Each version is what you'll notice, in plain words.
 
+## Version 7 — 2026-12-22
+- Calls, once turned on, can't be listened in on even by the server; compare the 4-word call code if you want to check.
+
 ## Version 6 — 2026-12-20
 - Orbit Bot for testing: the admin can run a test account that checks encryption is working. It shows a "bot" badge wherever it appears, it isn't counted as online, and it can't be called or added to groups by anyone but the admin.
 
