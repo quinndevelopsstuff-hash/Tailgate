@@ -107,30 +107,54 @@
     }
   }
 
-  // The server's list of this device's unexpired keys it holds: any record
-  // marked uploaded that isn't on it (the server lost it, e.g. restored from
-  // a backup) is unmarked, so the next top-up sends it again. Returns the
-  // unmarked ids. Without a list (an older server) nothing changes.
-  // Only keys the server can still take as NEW ones (window starting less
-  // than RESEND_EARLIEST ago, inside its 1-hour rule) are unmarked: an older
-  // one would be refused and fail the whole batch. Such a lost current key
-  // stays lost; the next day's key (re-sent) covers the device from then on.
-  const RESEND_EARLIEST = 50 * 60 * 1000;
+  // The server's list of this device's unexpired keys it holds. A record on
+  // it is acknowledged (marked, even if this phone never saw the ok: an
+  // older page, or a lost answer). A record marked uploaded that isn't on it
+  // (the server lost it, e.g. restored from a backup) is unmarked, so the
+  // next top-up sends it again; the server takes any key whose window hasn't
+  // ended. Returns { marked, unmarked } (ids). Without a list (an older
+  // server) nothing changes.
   async function reconcile(backend, deviceId, storedIds, serverNow) {
-    if (!Array.isArray(storedIds)) return [];
+    const out = { marked: [], unmarked: [] };
+    if (!Array.isArray(storedIds)) return out;
     const have = new Set(storedIds);
-    const out = [];
     for (const r of await backend.list()) {
-      if (r.deviceId !== deviceId || r.uploaded !== true || r.notAfter <= serverNow || have.has(r.prekeyId)) continue;
-      if (r.notBefore < serverNow - RESEND_EARLIEST) continue;
+      if (r.deviceId !== deviceId || r.notAfter <= serverNow) continue;
+      const on = have.has(r.prekeyId);
+      if (on === (r.uploaded === true)) continue;
       try {
-        const rest = Object.assign({}, r);
-        delete rest.uploaded;
-        await backend.put(rest);
-        out.push(r.prekeyId);
+        const next = Object.assign({}, r);
+        if (on) next.uploaded = true; else delete next.uploaded;
+        await backend.put(next);
+        (on ? out.marked : out.unmarked).push(r.prekeyId);
       } catch (_e) { /* tried again next time */ }
     }
     return out;
+  }
+
+  // The server refused a batch for its window rules (bad_window, overlap,
+  // conflict): delete this device's records that were never acknowledged and
+  // whose window has already started, so the next top-up makes fresh ones
+  // from now. If that leaves nothing covering now, the later never-
+  // acknowledged ones go too (the top-up continues after the newest key, so
+  // they would keep the gap). Safe: a key the server never stored was never
+  // handed to anyone, so nothing was encrypted to it. Returns deleted ids.
+  async function dropUnacknowledged(backend, deviceId, serverNow) {
+    const mine = (await backend.list()).filter((r) => r.deviceId === deviceId && r.notAfter > serverNow);
+    const unacked = (r) => r.uploaded !== true;
+    let gone = mine.filter((r) => unacked(r) && r.notBefore <= serverNow);
+    const left = mine.filter((r) => !gone.includes(r));
+    if (!left.some((r) => r.notBefore <= serverNow && serverNow < r.notAfter)) {
+      // nothing covers now: later unacknowledged keys would only push the
+      // next new key past the gap (and block one for now by overlap).
+      // Acknowledged ones stay: the server has them.
+      gone = gone.concat(left.filter(unacked));
+    }
+    const ids = [];
+    for (const r of gone) {
+      try { await backend.del(r.prekeyId); ids.push(r.prekeyId); } catch (_e) { /* tried again next time */ }
+    }
+    return ids;
   }
 
   // The records whose private keys are due for deletion.
@@ -160,7 +184,7 @@
     }
   }
 
-  const api = { plan, topUp, markUploaded, reconcile, due, sweep, open, publicOf, DAY, AHEAD, MARGIN };
+  const api = { plan, topUp, markUploaded, reconcile, dropUnacknowledged, due, sweep, open, publicOf, DAY, AHEAD, MARGIN };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.OrbitPrekeys = api;
 })(typeof self !== "undefined" ? self : globalThis);

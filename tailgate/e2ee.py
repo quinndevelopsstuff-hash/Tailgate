@@ -66,7 +66,12 @@ PREKEY_TAG = b"orbit/v1/prekey"
 PREKEY_WINDOW_MS = 24 * 60 * 60 * 1000              # exactly 24 hours
 PREKEY_MAX_UNEXPIRED = 8                            # 7 days ahead + the current one
 PREKEY_MAX_OVERLAP_MS = 5 * 60 * 1000
-PREKEY_EARLIEST_MS = 60 * 60 * 1000                 # a window may start at most 1 hour ago
+# A window may have started at most one window length (+5 min) ago, as long
+# as it hasn't ended: a phone may have made today's key days ago (while the
+# E3.5 top-up bug was live) and only now get to upload it. Backdating is
+# harmless: the key is still signed by the device and only usable until
+# not_after.
+PREKEY_EARLIEST_MS = PREKEY_WINDOW_MS + 5 * 60 * 1000
 PREKEY_LATEST_MS = 8 * 24 * 60 * 60 * 1000          # and at most 8 days ahead
 ENVELOPE_VERSION = 3
 
@@ -133,8 +138,8 @@ def check_prekey(p, ed25519_pub: str, device_id: str, now_ms: int):
         return None, "bad_request"
     if na - nb != PREKEY_WINDOW_MS:
         return None, "bad_window"
-    if not now_ms - PREKEY_EARLIEST_MS <= nb <= now_ms + PREKEY_LATEST_MS:
-        return None, "bad_window"
+    if na <= now_ms or not now_ms - PREKEY_EARLIEST_MS <= nb <= now_ms + PREKEY_LATEST_MS:
+        return None, "bad_window"   # already ended, or too far back or ahead
     try:
         Ed25519PublicKey.from_public_bytes(b64d(ed25519_pub, 32)).verify(sig_raw, prekey_bytes(device_id, pid, x_raw, nb, na))
     except (InvalidSignature, ValueError, TypeError):
@@ -358,26 +363,32 @@ def install(socketio, cfg, db, allow, h):
         mine = {r["device_id"]: r for r in db.dev_list(login)}
         if not isinstance(dev_id, str) or dev_id not in mine:
             return {"ok": False, "error": "unknown_device"}   # not the caller's, or removed
+        def refused(err: str) -> dict:
+            # the code and a device id prefix only, never key material
+            log.info("Daily keys refused (%s) for device %s", err, dev_id[:6])
+            return {"ok": False, "error": err}
+
         rows = []
         for p in pks:
             # A key this device already stored, re-sent unchanged: skipped
             # BEFORE the window check (its signature and window were checked
             # when it was first stored; today's key is over an hour old by
             # the next top-up). The same id with other fields is a conflict.
-            # Only genuinely new keys get the [now - 1h, now + 8 days] check.
+            # Only genuinely new keys get the window check (not ended, started
+            # at most 24h + 5 min ago, starting at most 8 days ahead).
             old = db.pk_get(p["prekey_id"]) if isinstance(p, dict) and isinstance(p.get("prekey_id"), str) else None
             if old is not None:
                 if same_prekey(p, old, dev_id):
                     continue
-                return {"ok": False, "error": "conflict"}
+                return refused("conflict")
             vals, err = check_prekey(p, mine[dev_id]["ed25519_pub"], dev_id, now)
             if err:
-                return {"ok": False, "error": err}
+                return refused(err)
             rows.append(vals)
         was_stale = dev_id not in db.pk_current([dev_id], now)
         err = db.pk_add(dev_id, rows, now, PREKEY_MAX_UNEXPIRED, PREKEY_MAX_OVERLAP_MS)
         if err:
-            return {"ok": False, "error": err}
+            return refused(err)
         if was_stale and dev_id in db.pk_current([dev_id], now):
             tell_partners(login)   # it can receive messages again: senders refetch
         return {"ok": True, "server_time": now}

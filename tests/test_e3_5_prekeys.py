@@ -128,8 +128,8 @@ class PrekeyTest(unittest.TestCase):
         # the window is exactly 24 hours
         for w in (DAY_MS - 1, DAY_MS + 1, 12 * HOUR, 0):
             self.assertEqual(up(alice, [make_prekey(A, nb, window=w)])["error"], "bad_window", w)
-        # it starts no earlier than an hour ago and no later than 8 days ahead
-        self.assertEqual(up(alice, [make_prekey(A, now() - HOUR - 60_000)])["error"], "bad_window")
+        # it hasn't ended (so started under a day ago) and starts no later than 8 days ahead
+        self.assertEqual(up(alice, [make_prekey(A, now() - DAY_MS - 60_000)])["error"], "bad_window")
         self.assertEqual(up(alice, [make_prekey(A, now() + 8 * DAY_MS + 60_000)])["error"], "bad_window")
         self.assertTrue(up(alice, [make_prekey(A, now() + 8 * DAY_MS - 60_000)])["ok"])
         # malformed
@@ -182,11 +182,50 @@ class PrekeyTest(unittest.TestCase):
             r = upload_prekeys(bob, [today, tomorrow, day3])
             self.assertTrue(r["ok"], r)
             # a genuinely new key still gets the window check
-            stale_new = make_prekey(B, later - 61 * 60_000 - 10 * DAY_MS)
+            stale_new = make_prekey(B, later - 10 * DAY_MS)
             self.assertEqual(upload_prekeys(bob, [today, stale_new])["error"], "bad_window")
         ids = [row[0] for row in self.raw_db().execute(
             "SELECT prekey_id FROM prekeys WHERE device_id = ? ORDER BY not_before", (B,))]
         self.assertEqual(ids, [today["prekey_id"], tomorrow["prekey_id"], day3["prekey_id"]])
+
+    def test_a_never_uploaded_key_for_today_that_started_hours_ago_is_accepted(self):
+        """Phones stuck by the top-up bug hold today's key, made days ago and
+        never stored by the server, whose window started hours ago."""
+        bob = self.client(BOB, prekeys=False)
+        B = self.dev(bob)
+        start = now() - 6 * HOUR
+        keys = [make_prekey(B, start + i * DAY_MS) for i in range(8)]
+        self.assertTrue(self.stale(bob, B))
+        r = upload_prekeys(bob, keys)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(self.stale(bob, B))
+
+    def stale(self, c, device_id):
+        """True if device_id has no current daily key on the server."""
+        return not self.raw_db().execute(
+            "SELECT 1 FROM prekeys WHERE device_id = ? AND not_before <= ? AND not_after > ?",
+            (device_id, now(), now())).fetchone()
+
+    def test_window_rule_edges(self):
+        bob = self.client(BOB, prekeys=False)
+        B = self.dev(bob)
+        t = now()
+        # ended (even just): refused; started 23h ago, not ended: fine
+        self.assertEqual(upload_prekeys(bob, [make_prekey(B, t - DAY_MS - 1000)])["error"], "bad_window")
+        self.assertEqual(upload_prekeys(bob, [make_prekey(B, t - 9 * DAY_MS)])["error"], "bad_window")
+        # starting 9 days out: refused
+        self.assertEqual(upload_prekeys(bob, [make_prekey(B, t + 9 * DAY_MS)])["error"], "bad_window")
+        self.assertTrue(upload_prekeys(bob, [make_prekey(B, t - 23 * HOUR)])["ok"])
+        # refusals are logged with the code and a device id prefix only
+        other = self.client(ALICE, prekeys=False)
+        A = self.dev(other)
+        bad = make_prekey(A, t + 9 * DAY_MS)
+        with self.assertLogs("tailgate", level="INFO") as cm:
+            upload_prekeys(other, [bad])
+        line = "\n".join(cm.output)
+        self.assertIn("Daily keys refused (bad_window) for device " + A[:6], line)
+        for secret in (bad["x25519_pub"], bad["sig"], bad["prekey_id"], A):
+            self.assertNotIn(secret, line)
 
     def test_reupload_with_changed_fields_is_a_conflict(self):
         bob = self.client(BOB, prekeys=False)

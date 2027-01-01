@@ -253,10 +253,12 @@ test("older v1/v2 messages are refused (Phase E4): the permanent key never decry
 // ---------- the top-up bug: a week of top-ups against the server's real rules ----------
 // The same rules as tailgate/e2ee.py on_prekeys_upload + db.pk_add: an
 // unchanged re-send of a stored key is skipped (the same id with other
-// fields is a conflict); a NEW key must be a 24-hour window starting in
-// [now - 1h, now + 8 days] with a valid signature; windows overlap by at
-// most 5 minutes; at most 8 unexpired per device. All or nothing.
-function fakeServer(device) {
+// fields is a conflict); a NEW key must be a 24-hour window that hasn't
+// ended, started at most 24h + 5 min ago and starts at most 8 days ahead,
+// with a valid signature; windows overlap by at most 5 minutes; at most 8
+// unexpired per device. All or nothing. earliest: how far back a new
+// window may start (the old rule was 1 hour, to test phones against it).
+function fakeServer(device, earliest = DAY + 5 * 60 * 1000) {
   const stored = new Map();   // prekey_id -> prekey
   const FIELDS = ["device_id", "prekey_id", "x25519_pub", "not_before", "not_after", "sig"];
   const same = (a, b) => Object.keys(a).sort().join() === FIELDS.slice().sort().join() && FIELDS.every((k) => a[k] === b[k]);
@@ -272,7 +274,7 @@ function fakeServer(device) {
         const old = stored.get(p.prekey_id);
         if (old) { if (same(p, old)) continue; return { ok: false, error: "conflict" }; }
         if (p.not_after - p.not_before !== DAY) return { ok: false, error: "bad_window" };
-        if (!(now - HOUR <= p.not_before && p.not_before <= now + 8 * DAY)) return { ok: false, error: "bad_window" };
+        if (p.not_after <= now || !(now - earliest <= p.not_before && p.not_before <= now + 8 * DAY)) return { ok: false, error: "bad_window" };
         if (!(await E.verifyPrekey(p, device.deviceId, device.bundle.ed25519_pub))) return { ok: false, error: "bad_signature" };
         fresh.push(p);
       }
@@ -293,14 +295,26 @@ function fakeServer(device) {
 
 // What devices.js refreshPrekeys does: sweep, top up, send what the server
 // hasn't acknowledged, mark it only after an ok.
+// On a refusal for the window rules, drop never-acknowledged keys that
+// have started and try once more (devices.js does the same).
 async function refresh(be, dev, server, now) {
   await PK.reconcile(be, dev.deviceId, server.storedIds(now), now);
   await PK.sweep(be, now, LIFETIME);
-  const r = await PK.topUp(E, be, dev, now);
-  if (!r.upload.length) return { ok: !r.failed, sent: [] };
-  const res = await server.upload(r.upload, now);
-  if (res.ok) await PK.markUploaded(be, r.upload.map((p) => p.prekey_id));
-  return { ok: res.ok && !r.failed, error: res.error, sent: r.upload.map((p) => p.prekey_id) };
+  let out = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await PK.topUp(E, be, dev, now);
+    if (!r.upload.length) return out ? Object.assign(out, { ok: !r.failed }) : { ok: !r.failed, sent: [] };
+    const res = await server.upload(r.upload, now);
+    const sent = r.upload.map((p) => p.prekey_id);
+    if (res.ok) await PK.markUploaded(be, sent);
+    out = { ok: res.ok && !r.failed, error: res.error, firstError: out ? out.firstError : res.error, sent, dropped: out ? out.dropped : [] };
+    if (!res.ok && attempt === 0 && ["bad_window", "overlap", "conflict"].includes(res.error)) {
+      out.dropped = await PK.dropUnacknowledged(be, dev.deviceId, now);
+      if (out.dropped.length) continue;
+    }
+    return out;
+  }
+  return out;
 }
 
 test("10 days of top-ups every 6 hours (and 3 days offline): never stale, only unacknowledged keys sent", async () => {
@@ -386,19 +400,71 @@ test("keys the server lost (e.g. restored from a backup) are sent again, even th
   assert.equal(r.ok, true, r.error);
   assert.equal(r.sent.length, 8, "all of them, today's included (still inside the server's 1-hour rule)");
   assert.equal(server.stale(T0 + 30 * 1000), false);
-  // forgotten again, 3 hours into today's key: today's can't be taken back
-  // as a new key, so it isn't sent (it would fail the whole batch); the
-  // rest go, and the device is covered again from tomorrow's window
+  // forgotten again, 20 hours into today's key: it hasn't ended, so the
+  // server takes it back too, and the device is covered at once
   server.stored.clear();
-  const t = T0 + 3 * HOUR;
+  const t = T0 + 20 * HOUR;
   const r2 = await refresh(be, dev, server, t);
   assert.equal(r2.ok, true, r2.error);
-  assert.equal(r2.sent.length, 7);
-  assert.ok(!r2.sent.includes([...keep.values()][0].prekey_id));
-  assert.equal(server.stale(t), true);
-  assert.equal(server.stale(T0 + DAY), false);
+  assert.ok(r2.sent.includes([...keep.values()][0].prekey_id), "today's key is sent again");
+  assert.equal(server.stale(t), false);
   // without a list from the server (an older server) nothing is unmarked
-  assert.deepEqual(await PK.reconcile(be, dev.deviceId, undefined, T0), []);
+  assert.deepEqual(await PK.reconcile(be, dev.deviceId, undefined, T0), { marked: [], unmarked: [] });
   // another device's records are never touched
-  assert.deepEqual(await PK.reconcile(be, "someone-else", [], T0), []);
+  assert.deepEqual(await PK.reconcile(be, "someone-else", [], T0), { marked: [], unmarked: [] });
+});
+
+// ---------- phones stuck by the top-up bug ----------
+// While the bug was live a phone kept making keys the server refused; its
+// key for TODAY was made days ago, started hours ago, and was never stored.
+async function stuckPhone() {
+  const d = await E.generateDevice();
+  const dev = { deviceId: d.deviceId, edPriv: d.edPriv, bundle: d.bundle };
+  const be = memBackend();
+  // made 3 days + 6 hours ago, never acknowledged: at T0 today's key started 6h ago
+  await PK.topUp(E, be, dev, T0 - 3 * DAY - 6 * HOUR);
+  await PK.topUp(E, be, dev, T0 - DAY);   // and topped up since, still never acknowledged
+  const today = (await be.list()).find((r) => r.notBefore <= T0 && T0 < r.notAfter);
+  assert.ok(T0 - today.notBefore > 6 * HOUR, "today's key started over 6 hours ago");
+  assert.ok((await be.list()).every((r) => r.uploaded !== true));
+  return { dev, be, today };
+}
+
+test("a stuck phone (today's key never uploaded, started 6h ago): the next top-up is accepted, not stale", async () => {
+  const { dev, be, today } = await stuckPhone();
+  const server = fakeServer(dev);
+  const r = await refresh(be, dev, server, T0);
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.firstError, undefined, "accepted the first time, keys kept");
+  assert.ok(r.sent.includes(today.prekeyId));
+  assert.equal(server.stale(T0), false);
+  assert.ok((await be.list()).filter((k) => k.notAfter > T0).every((k) => k.uploaded === true));
+});
+
+test("belt and braces: against the OLD 1-hour rule, a stuck phone drops its started keys and recovers from now", async () => {
+  const { dev, be, today } = await stuckPhone();
+  const server = fakeServer(dev, HOUR);
+  const r = await refresh(be, dev, server, T0);
+  assert.equal(r.firstError, "bad_window");
+  assert.ok(r.dropped.includes(today.prekeyId), "today's never-acknowledged key was deleted");
+  assert.equal(await be.get(today.prekeyId), null);
+  assert.equal(r.ok, true, r.error);
+  assert.equal(server.stale(T0), false, "a fresh key from now covers the device");
+  const fresh = (await be.list()).find((k) => k.notBefore <= T0 && T0 < k.notAfter);
+  assert.ok(T0 - fresh.notBefore <= 60 * 1000, "made from now");
+  // acknowledged keys are never dropped
+  const before = (await be.list()).map((k) => k.prekeyId).sort();
+  assert.deepEqual(await PK.dropUnacknowledged(be, dev.deviceId, T0 + HOUR), []);
+  assert.deepEqual((await be.list()).map((k) => k.prekeyId).sort(), before);
+});
+
+test("keys on the server's list are marked acknowledged, even if this phone never saw the ok", async () => {
+  const d = await E.generateDevice();
+  const dev = { deviceId: d.deviceId, edPriv: d.edPriv, bundle: d.bundle };
+  const be = memBackend();
+  const r = await PK.topUp(E, be, dev, T0);
+  const ids = r.upload.map((p) => p.prekey_id);
+  const res = await PK.reconcile(be, dev.deviceId, ids.slice(0, 3), T0);
+  assert.deepEqual(res.marked.sort(), ids.slice(0, 3).sort());
+  assert.deepEqual((await PK.topUp(E, be, dev, T0)).upload.map((p) => p.prekey_id), ids.slice(3));
 });

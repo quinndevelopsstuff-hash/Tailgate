@@ -156,20 +156,31 @@
       // 1. delete private halves 26 hours (lifetime + 2h) past their window
       const gone = await PK.sweep(pkBackend, now, T.state.lifetime);
       for (const id of gone) pkCache.delete(id);
-      // 2. a week ahead, each new key verified as saved before upload
-      const r = await PK.topUp(E, pkBackend, dev, now);
-      let why = r.failed ? "storage" : null;
-      if (r.upload.length) {
-        // only keys the server hasn't acknowledged yet
+      // 2. a week ahead, each new key verified as saved before upload;
+      // only keys the server hasn't acknowledged are sent
+      let why = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const r = await PK.topUp(E, pkBackend, dev, now);
+        why = r.failed ? "storage" : null;
+        if (!r.upload.length) break;
         const res = await emitAck("prekeys_upload", { prekeys: r.upload });
         if (res && res.ok) {
           noteServerTime(res.server_time);
           await PK.markUploaded(pkBackend, r.upload.map((p) => p.prekey_id));
-        } else {
-          // left unmarked: retried at the next top-up
-          console.warn("[e2ee] the server refused this device's daily keys:", (res && res.error) || "no answer");
-          why = why || "server";
+          break;
         }
+        // left unmarked: retried at the next top-up
+        const code = (res && res.error) || "no answer";
+        if (attempt === 0) console.warn("[e2ee] the server refused this device's daily keys:", code);
+        why = why || "server";
+        // refused for its window rules: keys it never took that have
+        // already started are dropped and made afresh from now (once)
+        if (attempt === 0 && (code === "bad_window" || code === "overlap" || code === "conflict")) {
+          const gone = await PK.dropUnacknowledged(pkBackend, dev.deviceId, now);
+          for (const id of gone) pkCache.delete(id);
+          if (gone.length) continue;
+        }
+        break;
       }
       const was = D.prekeys;
       D.prekeys = why ? "failed" : "ok";
