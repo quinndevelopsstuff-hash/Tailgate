@@ -3,7 +3,12 @@
 // tests), so Node tests exactly what the app runs.
 //
 // Record (one per daily key, keyed by prekeyId):
-//   { version: 1, prekeyId, deviceId, notBefore, notAfter, xPub, sig, pkcs8 }
+//   { version: 1, prekeyId, deviceId, notBefore, notAfter, xPub, sig, pkcs8,
+//     uploaded? }
+// uploaded: true once the server acknowledged it (markUploaded). Only
+// records without it are sent, so a top-up never re-sends a key the server
+// already has (the server refuses a NEW key whose window began more than an
+// hour ago; an unchanged re-send is skipped there too, for older phones).
 // pkcs8 is the private half as PKCS#8 bytes (Uint8Array), the same way as
 // the device's own keys (devicestore.js): it's only ever read back here and
 // imported as a NON-extractable key, never sent anywhere, logged or put in
@@ -63,8 +68,8 @@
   }
 
   // device: { deviceId, edPriv, bundle }. Returns { upload: [public prekeys
-  // to send, oldest first: every unexpired, verified key of this device],
-  // made: n, failed: bool }.
+  // to send, oldest first: every unexpired, verified key of this device the
+  // server hasn't acknowledged yet], made: n, failed: bool }.
   async function topUp(E, backend, device, serverNow) {
     let failed = false, made = 0;
     for (const w of plan(await backend.list(), device.deviceId, serverNow)) {
@@ -82,10 +87,50 @@
       made++;
     }
     const upload = (await backend.list())
-      .filter((r) => r.deviceId === device.deviceId && r.notAfter > serverNow && r.version === 1 && r.pkcs8 instanceof Uint8Array)
+      .filter((r) => r.deviceId === device.deviceId && r.notAfter > serverNow && r.version === 1 && r.pkcs8 instanceof Uint8Array
+        && r.uploaded !== true)
       .sort((a, b) => a.notBefore - b.notBefore)
       .map(publicOf);
     return { upload, made, failed };
+  }
+
+  // The server acknowledged these (an ok answer to the batch that held
+  // them): mark each so it isn't sent again. Call ONLY after an ok; after
+  // unknown_device or any failure leave them unmarked, so they're retried.
+  // A mark that fails to save just means one more (harmless) re-send.
+  async function markUploaded(backend, prekeyIds) {
+    for (const id of prekeyIds) {
+      try {
+        const r = await backend.get(id);
+        if (r && r.prekeyId === id && r.uploaded !== true) await backend.put(Object.assign({}, r, { uploaded: true }));
+      } catch (_e) { /* retried next time */ }
+    }
+  }
+
+  // The server's list of this device's unexpired keys it holds: any record
+  // marked uploaded that isn't on it (the server lost it, e.g. restored from
+  // a backup) is unmarked, so the next top-up sends it again. Returns the
+  // unmarked ids. Without a list (an older server) nothing changes.
+  // Only keys the server can still take as NEW ones (window starting less
+  // than RESEND_EARLIEST ago, inside its 1-hour rule) are unmarked: an older
+  // one would be refused and fail the whole batch. Such a lost current key
+  // stays lost; the next day's key (re-sent) covers the device from then on.
+  const RESEND_EARLIEST = 50 * 60 * 1000;
+  async function reconcile(backend, deviceId, storedIds, serverNow) {
+    if (!Array.isArray(storedIds)) return [];
+    const have = new Set(storedIds);
+    const out = [];
+    for (const r of await backend.list()) {
+      if (r.deviceId !== deviceId || r.uploaded !== true || r.notAfter <= serverNow || have.has(r.prekeyId)) continue;
+      if (r.notBefore < serverNow - RESEND_EARLIEST) continue;
+      try {
+        const rest = Object.assign({}, r);
+        delete rest.uploaded;
+        await backend.put(rest);
+        out.push(r.prekeyId);
+      } catch (_e) { /* tried again next time */ }
+    }
+    return out;
   }
 
   // The records whose private keys are due for deletion.
@@ -115,7 +160,7 @@
     }
   }
 
-  const api = { plan, topUp, due, sweep, open, publicOf, DAY, AHEAD, MARGIN };
+  const api = { plan, topUp, markUploaded, reconcile, due, sweep, open, publicOf, DAY, AHEAD, MARGIN };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.OrbitPrekeys = api;
 })(typeof self !== "undefined" ? self : globalThis);

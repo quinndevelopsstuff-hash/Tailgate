@@ -1595,6 +1595,10 @@ class Database:
                 out[r["device_id"]] = r   # the latest not_before wins
         return out
 
+    def pk_get(self, prekey_id: str) -> sqlite3.Row | None:
+        with self.tx() as conn:
+            return conn.execute("SELECT * FROM prekeys WHERE prekey_id = ?", (prekey_id,)).fetchone()
+
     def pk_list(self, device_id: str) -> list[sqlite3.Row]:
         with self.tx() as conn:
             return conn.execute("SELECT * FROM prekeys WHERE device_id = ? ORDER BY not_before", (device_id,)).fetchall()

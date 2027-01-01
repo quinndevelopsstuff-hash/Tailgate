@@ -137,33 +137,47 @@
   // D.prekeys: "ok" | "failed" (this device can't receive new messages
   // until a top-up works) | "unknown"
   D.prekeys = "unknown";
+  // why "failed": "storage" (a key couldn't be saved and read back) or
+  // "server" (the server refused the upload; its code is logged)
+  D.prekeysWhy = null;
   let refreshing = null;
   // first: the run right after registering, before the status says ready
   async function refreshPrekeys(first) {
     if (!D.device || (D.status !== "ready" && !first)) return;
     const dev = D.device;
     // the server's time first: windows and deletion follow ITS clock
-    const t = await emitAck("prekeys_upload", { prekeys: [] });
+    const t = await emitAck("prekeys_upload", { prekeys: [], device_id: dev.deviceId });
     if (!t || !t.ok) return;
     noteServerTime(t.server_time);
     const now = t.server_time;
     try {
+      // 0. keys marked as acknowledged that the server no longer holds: send again
+      await PK.reconcile(pkBackend, dev.deviceId, t.stored, now);
       // 1. delete private halves 26 hours (lifetime + 2h) past their window
       const gone = await PK.sweep(pkBackend, now, T.state.lifetime);
       for (const id of gone) pkCache.delete(id);
       // 2. a week ahead, each new key verified as saved before upload
       const r = await PK.topUp(E, pkBackend, dev, now);
-      let ok = !r.failed;
+      let why = r.failed ? "storage" : null;
       if (r.upload.length) {
+        // only keys the server hasn't acknowledged yet
         const res = await emitAck("prekeys_upload", { prekeys: r.upload });
-        if (res && res.ok) noteServerTime(res.server_time);
-        else ok = false;
+        if (res && res.ok) {
+          noteServerTime(res.server_time);
+          await PK.markUploaded(pkBackend, r.upload.map((p) => p.prekey_id));
+        } else {
+          // left unmarked: retried at the next top-up
+          console.warn("[e2ee] the server refused this device's daily keys:", (res && res.error) || "no answer");
+          why = why || "server";
+        }
       }
       const was = D.prekeys;
-      D.prekeys = ok ? "ok" : "failed";
+      D.prekeys = why ? "failed" : "ok";
+      D.prekeysWhy = why;
       if (was !== D.prekeys) document.dispatchEvent(new CustomEvent("orbit:e2ee", { detail: { status: D.status } }));
     } catch (_e) {
       D.prekeys = "failed";
+      D.prekeysWhy = "storage";
     }
   }
   function refreshSoon() {
@@ -320,7 +334,11 @@
       const lines = [];
       if (D.status === "too_many") lines.push("This device can't use encrypted chats yet: you already have " + D.max + " devices. Remove one you no longer use, then reopen Orbit.");
       else if (D.status === "error") lines.push(D.errorText || "Encryption keys couldn't be set up on this device. Reopen Orbit to try again.");
-      if (D.status === "ready" && D.prekeys === "failed") lines.push("This device couldn't save its daily encryption keys, so it can't receive new messages right now. Make sure there's free storage, then reopen Orbit.");
+      if (D.status === "ready" && D.prekeys === "failed") {
+        lines.push(D.prekeysWhy === "server"
+          ? "This device's daily keys couldn't be sent to the server, so it can't receive new messages right now. Reopen Orbit to try again."
+          : "This device couldn't save its daily encryption keys, so it can't receive new messages right now. Make sure there's free storage, then reopen Orbit.");
+      }
       if (D.notice) lines.push(D.notice);
       showMsg(lines.join("\n"));
       // this device first, clearly marked, so old entries are easy to spot

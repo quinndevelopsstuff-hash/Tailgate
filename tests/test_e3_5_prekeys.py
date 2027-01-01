@@ -166,6 +166,67 @@ class PrekeyTest(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertLess(abs(r["server_time"] - now()), 5000)
 
+    def test_reupload_of_an_hour_old_key_with_a_new_one_is_accepted(self):
+        """The top-up bug: the phone re-sent today's key (by then more than
+        an hour into its window) with a new day, and the window check refused
+        the whole batch, so no new days were ever added."""
+        bob = self.client(BOB, prekeys=False)
+        B = self.dev(bob)
+        t0 = now()
+        today = make_prekey(B, t0 - 59 * 60_000)
+        tomorrow = make_prekey(B, today["not_after"])
+        self.assertTrue(upload_prekeys(bob, [today, tomorrow])["ok"])
+        later = t0 + 2 * 60 * 60_000
+        day3 = make_prekey(B, tomorrow["not_after"])
+        with mock.patch.object(appmod, "now_ms", lambda: later):
+            r = upload_prekeys(bob, [today, tomorrow, day3])
+            self.assertTrue(r["ok"], r)
+            # a genuinely new key still gets the window check
+            stale_new = make_prekey(B, later - 61 * 60_000 - 10 * DAY_MS)
+            self.assertEqual(upload_prekeys(bob, [today, stale_new])["error"], "bad_window")
+        ids = [row[0] for row in self.raw_db().execute(
+            "SELECT prekey_id FROM prekeys WHERE device_id = ? ORDER BY not_before", (B,))]
+        self.assertEqual(ids, [today["prekey_id"], tomorrow["prekey_id"], day3["prekey_id"]])
+
+    def test_reupload_with_changed_fields_is_a_conflict(self):
+        bob = self.client(BOB, prekeys=False)
+        B = self.dev(bob)
+        today = make_prekey(B, now() - 59 * 60_000)
+        self.assertTrue(upload_prekeys(bob, [today])["ok"])
+        later = now() + 2 * 60 * 60_000
+        other = make_prekey(B, now() + DAY_MS)
+        with mock.patch.object(appmod, "now_ms", lambda: later):
+            for k, v in (("x25519_pub", other["x25519_pub"]), ("sig", other["sig"]),
+                         ("not_before", today["not_before"] + 1), ("not_after", today["not_after"] + 1)):
+                r = bob.emit("prekeys_upload", {"prekeys": [dict(today, **{k: v})]}, callback=True)
+                self.assertEqual(r, {"ok": False, "error": "conflict"}, k)
+            # an extra field, or another device claiming the same id
+            r = bob.emit("prekeys_upload", {"prekeys": [dict(today, extra=1)]}, callback=True)
+            self.assertEqual(r["error"], "conflict")
+            alice = self.client(ALICE, prekeys=False)
+            r = alice.emit("prekeys_upload", {"prekeys": [dict(today, device_id=self.dev(alice))]}, callback=True)
+            self.assertEqual(r["error"], "conflict")
+            # unchanged, it's still fine
+            self.assertTrue(upload_prekeys(bob, [today])["ok"])
+
+    def test_time_check_lists_this_devices_stored_keys(self):
+        bob = self.client(BOB, prekeys=False)
+        B = self.dev(bob)
+        week = self.week(B)
+        self.assertTrue(upload_prekeys(bob, week)["ok"])
+        r = bob.emit("prekeys_upload", {"prekeys": [], "device_id": B}, callback=True)
+        self.assertEqual(sorted(r["stored"]), sorted(p["prekey_id"] for p in week))
+        # expired ones aren't listed
+        with mock.patch.object(appmod, "now_ms", lambda: now() + DAY_MS + 60_000):
+            r = bob.emit("prekeys_upload", {"prekeys": [], "device_id": B}, callback=True)
+            self.assertEqual(len(r["stored"]), 7)
+        # nobody learns another person's keys this way; no device named, no list
+        mallory = self.client(MALLORY)
+        r = mallory.emit("prekeys_upload", {"prekeys": [], "device_id": B}, callback=True)
+        self.assertTrue(r["ok"])
+        self.assertNotIn("stored", r)
+        self.assertNotIn("stored", bob.emit("prekeys_upload", {"prekeys": []}, callback=True))
+
     def test_removed_device_cant_upload(self):
         alice = self.client(ALICE)
         A = self.dev(alice)

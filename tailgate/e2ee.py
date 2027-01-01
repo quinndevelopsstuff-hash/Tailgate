@@ -143,6 +143,17 @@ def check_prekey(p, ed25519_pub: str, device_id: str, now_ms: int):
             "not_after": na, "sig": p["sig"]}, None
 
 
+PREKEY_FIELDS = ("device_id", "prekey_id", "x25519_pub", "not_before", "not_after", "sig")
+
+
+def same_prekey(p: dict, row, device_id: str) -> bool:
+    """p (as uploaded) is exactly the stored row, for this device: same keys,
+    same values, same types (an int window is never matched by a bool)."""
+    if set(p) != set(PREKEY_FIELDS) or row["device_id"] != device_id:
+        return False
+    return all(type(p[k]) is type(row[k]) and p[k] == row[k] for k in PREKEY_FIELDS)
+
+
 def prekey_out(row) -> dict:
     return {"device_id": row["device_id"], "prekey_id": row["prekey_id"], "x25519_pub": row["x25519_pub"],
             "not_before": row["not_before"], "not_after": row["not_after"], "sig": row["sig"]}
@@ -325,7 +336,8 @@ def install(socketio, cfg, db, allow, h):
     @socketio.on("prekeys_upload")
     def on_prekeys_upload(data):
         """A batch of daily keys for one of the caller's ACTIVE devices.
-        An empty batch just returns the server's time."""
+        An empty batch just returns the server's time (and, given device_id,
+        that device's stored unexpired prekey ids)."""
         login = h.current_login()
         if not login:
             return {"ok": False, "error": "not_invited"}
@@ -334,13 +346,30 @@ def install(socketio, cfg, db, allow, h):
             return {"ok": False, "error": "bad_request"}
         now = h.now_ms()
         if not pks:
-            return {"ok": True, "server_time": now}
+            out = {"ok": True, "server_time": now}
+            # with one of the caller's active devices named: the ids of its
+            # unexpired daily keys stored here, so a phone re-sends any it
+            # thinks were acknowledged but the server no longer has
+            dev = data.get("device_id")
+            if isinstance(dev, str) and any(r["device_id"] == dev for r in db.dev_list(login)):
+                out["stored"] = [r["prekey_id"] for r in db.pk_list(dev) if r["not_after"] > now]
+            return out
         dev_id = pks[0].get("device_id") if isinstance(pks[0], dict) else None
         mine = {r["device_id"]: r for r in db.dev_list(login)}
         if not isinstance(dev_id, str) or dev_id not in mine:
             return {"ok": False, "error": "unknown_device"}   # not the caller's, or removed
         rows = []
         for p in pks:
+            # A key this device already stored, re-sent unchanged: skipped
+            # BEFORE the window check (its signature and window were checked
+            # when it was first stored; today's key is over an hour old by
+            # the next top-up). The same id with other fields is a conflict.
+            # Only genuinely new keys get the [now - 1h, now + 8 days] check.
+            old = db.pk_get(p["prekey_id"]) if isinstance(p, dict) and isinstance(p.get("prekey_id"), str) else None
+            if old is not None:
+                if same_prekey(p, old, dev_id):
+                    continue
+                return {"ok": False, "error": "conflict"}
             vals, err = check_prekey(p, mine[dev_id]["ed25519_pub"], dev_id, now)
             if err:
                 return {"ok": False, "error": err}

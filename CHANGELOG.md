@@ -2,6 +2,9 @@
 
 Newest first. Each version is what you'll notice, in plain words.
 
+## Version 8 — 2027-01-01
+- Fixed: phones could stop receiving messages about a week after the daily-key update. Open Orbit once after this update.
+
 ## Version 7 — 2026-12-22
 - Calls, once turned on, can't be listened in on even by the server; compare the 4-word call code if you want to check.
 
