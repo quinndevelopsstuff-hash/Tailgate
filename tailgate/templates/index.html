@@ -673,6 +673,10 @@
       <p id="call-code" class="call-code" aria-label="Call code"></p>
       <p id="call-code-help" class="call-code-help" hidden>If you both see the same words, nobody is listening in.</p>
     </div>
+    {# iPhone refused to start the other person's audio without a tap #}
+    <button id="call-hear" class="call-hear" type="button" hidden>Tap to hear</button>
+    {# long-press the lock: live call numbers for testing (text only) #}
+    <pre id="call-diag" class="call-diag" hidden></pre>
     <div class="call-actions">
       <span id="call-mute-wrap" class="call-action" hidden>
         <button id="call-mute" class="call-btn" type="button" aria-pressed="false" aria-label="Mute">
@@ -701,9 +705,11 @@
       </span>
     </div>
   </div>
-  <audio id="call-remote" autoplay playsinline></audio>
-  <audio id="call-ring" src="{{ url_for('static', filename='sounds/ring.wav') }}" loop preload="auto" playsinline></audio>
 </dialog>
+{# Outside the dialog, so no ancestor is ever display:none (the caller's tap
+   on Call primes it before the call screen opens). #}
+<audio id="call-remote" class="call-audio" autoplay playsinline></audio>
+<audio id="call-ring" class="call-audio" src="{{ url_for('static', filename='sounds/ring.wav') }}" loop preload="auto" playsinline></audio>
 <div id="call-banner" class="call-banner" role="status" hidden>
   <span>Keep Orbit open during calls; iPhone pauses the microphone when you leave the app.</span>
   <button id="call-banner-close" class="round-btn" type="button" aria-label="Dismiss">

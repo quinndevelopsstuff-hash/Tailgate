@@ -6,7 +6,13 @@
 // peer-to-peer and nobody learns anyone's home IP.
 //
 // iOS notes: remote audio plays through an <audio autoplay playsinline>
-// element (never an AudioContext: Home Screen Web Audio bugs);
+// element (never an AudioContext: Home Screen Web Audio bugs). iOS only
+// lets play() start inside a tap, and ontrack fires long after it, so the
+// tap on Call / Accept gives the element ONE empty MediaStream and calls
+// play() right there; incoming tracks are added to that same stream. If
+// play() is still refused once audio arrives, a "Tap to hear" button starts
+// it in its own tap. The element lives outside the call dialog (no hidden
+// ancestor), unmuted, volume 1.
 // getUserMedia is only called inside the tap on Call or Accept; every way
 // a call ends stops all tracks and closes the RTCPeerConnection.
 // All user text goes through textContent.
@@ -41,6 +47,7 @@
     endWrap: $("call-end-wrap"), end: $("call-end"), endLabel: $("call-end-label"),
     remote: $("call-remote"), ring: $("call-ring"), banner: $("call-banner"), bannerClose: $("call-banner-close"),
     secure: $("call-secure"), lock: $("call-lock"), code: $("call-code"), codeHelp: $("call-code-help"),
+    hear: $("call-hear"), diag: $("call-diag"),
   };
   if (!ui.screen) return;
 
@@ -182,12 +189,64 @@
       return null;
     }
     try {
-      return await navigator.mediaDevices.getUserMedia(MIC);
+      const stream = await navigator.mediaDevices.getUserMedia(MIC);
+      watchMic(stream);
+      return stream;
     } catch (_e) {
       T.showStatus("Orbit needs the microphone for calls. Allow it in Settings, then try again.", 4500);
       return null;
     }
   }
+
+  // Microphone capture: say so in the console when it isn't live, or iOS
+  // mutes it mid-call (another app took the mic, the page was hidden...).
+  function watchMic(stream) {
+    for (const t of stream.getAudioTracks()) {
+      if (t.readyState !== "live") console.warn("[calls] microphone track isn't live:", t.readyState);
+      if (t.muted) console.warn("[calls] microphone track started muted");
+      t.addEventListener("mute", () => console.warn("[calls] microphone track muted (capture paused)"));
+      t.addEventListener("unmute", () => console.info("[calls] microphone track unmuted"));
+      t.addEventListener("ended", () => console.warn("[calls] microphone track ended"));
+    }
+  }
+
+  // ---------- remote audio ----------
+  let remoteStream = null;
+  // Inside the tap on Call / Accept, before anything is awaited.
+  function primeRemote() {
+    remoteStream = new MediaStream();
+    ui.remote.muted = false;
+    ui.remote.volume = 1;
+    ui.remote.srcObject = remoteStream;
+    const p = ui.remote.play();
+    // an empty stream may not start yet; checked again when a track arrives
+    if (p && p.catch) p.catch((e) => console.info("[calls] priming remote audio:", (e && e.name) || e));
+  }
+  function showHear(show) { ui.hear.hidden = !show; }
+  function ensurePlaying() {
+    if (!call || !remoteStream || !remoteStream.getAudioTracks().length) return;
+    ui.remote.muted = false;
+    ui.remote.volume = 1;
+    if (!ui.remote.paused) { showHear(false); return; }
+    const p = ui.remote.play();
+    if (p && p.then) {
+      p.then(() => showHear(false), (e) => {
+        if (!ui.remote.paused) return;   // started meanwhile (autoplay)
+        console.warn("[calls] remote audio play() was refused:", (e && e.name) || e, "- showing Tap to hear");
+        showHear(true);
+      });
+    }
+  }
+  ui.hear.addEventListener("click", () => {
+    ui.remote.muted = false;
+    ui.remote.volume = 1;
+    const p = ui.remote.play();   // its own tap
+    if (!ui.remote.paused) showHear(false);   // allowed (it may wait for data before "playing")
+    if (p && p.then) p.then(() => showHear(false), (e) => console.warn("[calls] Tap to hear: play() refused again:", (e && e.name) || e));
+  });
+  // playback allowed (a refused play() leaves it paused and fires no "play")
+  ui.remote.addEventListener("play", () => showHear(false));
+  ui.remote.addEventListener("pause", () => { if (call && call.state === "active") ensurePlaying(); });
 
   function iceServers(turn) {
     return [{ urls: turn.urls, username: turn.username, credential: turn.credential }];
@@ -198,10 +257,14 @@
     for (const track of call.stream.getTracks()) pc.addTrack(track, call.stream);
     pc.onicecandidate = (e) => signal("candidate", { kind: "call_ice", candidate: E.callCandidate(e.candidate ? e.candidate.toJSON() : null) });
     pc.ontrack = (e) => {
-      const stream = e.streams && e.streams[0] ? e.streams[0] : new MediaStream([e.track]);
-      if (ui.remote.srcObject !== stream) ui.remote.srcObject = stream;
-      const p = ui.remote.play();
-      if (p && p.catch) p.catch(() => {});
+      // into the stream the tap already started playing: no new play() needed
+      if (!remoteStream) { remoteStream = new MediaStream(); ui.remote.srcObject = remoteStream; }
+      if (ui.remote.srcObject !== remoteStream) ui.remote.srcObject = remoteStream;
+      if (e.track.kind === "audio" && !remoteStream.getTracks().includes(e.track)) {
+        for (const old of remoteStream.getAudioTracks()) if (old.readyState === "ended") remoteStream.removeTrack(old);
+        remoteStream.addTrack(e.track);
+      }
+      ensurePlaying();
     };
     pc.onconnectionstatechange = () => {
       if (!call || call.pc !== pc) return;
@@ -232,6 +295,10 @@
     keepAwake();
     refreshOutputs();
     verifyConnection();
+    ensurePlaying();
+    if (call.stream) for (const t of call.stream.getAudioTracks()) {
+      if (t.readyState !== "live" || t.muted) console.warn("[calls] microphone at connect:", t.readyState, t.muted ? "muted" : "not muted");
+    }
   }
 
   // ---------- the call code and the "end-to-end encrypted" label ----------
@@ -241,7 +308,56 @@
     ui.lock.setAttribute("aria-expanded", "false");
     ui.code.replaceChildren();
   }
+  // Long-press the lock: live numbers for testing, refreshed every second.
+  let pressTimer = null, longPressed = false, diagTimer = null;
+  ui.lock.addEventListener("pointerdown", () => {
+    longPressed = false;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => { longPressed = true; toggleDiag(); }, 600);
+  });
+  for (const ev of ["pointerup", "pointerleave", "pointercancel"]) ui.lock.addEventListener(ev, () => clearTimeout(pressTimer));
+  ui.lock.addEventListener("contextmenu", (e) => e.preventDefault());
+  function stopDiag() {
+    clearInterval(diagTimer);
+    diagTimer = null;
+    ui.diag.hidden = true;
+    ui.diag.textContent = "";
+  }
+  function toggleDiag() {
+    if (diagTimer) { stopDiag(); return; }
+    ui.diag.hidden = false;
+    refreshDiag();
+    diagTimer = setInterval(refreshDiag, 1000);
+  }
+  async function refreshDiag() {
+    const c = call;
+    if (!c || !c.pc) { stopDiag(); return; }
+    let sent = "?", recv = "?", level = "?";
+    try {
+      const st = await c.pc.getStats();
+      st.forEach((r) => {
+        if (r.type === "outbound-rtp" && (r.kind || r.mediaType) === "audio") sent = r.packetsSent;
+        if (r.type === "inbound-rtp" && (r.kind || r.mediaType) === "audio") {
+          recv = r.packetsReceived;
+          if (typeof r.audioLevel === "number") level = r.audioLevel.toFixed(3);
+        }
+        // older WebKit reports the level on track stats
+        if (level === "?" && r.type === "track" && r.remoteSource && typeof r.audioLevel === "number") level = r.audioLevel.toFixed(3);
+      });
+    } catch (_e) { /* the connection closed */ }
+    if (call !== c) return;
+    const mic = c.stream && c.stream.getAudioTracks()[0];
+    ui.diag.textContent = [
+      "sent packets: " + sent,
+      "received packets: " + recv,
+      "incoming level: " + level,
+      "mic: " + (mic ? mic.readyState + ", " + (mic.enabled ? "enabled" : "disabled") + ", " + (mic.muted ? "muted" : "not muted") : "none"),
+      "speaker element: " + (ui.remote.paused ? "paused" : "playing") + (ui.remote.muted ? ", muted" : "") + ", volume " + ui.remote.volume,
+      "remote tracks: " + (remoteStream ? remoteStream.getAudioTracks().map((t) => t.readyState).join(", ") || "none" : "none"),
+    ].join("\n");
+  }
   ui.lock.addEventListener("click", () => {
+    if (longPressed) { longPressed = false; return; }   // that was the long-press
     const open = ui.codeHelp.hidden;
     ui.codeHelp.hidden = !open;
     ui.lock.setAttribute("aria-expanded", String(open));
@@ -433,6 +549,9 @@
     }
     ui.remote.pause();
     ui.remote.srcObject = null;
+    remoteStream = null;
+    showHear(false);
+    stopDiag();
     ui.banner.hidden = true;
     ui.mute.setAttribute("aria-pressed", "false");
     ui.speakerLabel.textContent = "Speaker";
@@ -470,9 +589,10 @@
     // claim the slot before the await, so a double tap can't start two calls
     call = newCall({ state: "starting", role: "caller", conv: h.id, peer });
     const mine = call;
+    primeRemote();                   // inside the tap, before any await (iOS)
     const stream = await getMic();   // inside the tap on Call
     if (call !== mine) { if (stream) stream.getTracks().forEach((t) => t.stop()); return; }
-    if (!stream) { call = null; return; }
+    if (!stream) { call = null; ui.remote.srcObject = null; remoteStream = null; return; }
     call.stream = stream;
     show(peer);
     layout("outgoing");
@@ -526,6 +646,7 @@
     const mine = call;
     ui.accept.disabled = ui.decline.disabled = true;
     stopRinging();
+    primeRemote();                   // inside the tap, before any await (iOS)
     const stream = await getMic();   // inside the tap on Accept
     if (call !== mine) { if (stream) stream.getTracks().forEach((t) => t.stop()); return; }
     if (!stream) {
@@ -626,6 +747,7 @@
       return;
     }
     keepAwake();   // the lock is dropped whenever the page is hidden
+    if (call.state === "active") ensurePlaying();
     if (wentAway && call.pc) {
       wentAway = false;
       ui.banner.hidden = false;

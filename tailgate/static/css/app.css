@@ -1030,6 +1030,24 @@ body.doodling { overflow: hidden; }
   background: var(--glass-bg); border: var(--glass-border); box-shadow: var(--glass-shadow);
   -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
 }
+.call-lock { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+/* call audio: directly in <body>, so no ancestor is ever display:none (the
+   element itself is hidden by the browser's own stylesheet, as every
+   <audio> without controls is; that doesn't stop it playing) */
+.call-audio { position: fixed; width: 1px; height: 1px; left: 0; bottom: 0; opacity: 0; pointer-events: none; }
+.call-hear {
+  margin-top: 18px; min-height: 56px; padding: 0 28px; border: 0; border-radius: 28px;
+  font-size: 1.1rem; font-weight: 600; color: #fff; background: #0060DF;   /* white on it: 5.9:1 */
+  box-shadow: var(--glass-shadow);
+}
+.call-hear[hidden] { display: none; }
+.call-diag {
+  margin: 12px 0 0; padding: 8px 12px; max-width: 100%; border-radius: 14px; text-align: left;
+  font: .72rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2-float); white-space: pre-wrap;
+  background: var(--glass-bg); border: var(--glass-border);
+  -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+}
+.call-diag[hidden] { display: none; }
 .call-code-help { margin: 2px 0 0; max-width: 280px; font-size: .84rem; line-height: 1.35; color: var(--text-2-float); }
 .call-code-help[hidden] { display: none; }
 .call-banner {

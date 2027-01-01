@@ -354,6 +354,8 @@ If the first test prints nothing, look at `sudo journalctl -u coturn -n 30`. cot
 
 **Calls stay off until you turn them on.** `[calls] enabled = false` is still the default after this update. Turn calls on (step 7) only after you've made a real test call between two phones on your own tailnet and seen the same 4 words on both.
 
+**Hearing the other person (iPhone).** iPhone only lets a page start playing sound from a tap, so the tap on **Call** or **Accept** starts the (still silent) call audio, and the other person's voice is added to it when it arrives. If iPhone still refuses, a big **Tap to hear** button appears on the call screen; tap it once. **Long-press the lock** on the call screen to see live numbers for testing (packets sent and received, the incoming audio level, whether your microphone is live, enabled and not muted, and whether the speaker element is playing); long-press again to hide it. It shows counters only, never addresses or keys. Microphone problems (not live, or muted by iOS mid-call) are also logged to the browser console.
+
 **Keep Orbit open during a call.** iPhone pauses a web app's microphone when you switch apps or lock the screen, so Orbit keeps the screen on during calls and, if you leave and come back, shows a reminder and reconnects the audio. If the connection drops, the call waits 15 seconds for the phone to come back before it ends. Speaker selection only appears where the browser really supports choosing an audio output (not on iPhone, where you use the phone's own audio controls).
 
 ### House rules

@@ -2,6 +2,9 @@
 
 Newest first. Each version is what you'll notice, in plain words.
 
+## Version 9 — 2027-01-01
+- Fixed: calls connected but you couldn't hear each other on iPhone.
+
 ## Version 8 — 2027-01-01
 - Fixed: phones could stop receiving messages about a week after the daily-key update. Open Orbit once after this update.
 
